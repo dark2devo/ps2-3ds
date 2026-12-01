@@ -346,6 +346,10 @@ CLIP_* (CLIP_SHARED 334, CLIP_SPRITE 198); CULL_*; TRANS_SPRITE*;
 PARTICLE_UPDATE 122; MULTIPASS_* 32..66; DECOMPRESSION / COMPRESS_* 66..118;
 BLEND_* 50..66. The complete list: `ygo_elf_scan.py vu`.
 
+**Done since (option 1):** `vu-microcode.md` -- the module table, the
+execution model, the recompiler in `ps2recomp/vu/` and its differential
+tests against `tools/vuemu.py`.
+
 **3DS consequence (the biggest risk):** the runtime needs a VU1
 implementation that runs *whatever composition of these modules Alchemy
 uploads*. Options, in order of preference:

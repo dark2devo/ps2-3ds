@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""Differential tests: recompiled VU modules (C) vs tools/vuemu.py.
 
-    python3 -I tools/ygo_vu_check.py                 # everything, ~2 min
+    python3 -I tools/ygo_vu_check.py                 # everything, ~3 min
     python3 -I tools/ygo_vu_check.py --trials 5      # quicker
     python3 -I tools/ygo_vu_check.py --module TRANS_MVP --trials 200 -v
     python3 -I tools/ygo_vu_check.py --float 1000000 --trials 0
