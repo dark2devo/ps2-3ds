@@ -220,7 +220,7 @@ sceSifSyncIop just succeed).
 | `0x80000597` | CDVD search file | `0x0028c944` | 0: 300/4 |
 | `0x8000059a`, `0x8000059c` | CDVD disk-ready / (guess) | `0x0028d47c`, `0x0028d668` | 0: 4/4 |
 | `0x80000100`, `0x80000101` | PADMAN | `0x0028e154`, `0x0028e1a8` | fno 1 only, 128/128 (12 wrappers: port open/close, mode, actuators...) |
-| `0x80000400` | MCSERV | `0x0028f920` | `0xfe` init 0x30/0xc; then (likely ps2sdk's xmcserv numbering) 1 GetInfo, 2 Open, 3 Close, 4 Seek, 5 Read, 6 Write (all 0x30/4), 0xa Flush, 0xc ChDir, 0xd GetDir, 0xe SetFileInfo (0x414/4), 0xf Delete, 0x10 Format, 0x11 Unformat, 0x12 GetEntSpace, 0x14 ChangeThreadPriority, 0x15, 0x35 (CheckNewCard?). Read/Write move data by SIF DMA, not in the RPC buffer |
+| `0x80000400` | MCSERV | `0x0028f920` | `0xfe` init 0x30/0xc; then (likely ps2sdk's xmcserv numbering) 1 GetInfo, 2 Open, 3 Close, 4 Seek, 5 Read, 6 Write (all 0x30/4), 0xa Flush, 0xc ChDir, 0xd GetDir, 0xe SetFileInfo (0x414/4), 0xf Delete, 0x10 Format, 0x11 Unformat, 0x12 GetEntSpace, 0x14 ChangeThreadPriority, 0x15, 0x35 (CheckNewCard?). Read/Write move data by SIF DMA, not in the RPC buffer. Confirmed and implemented: `bringup.md` "Memory card" |
 | `0x80000701` | SDRDRV (libsdr remote) | `0x0028f48c` | one wrapper `sceSdRemote(1, cmd, args...)` `0x0028f598`, 64/64 or 64/16 bytes. Commands seen: `0x8000` init, `0x8010` SetParam (MVOL L/R `0x0980/0x0a80/0x0981/0x0a81`, EVOL `0x0b80/0x0c80`, `0x0f80/0x1080`), `0x8030` SetSwitch (`0x1800..0x1b00`), `0x8050` SetAddr (`0x1d00`), `0x8070` SetCoreAttr, `0x8130` SetEffectAttr, `0x80d0` VoiceTrans, `0x80e0` BlockTrans, `0x8100` BlockTransStatus (the last three from the movie audio `0x003d7700..0x003d7a20`) -- numbering per Sony's sdrcmd order (confirmed from SDRDRV's dispatch, `sound.md` section 1) |
 | `0x80000901..905` | MTAPMAN | `0x002910c4..` | fno 1, 128/128 -- dormant (no mtapman on disc) |
 | `0x80006500` | **SNDCTLTX "WinkySoundDriver"** (Konami) | `0x002fde30` | see below |
@@ -477,7 +477,8 @@ item to watch (do not inline the 128-bit MMI helpers).
     stream, D_AUDIO is already decodable by `tools/ygo_audio.py`).
 13. Memory card: MCSERV `0x80000400` -- `0xfe` init and GetInfo (report "no
     card" or a card backed by an SD file) so the title/continue logic does
-    not stall.
+    not stall. **Done**: `ps2rt/memcard.c`, a card in a host directory
+    (`bringup.md` "Memory card").
 14. Movies (they play before the title): either libmpeg/IPU HLE (IPU
     commands, toIPU/fromIPU DMA, CSC) plus CDVD streaming (CDVDSTM: N-cmd 9
     st commands into the IOP-heap ring) -- or skip: make `0x003bb040`'s

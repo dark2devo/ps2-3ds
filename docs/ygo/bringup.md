@@ -7,7 +7,7 @@ with the PC platform layer (`platform/pc-ygo/`):
     timeout 600 build-ygo/pc/ygo_pc --disc "PS2 Files/YGO-CMC" \
         [--frames N] [--vsyncs N] [--input SCRIPT] [--dump-dir DIR] \
         [--trace syscalls,rpc,dma,gs,irq,thread,hw,file,call|all] \
-        [--probe HEXADDR,...|all]
+        [--probe HEXADDR,...|all] [--savedir DIR] [--memcard DIR|none]
 
 `--frames N` stops after N calls of the game's frame step `0x002b6c80`,
 `--vsyncs N` after N vblanks (59.94 Hz virtual time). `--dump-dir` gets
@@ -55,6 +55,7 @@ its own exact rounding and is unaffected).
 | 2026-12-01 | **main loop running**: 118 frame steps in 300 vsyncs (the game waits 2 fields a frame), 236 flips, 3 165 VU1 programs (none failed), 91 PATH1 qwords a frame through XGKICK into the GS model; the displayed picture is black so far |
 | 2026-12-01 | **first rendered image** at vsync 238: the memory-card check screen ("MEMORY CARD slots 1 and 2 / Checking memory card...", hieroglyph background), then "Unable to find a memory card" from vsync ~450 (MCSERV answers zeros = no card); D_MOJI/D_MESS/D_SYS read through sceCdRead; 64 407 VU programs in 1 800 vsyncs, none failed; 1.9 s wall for 30 s of game time |
 | 2026-12-01 | **title screen** (with `--input`: CROSS at vsync 500, UP at 600, CROSS at 650 = "Start the game anyway? Yes" without a memory card): Konami logo from vsync ~990, the opening movie skipped at vsync 1246, "Yu-Gi-Oh! Capsule Monster Coliseum / Push the START button" fading in from vsync 1295; 1 465 frame steps and 208 507 VU programs in 3 000 vsyncs, none failed |
+| 2026-12-01 | **memory card**: an empty formatted card in slot 1 (`<savedir>/mc0`): "System save data could not be found. Create new system save data?" at vsync ~440, CROSS (`500 4000 / 510 0`) creates `BASLUS-20940/` with icon.sys, yugi1/2/3.ico, file0 and the system data; the next boot reads the system data, and title START -> UP -> CROSS (Load, `1500 0008 / 1510 0 / 1600 0010 / 1610 0 / 1650 4000 / 1660 0`) -> CROSS on slot 1 (`2100 4000 / 2110 0`) shows "Load Data, MEMORY CARD slot 1, 01..03 NO DATA, 1/9". The old "no card, start anyway" script needs `--memcard none` now |
 
 ## Blockers
 
@@ -74,7 +75,97 @@ its own exact rounding and is unaffected).
 | 2026-12-01 | libmc init answered zeros | sceMcInit checks MCSERV >= 0x20a and MCMAN >= 0x20e in reply words 1, 2 | 0x20e for both |
 | 2026-12-01 | unresolved call to 0 from `0x0033c078` in Alchemy's loader thread | `igThread` stores the **return of StartThread** as the thread's id (`0x0018b7f4`) and finds the current thread by GetThreadId later; StartThread returned 0 | StartThread (and Delete/Terminate/Suspend/Resume) return the thread id |
 | 2026-12-01 | buttons from `--input` ignored | scePadInfoMode (`0x0028ebe8`) answers only when the pad area's currentTask (byte 114) is 1 and modeConfig (byte 100) differs from it, so Alchemy's pad state machine never left mode setup | both set in the refreshed pad areas |
+| 2026-12-01 | MCSERV answered zeros after init ("UNIMPL MCSERV fno 1", "fno 14"): "Unable to find a memory card" | no card model | `ps2rt/memcard.c` (section "Memory card"): the full xmcserv command set on a host directory |
+| 2026-12-01 | GetInfo's type/free/format would be read before they arrive | the end function (`0x00290358`) that copies them out of the end-parameter block ran a little after the call, but sceSifCheckStatRpc already said "not busy", so sceMcSync (`0x00290278`) completed first | sceSifCheckStatRpc reports a client busy while its end function is pending (as libkernl clears pkt_addr only after it) |
 | 2026-12-01 | the opening movie never ends (`0x003bbc94` polls the CD stream) | PSS playback needs CDVDSTM streaming (N-command 9) and the IPU | the player loop `0x003bb040` replaced (hle): the movie counts as played; init (`0x003baec0`) and cleanup (`0x003bad20`) still run |
+
+## Memory card
+
+The game (`0x003d3290..0x003d4b00`) uses libmc 2.7.1 (`PsIIlibmc   2710`)
+on MCSERV/MCMAN from the disc; `ps2rt/memcard.c` answers server
+`0x80000400` at the library level and keeps the card in a host directory.
+
+**Runner.** `--memcard DIR` is the card in slot 1, default
+`<savedir>/mc0` with `--savedir DIR` (default `save` in the current
+directory), created on start as an empty formatted card; `--memcard none`
+leaves slot 1 empty (the old "no memory card" screen). Slot 2 is never
+present. File I/O goes through `ps2rt/rt_fs.h` (stdio/dirent/stat in
+`rt_fs.c`, which devkitARM newlib also has, with `sdmc:/` paths).
+
+**The library side** (all from the disassembly, `tools/ygo_elf_scan.py
+--dis 0x0028f858 --count 1400`). Every call but init, GetSlotMax and
+`0x35` is `sceSifCallRpc(0x00484d40, fno, mode 1 (no wait), send, ssize,
+0x00486300, 4, end, endparam)` with semaphore `0x0040181c` held; on success
+the wrapper stores its command number in `0x00401818` and returns 0.
+`sceMcSync(mode, *cmd, *result)` (`0x00290278`) returns -1 if no command
+is pending, polls `sceSifCheckStatRpc(0x00484d40)` (mode 0 sleeps 60
+hsyncs between polls through SetAlarm), and when it is idle stores the
+command number and **reply word 0** (`0x00486300`) as the result, clears
+the command and signals the semaphore. So the result is word 0 of a 4-byte
+reply, and data travels in EE memory (the IOP's SIF DMA): the HLE writes it
+straight into the EE before the end function runs, and the client counts
+as busy until the end function has run.
+
+Two request layouts:
+
+    desc (48 bytes at 0x00484dc0): fd 0, port 4, slot 8, size 12, offset 16,
+         origin 20, buffer 24, endparam 28, data[16] 32
+    name (1044 bytes at 0x00484df0): port 0, slot 4, flags 8, maxent 12,
+         table 16, name[1024] 20
+
+| fno | wrapper | call | request -> result / data |
+|---|---|---|---|
+| 0xfe | `0x0028f858` | sceMcInit | sync, reply 12 bytes: result, MCSERV version (>= 0x20a), MCMAN version (>= 0x20e) |
+| 0x01 | `0x002903b0` | sceMcGetInfo(port, slot, *type, *free, *format) | desc port/slot; flags 20/16/12 say which pointers are wanted (kept at `0x00484d68..70`); endparam `0x00485240` (192 bytes): word 0 type (2 = PS2), word 1 free clusters, word 36 (byte 144) formatted; end function `0x00290358` copies them. Result 0 same card, -1 new formatted card, -2 new unformatted card, <= -10 no card |
+| 0x02 | `0x0028fc28` | sceMcOpen(port, slot, name, flags) | name; result fd. Flags 1 RDONLY, 2 WRONLY, 3 RDWR, 0x200 CREAT; **sceMcMkdir** (`0x0028fd50`) is Open with 0x40 (command 11) |
+| 0x03 | `0x0028fd88` | sceMcClose(fd) | desc fd |
+| 0x04 | `0x0028fe40` | sceMcSeek(fd, offset, origin) | desc fd, offset 16, origin 20; result the new position |
+| 0x05 | `0x0028ffa8` | sceMcRead(fd, buf, size) | desc fd, buffer 24, size 12, endparam `0x00485240`; result bytes read. The IOP DMAs the 64-byte-aligned middle and returns the unaligned head/tail in the end-parameter block (sizes words 0/1, EE addresses 2/3, data at 16 and 80), copied by end function `0x0028ff18`; the HLE writes the whole buffer and sizes 0 |
+| 0x06 | `0x002900c0` | sceMcWrite(fd, buf, size) | desc fd; size <= 16: all bytes in data[], count in origin; else data[] holds the unaligned head (origin bytes, 16 if aligned) and buffer 24/size 12 the rest; result bytes written |
+| 0x0a | `0x00290a98` | sceMcFlush(fd) | desc fd |
+| 0x0c | `0x00290770` | sceMcChdir(port, slot, newDir, curDir) | name; table = `0x00485300` gets the current directory, end function `0x002906e8` copies it to curDir |
+| 0x0d | `0x002905a0` | sceMcGetDir(port, slot, name, flags, maxent, table) | name (pattern with `*`/`?` in the last component); flags 0 starts, non-zero continues; 64-byte sceMcTblGetDir entries to table; result the count |
+| 0x0e | `0x00290b50` | sceMcSetFileInfo(port, slot, name, info, flags) | name, flags & 7 (1 create, 2 modify, 4 attr), the 64-byte info copied to `0x00484d80` (table) |
+| 0x0e | `0x00290d18` | sceMcRename(port, slot, old, new) | same call with flags 0x10, the new name at info+32 (command 19) |
+| 0x0f | `0x00290980` | sceMcDelete(port, slot, name) | name, flags 0; -6 for a non-empty directory |
+| 0x10 / 0x11 | `0x002908b0` / `0x00290e70` | sceMcFormat / sceMcUnformat(port, slot) | desc port/slot |
+| 0x12 | `0x00290f40` | sceMcGetEntSpace(port, slot, path) | name |
+| 0x14 | `0x0028faa8` | sceMcChangeThreadPriority(prio) | desc word 5; called once after init |
+| 0x15 | `0x0028fb60` | sceMcGetSlotMax(port) **(guess)** | sync, desc port; answered 1 |
+| 0x35 | `0x00290530` | ? (no arguments, sync) | never called |
+
+The game calls Init, ChangeThreadPriority, GetInfo, Open, Mkdir, Read,
+Write, Close, Delete, Format, Unformat and Sync (`ygo_elf_scan.py
+--callers`); Seek, Flush, ChDir, GetDir, SetFileInfo, Rename and
+GetEntSpace are implemented from the wrappers alone.
+
+**Storage.** Card path `/A/B` is `<card dir>/A/B` on the host, names
+exactly as the game wrote them (up to 31 characters), `.`/`..` resolved,
+relative names against the port's ChDir directory. GetDir lists `.` and
+`..` first, then the entries sorted by name (deterministic on any host);
+attributes 0x8427 (directory) / 0x8497 (file), dates from the host
+mtime in JST (the PS2 clock's zone), a directory's size is its entry
+count. What sceMcSetFileInfo sets goes to a sidecar `<dir>/.mcmeta`
+(one line per entry: name, attr hex, create and modify sceMcStDateTime as
+16 hex digits, `-` for "not set"); `<card>/.mcunformatted` marks an
+unformatted card. Host names starting with `.mc` are not shown on the card.
+
+**Space.** An 8 MB card has 8192 clusters of 1 KB (16 384 pages of 512
+bytes); 41 hold the superblock, the indirect FAT and the FAT, and the two
+backup erase blocks (2 x 8 clusters) are reserved, which leaves 8135
+allocatable clusters (the superblock's `alloc_end`, 8 330 240 bytes). Used
+clusters are counted like MCMAN does: a file takes ceil(size / 1024), a
+directory ceil((entries + 2) / 2) for its 512-byte entries. A new card
+reports 8134 free (the root directory's cluster); with the game's save it
+reports 7857: 272 for the six files, 4 for `BASLUS-20940/` (8 entries)
+and 1 more for the root (3 entries). Writes and Mkdir that would not fit get -3.
+
+**The save** (`BASLUS-20940/`, 276 KB): `icon.sys` (964 bytes, `PS2D`),
+`yugi1.ico`, `yugi2.ico`, `yugi3.ico` (80 448 bytes each), `file0`
+(31 040) and the system data `BASLUS-20940` (2 312). At boot the game opens
+`/BASLUS-20940/BASLUS-20940` (RDWR); -4 gives "System save data could not
+be found. Create new system save data? Yes/No"; CROSS on Yes makes the
+directory and writes the six files.
 
 ## Next blockers
 
@@ -85,7 +176,7 @@ its own exact rounding and is unaffected).
   play them instead of skipping.
 * Sound: `ps2rt/sound.c` answers the status words silently; the mixer of
   docs/ygo/sound.md section 7 replaces it.
-* Memory card: MCSERV `0x80000400` answers zeros after init (GetInfo
-  fno 1 included), so the game reports no card; past that screen needs
-  pad input (`--input`) or a memory-card model.
+* Memory card: slot 2 is always empty (the game polls it with GetInfo
+  and is happy); a card full of other games' saves, card removal and
+  sceMcGetEntSpace's exact value are untested (see "Memory card").
 * CDVD: N-command fno 0xe (status poll in sceCdRead's wrapper) answers 0.
