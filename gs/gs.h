@@ -1,0 +1,169 @@
+/* gs.h -- a portable C99 model of the PS2 Graphics Synthesizer.
+ *
+ * Used as the PC reference renderer for the Yu-Gi-Oh! CMC port and as the
+ * semantic reference for the 3DS (PICA200) back end. See docs/ygo/gs.md.
+ *
+ * The core (gs_mem.c, gs_gif.c, gs_draw.c, gs_display.c) depends on the C
+ * library only (string.h, stdlib.h, math.h) and assumes a little-endian
+ * host (x86, ARM11 -- the 3DS -- both are). There is one GS: the state is
+ * a global, like the hardware.
+ *
+ * Feeding it:
+ *   gs_write_priv(GS_PMODE, v)        privileged registers (0x12000000 + off)
+ *   gs_gif_transfer(path, q, n)       GIF packets (PATH1 xgkick, PATH2 VIF1
+ *                                     DIRECT, PATH3 GIF DMA); a packet may be
+ *                                     split over several calls
+ *   gs_vsync()                        once per field: flips CSR.FIELD and
+ *                                     raises VSINT
+ * Reading it:
+ *   gs_readback_display(rgba, &w, &h) the displayed picture, 640x448 RGBA8
+ *   gs_read_priv(GS_CSR)              CSR (SIGNAL/FINISH/VSINT/FIELD...)
+ *   gs_read_transfer(q, n)            local->host transfer data
+ */
+#ifndef GS_H
+#define GS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* One GIF quadword, little endian: lo = bits 0..63, hi = bits 64..127. */
+typedef struct gs_u128 { uint64_t lo, hi; } gs_u128;
+
+#define GS_VRAM_SIZE (4u * 1024u * 1024u)
+
+/* The readback picture size (a full NTSC interlaced frame). */
+#define GS_OUT_W 640
+#define GS_OUT_H 448
+
+/* ---- privileged registers: offsets from 0x12000000 ---- */
+enum {
+    GS_PMODE    = 0x0000,
+    GS_SMODE1   = 0x0010,
+    GS_SMODE2   = 0x0020,
+    GS_SRFSH    = 0x0030,
+    GS_SYNCH1   = 0x0040,
+    GS_SYNCH2   = 0x0050,
+    GS_SYNCV    = 0x0060,
+    GS_DISPFB1  = 0x0070,
+    GS_DISPLAY1 = 0x0080,
+    GS_DISPFB2  = 0x0090,
+    GS_DISPLAY2 = 0x00a0,
+    GS_EXTBUF   = 0x00b0,
+    GS_EXTDATA  = 0x00c0,
+    GS_EXTWRITE = 0x00d0,
+    GS_BGCOLOR  = 0x00e0,
+    GS_CSR      = 0x1000,
+    GS_IMR      = 0x1010,
+    GS_BUSDIR   = 0x1040,
+    GS_SIGLBLID = 0x1080
+};
+
+/* CSR bits */
+#define GS_CSR_SIGNAL (1u << 0)
+#define GS_CSR_FINISH (1u << 1)
+#define GS_CSR_HSINT  (1u << 2)
+#define GS_CSR_VSINT  (1u << 3)
+#define GS_CSR_EDWINT (1u << 4)
+#define GS_CSR_FLUSH  (1u << 8)
+#define GS_CSR_RESET  (1u << 9)
+#define GS_CSR_NFIELD (1u << 12)
+#define GS_CSR_FIELD  (1u << 13)
+
+/* ---- general registers (A+D addresses) ---- */
+enum {
+    GS_PRIM = 0x00, GS_RGBAQ = 0x01, GS_ST = 0x02, GS_UV = 0x03,
+    GS_XYZF2 = 0x04, GS_XYZ2 = 0x05, GS_TEX0_1 = 0x06, GS_TEX0_2 = 0x07,
+    GS_CLAMP_1 = 0x08, GS_CLAMP_2 = 0x09, GS_FOG = 0x0a,
+    GS_XYZF3 = 0x0c, GS_XYZ3 = 0x0d,
+    GS_TEX1_1 = 0x14, GS_TEX1_2 = 0x15, GS_TEX2_1 = 0x16, GS_TEX2_2 = 0x17,
+    GS_XYOFFSET_1 = 0x18, GS_XYOFFSET_2 = 0x19,
+    GS_PRMODECONT = 0x1a, GS_PRMODE = 0x1b, GS_TEXCLUT = 0x1c,
+    GS_SCANMSK = 0x22,
+    GS_MIPTBP1_1 = 0x34, GS_MIPTBP1_2 = 0x35,
+    GS_MIPTBP2_1 = 0x36, GS_MIPTBP2_2 = 0x37,
+    GS_TEXA = 0x3b, GS_FOGCOL = 0x3d, GS_TEXFLUSH = 0x3f,
+    GS_SCISSOR_1 = 0x40, GS_SCISSOR_2 = 0x41,
+    GS_ALPHA_1 = 0x42, GS_ALPHA_2 = 0x43,
+    GS_DIMX = 0x44, GS_DTHE = 0x45, GS_COLCLAMP = 0x46,
+    GS_TEST_1 = 0x47, GS_TEST_2 = 0x48, GS_PABE = 0x49,
+    GS_FBA_1 = 0x4a, GS_FBA_2 = 0x4b,
+    GS_FRAME_1 = 0x4c, GS_FRAME_2 = 0x4d,
+    GS_ZBUF_1 = 0x4e, GS_ZBUF_2 = 0x4f,
+    GS_BITBLTBUF = 0x50, GS_TRXPOS = 0x51, GS_TRXREG = 0x52,
+    GS_TRXDIR = 0x53, GS_HWREG = 0x54,
+    GS_SIGNAL = 0x60, GS_FINISH = 0x61, GS_LABEL = 0x62
+};
+
+/* ---- pixel storage modes ---- */
+enum {
+    GS_PSMCT32 = 0x00, GS_PSMCT24 = 0x01, GS_PSMCT16 = 0x02,
+    GS_PSMCT16S = 0x0a, GS_PSMT8 = 0x13, GS_PSMT4 = 0x14,
+    GS_PSMT8H = 0x1b, GS_PSMT4HL = 0x24, GS_PSMT4HH = 0x2c,
+    GS_PSMZ32 = 0x30, GS_PSMZ24 = 0x31, GS_PSMZ16 = 0x32, GS_PSMZ16S = 0x3a
+};
+
+/* primitive types */
+enum {
+    GS_POINT = 0, GS_LINE = 1, GS_LINESTRIP = 2, GS_TRIANGLE = 3,
+    GS_TRISTRIP = 4, GS_TRIFAN = 5, GS_SPRITE = 6
+};
+
+/* ---- lifecycle ---- */
+void gs_init(void);            /* also a full reset: VRAM cleared */
+
+/* ---- privileged registers ---- */
+void gs_write_priv(uint32_t reg, uint64_t v);  /* reg: offset or full address */
+uint64_t gs_read_priv(uint32_t reg);
+
+/* ---- GIF ---- */
+void gs_gif_transfer(int path, const gs_u128 *qwords, size_t n);
+/* One general register write (what A+D does). */
+void gs_write_reg(int addr, uint64_t v);
+/* True when the path is between packets (no GIFtag pending). */
+int gs_gif_idle(int path);
+
+/* ---- signals ---- */
+/* Called when SIGNAL/FINISH/VSINT become set and are unmasked by IMR.
+ * bits: the GS_CSR_* bits that were just raised. */
+typedef void (*gs_irq_fn)(void *user, uint32_t bits);
+void gs_set_irq_callback(gs_irq_fn fn, void *user);
+void gs_vsync(void);           /* toggle FIELD, set VSINT */
+
+/* ---- output ---- */
+/* The displayed picture per PMODE/SMODE2/DISPFB/DISPLAY/BGCOLOR, scaled to
+ * GS_OUT_W x GS_OUT_H RGBA8 (alpha 255). rgba must hold W*H*4 bytes.
+ * Returns 0 when neither circuit is enabled (the picture is BGCOLOR). */
+int gs_readback_display(uint8_t *rgba, int *w, int *h);
+/* Interlace handling for half-height (FFMD=1 FRAME-mode) displays:
+ * 0 = line doubling (default), 1 = weave the current field into the
+ * persistent frame (call once per field). */
+void gs_set_deinterlace(int weave);
+
+/* Local->host transfer: after TRXDIR=1 the data is queued; returns the
+ * qwords copied. */
+size_t gs_read_transfer(gs_u128 *out, size_t n);
+
+/* ---- direct access (tools, tests) ---- */
+uint8_t *gs_vram(void);
+uint32_t gs_mem_read(int psm, uint32_t bp, uint32_t bw, int x, int y);
+void gs_mem_write(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v);
+/* Address of a pixel in the PSM's own units (32-bit word for the 32/24-bit
+ * and the 8H/4HL/4HH modes, halfword for 16-bit, byte for 8-bit, nibble
+ * for 4-bit). */
+uint32_t gs_mem_addr(int psm, uint32_t bp, uint32_t bw, int x, int y);
+/* Bits per pixel as stored (32 for T8H/T4HL/T4HH: they live in a word). */
+int gs_psm_bits(int psm);
+/* Statistics since gs_init. */
+typedef struct gs_stats {
+    uint64_t prims, pixels, qwords, transfers_bytes;
+} gs_stats;
+const gs_stats *gs_get_stats(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -1,0 +1,129 @@
+/* gs_internal.h -- GS state shared by the core files. Not a public API. */
+#ifndef GS_INTERNAL_H
+#define GS_INTERNAL_H
+
+#include "gs.h"
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t s32;
+typedef int64_t s64;
+
+/* bit field of a 64-bit register */
+#define GS_BITS(v, lo, n) ((u32)(((v) >> (lo)) & ((1ull << (n)) - 1)))
+
+/* ---- swizzle tables (gs_mem.c) ----
+ * Offset of pixel (x, y) inside one 8 KB page, in the PSM's units. */
+extern u16 gs_tab32[32][64];    /* PSMCT32/24, T8H/T4HL/T4HH: word */
+extern u16 gs_tabz32[32][64];   /* PSMZ32/24 */
+extern u16 gs_tab16[64][64];    /* PSMCT16: halfword */
+extern u16 gs_tab16s[64][64];   /* PSMCT16S */
+extern u16 gs_tabz16[64][64];   /* PSMZ16 */
+extern u16 gs_tabz16s[64][64];  /* PSMZ16S */
+extern u16 gs_tab8[64][128];    /* PSMT8: byte */
+extern u16 gs_tab4[128][128];   /* PSMT4: nibble */
+
+extern union gs_vram_u { u8 b[GS_VRAM_SIZE]; u16 h[GS_VRAM_SIZE / 2];
+                         u32 w[GS_VRAM_SIZE / 4]; u64 d[GS_VRAM_SIZE / 8]; } gs_mem;
+
+void gs_tables_init(void);
+
+/* Addresses. bp: block pointer (256-byte units), bw: buffer width in 64
+ * pixel units. Coordinates wrap at 2048 like the hardware's 11-bit ones. */
+static inline u32 gs_a32(u16 (*t)[64], u32 bp, u32 bw, u32 x, u32 y)
+{
+    x &= 2047; y &= 2047;
+    return (bp * 64u + ((y >> 5) * bw + (x >> 6)) * 2048u + t[y & 31][x & 63]) & 0xfffffu;
+}
+static inline u32 gs_a16(u16 (*t)[64], u32 bp, u32 bw, u32 x, u32 y)
+{
+    x &= 2047; y &= 2047;
+    return (bp * 128u + ((y >> 6) * bw + (x >> 6)) * 4096u + t[y & 63][x & 63]) & 0x1fffffu;
+}
+static inline u32 gs_a8(u32 bp, u32 bw, u32 x, u32 y)
+{
+    x &= 2047; y &= 2047;
+    return (bp * 256u + ((y >> 6) * (bw >> 1) + (x >> 7)) * 8192u + gs_tab8[y & 63][x & 127]) & 0x3fffffu;
+}
+static inline u32 gs_a4(u32 bp, u32 bw, u32 x, u32 y)
+{
+    x &= 2047; y &= 2047;
+    return (bp * 512u + ((y >> 7) * (bw >> 1) + (x >> 7)) * 16384u + gs_tab4[y & 127][x & 127]) & 0x7fffffu;
+}
+
+/* ---- state ---- */
+typedef struct GSVertex {
+    s32 x, y;          /* 12.4 primitive coordinates (before XYOFFSET) */
+    u32 z;
+    u8 r, g, b, a, f;
+    float s, t, q;
+    s32 u, v;          /* 10.4 texel coordinates */
+} GSVertex;
+
+typedef struct GSContext {
+    u64 tex0, clamp, tex1, xyoffset, miptbp1, miptbp2, scissor, alpha,
+        test, fba, frame, zbuf;
+} GSContext;
+
+typedef struct GSPath {
+    int active;        /* a GIFtag is being processed */
+    int flg, nreg, eop, pre;
+    u32 nloop;         /* loops left */
+    int reg;           /* next register in the loop */
+    u8 regs[16];
+    u64 prim;
+} GSPath;
+
+typedef struct GSTransfer {
+    int dir;           /* 0 host->local, 1 local->host, 2 local->local, 3 off */
+    int psm;
+    u32 bp, bw;
+    u32 x0, y0, w, h;  /* destination rectangle */
+    u32 x, y;          /* the next pixel (relative) */
+    u8 pend[8];
+    int npend;
+} GSTransfer;
+
+typedef struct GSState {
+    /* privileged */
+    u64 pmode, smode1, smode2, srfsh, synch1, synch2, syncv;
+    u64 dispfb[2], display[2], extbuf, extdata, extwrite, bgcolor;
+    u64 csr, imr, busdir, siglblid;
+    /* general */
+    u64 prim, prmodecont, prmode, rgbaq, st, uv, fog, texclut, scanmsk;
+    u64 texa, fogcol, dimx, dthe, colclamp, pabe;
+    u64 bitbltbuf, trxpos, trxreg, trxdir;
+    GSContext ctx[2];
+    float packed_q;    /* PACKED ST's Q, applied by the next RGBAQ */
+    /* vertex queue */
+    GSVertex vq[3];
+    int nv;
+    /* CLUT buffer: 512 halfwords (a CT32 entry is lo at i, hi at i+256) */
+    u16 clut[512];
+    u32 cbp0, cbp1;
+    GSPath path[4];
+    GSTransfer trx;
+    u8 *rd_buf;        /* local->host data */
+    size_t rd_len, rd_pos;
+    gs_irq_fn irq;
+    void *irq_user;
+    int weave;
+    gs_stats stats;
+} GSState;
+
+extern GSState gs;
+
+/* gs_mem.c */
+void gs_trx_start(void);                    /* TRXDIR written */
+void gs_trx_write(const u8 *data, size_t n);/* HWREG / IMAGE bytes */
+void gs_clut_load(u64 tex0);                /* on TEX0/TEX2 with CLD */
+
+/* gs_draw.c */
+void gs_vertex_kick(const GSVertex *v, int draw);
+
+/* gs_gif.c */
+void gs_raise(u32 bits);
+
+#endif

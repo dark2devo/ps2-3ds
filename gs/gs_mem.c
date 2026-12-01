@@ -1,0 +1,397 @@
+/* gs_mem.c -- GS local memory: the swizzled layouts, pixel access,
+ * BITBLT transfers and the CLUT buffer.
+ *
+ * Layout (GS User's Manual, "local memory"; also described by the GSdx/
+ * PCSX2 sources -- this is an independent implementation):
+ *
+ *   4 MB = 512 pages of 8 KB; page = 32 blocks of 256 bytes;
+ *   block = 4 columns of 64 bytes (16 words).
+ *
+ *   PSM      page      block   column   blocks in a page
+ *   CT32     64x32     8x8     8x2      bt32 (8 wide, 4 high)
+ *   CT16     64x64     16x8    16x2     bt16 (4 wide, 8 high)
+ *   CT16S    64x64     16x8    16x2     bt16s
+ *   T8       128x64    16x16   16x4     bt32
+ *   T4       128x128   32x16   32x4     bt16
+ *   Z32/Z16/Z16S: as CT32/CT16/CT16S with the block number XOR 0x18
+ *   CT24, Z24, T8H, T4HL, T4HH: the 32-bit layout (CT32 / Z32), using
+ *   bits 0-23, 0-23, 24-31, 24-27 and 28-31 of the word.
+ *
+ * Inside a column the 16 words sit like CT32's 8x2 pixels:
+ *
+ *     col32 =  0  1  4  5  8  9 12 13
+ *              2  3  6  7 10 11 14 15
+ *
+ *   CT32: pixel (x, y) -> word col32[y&1][x&7]
+ *   CT16: halfword 2*col32[y&1][x&7] + ((x>>3)&1)    (16x2 pixels)
+ *   T8:   byte 4*col32[y&1][(x+4r)&7] + 2*((x>>3)&1) + ((y>>1)&1)
+ *   T4:   nibble 8*col32[y&1][(x+4r)&7] + 2*((x>>3)&3) + ((y>>1)&1)
+ *         where r = ((y>>1) ^ (y>>2)) & 1: the 4-row T8/T4 columns rotate
+ *         their word order by half a row on rows 2-3 of even columns and
+ *         rows 0-1 of odd columns (y relative to the block).
+ *
+ * The block number is added (not ORed) to BP like the hardware, so a BP
+ * that is not page aligned shifts every block of the buffer.
+ */
+#include <stdlib.h>
+#include <string.h>
+
+#include "gs_internal.h"
+
+union gs_vram_u gs_mem;
+
+u16 gs_tab32[32][64], gs_tabz32[32][64];
+u16 gs_tab16[64][64], gs_tab16s[64][64], gs_tabz16[64][64], gs_tabz16s[64][64];
+u16 gs_tab8[64][128];
+u16 gs_tab4[128][128];
+
+static const u8 bt32[4][8] = {
+    {  0,  1,  4,  5, 16, 17, 20, 21 },
+    {  2,  3,  6,  7, 18, 19, 22, 23 },
+    {  8,  9, 12, 13, 24, 25, 28, 29 },
+    { 10, 11, 14, 15, 26, 27, 30, 31 },
+};
+static const u8 bt16[8][4] = {
+    {  0,  2,  8, 10 }, {  1,  3,  9, 11 }, {  4,  6, 12, 14 }, {  5,  7, 13, 15 },
+    { 16, 18, 24, 26 }, { 17, 19, 25, 27 }, { 20, 22, 28, 30 }, { 21, 23, 29, 31 },
+};
+static const u8 bt16s[8][4] = {
+    {  0,  2, 16, 18 }, {  1,  3, 17, 19 }, {  8, 10, 24, 26 }, {  9, 11, 25, 27 },
+    {  4,  6, 20, 22 }, {  5,  7, 21, 23 }, { 12, 14, 28, 30 }, { 13, 15, 29, 31 },
+};
+static const u8 col32[2][8] = {
+    { 0, 1, 4, 5,  8,  9, 12, 13 },
+    { 2, 3, 6, 7, 10, 11, 14, 15 },
+};
+
+void gs_tables_init(void)
+{
+    int x, y;
+    for (y = 0; y < 32; y++)
+        for (x = 0; x < 64; x++) {
+            u32 blk = bt32[y >> 3][x >> 3];
+            u32 in = ((y >> 1) & 3) * 16 + col32[y & 1][x & 7];
+            gs_tab32[y][x] = (u16)(blk * 64 + in);
+            gs_tabz32[y][x] = (u16)((blk ^ 0x18) * 64 + in);
+        }
+    for (y = 0; y < 64; y++)
+        for (x = 0; x < 64; x++) {
+            u32 in = ((y >> 1) & 3) * 32 + col32[y & 1][x & 7] * 2 + ((x >> 3) & 1);
+            u32 b = bt16[y >> 3][x >> 4], bs = bt16s[y >> 3][x >> 4];
+            gs_tab16[y][x] = (u16)(b * 128 + in);
+            gs_tab16s[y][x] = (u16)(bs * 128 + in);
+            gs_tabz16[y][x] = (u16)((b ^ 0x18) * 128 + in);
+            gs_tabz16s[y][x] = (u16)((bs ^ 0x18) * 128 + in);
+        }
+    for (y = 0; y < 64; y++)
+        for (x = 0; x < 128; x++) {
+            u32 yy = y & 15, r = ((yy >> 1) ^ (yy >> 2)) & 1;
+            u32 w = col32[yy & 1][(x + 4 * r) & 7];
+            u32 in = (yy >> 2) * 64 + w * 4 + ((x >> 3) & 1) * 2 + ((yy >> 1) & 1);
+            gs_tab8[y][x] = (u16)(bt32[y >> 4][x >> 4] * 256 + in);
+        }
+    for (y = 0; y < 128; y++)
+        for (x = 0; x < 128; x++) {
+            u32 yy = y & 15, r = ((yy >> 1) ^ (yy >> 2)) & 1;
+            u32 w = col32[yy & 1][(x + 4 * r) & 7];
+            u32 in = (yy >> 2) * 128 + w * 8 + ((x >> 3) & 3) * 2 + ((yy >> 1) & 1);
+            gs_tab4[y][x] = (u16)(bt16[y >> 4][x >> 5] * 512 + in);
+        }
+}
+
+uint8_t *gs_vram(void) { return gs_mem.b; }
+
+int gs_psm_bits(int psm)
+{
+    switch (psm) {
+    case GS_PSMCT32: case GS_PSMZ32: return 32;
+    case GS_PSMCT24: case GS_PSMZ24: return 24;
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S: return 16;
+    case GS_PSMT8: return 8;
+    case GS_PSMT4: return 4;
+    case GS_PSMT8H: case GS_PSMT4HL: case GS_PSMT4HH: return 32;
+    default: return 32;
+    }
+}
+
+uint32_t gs_mem_addr(int psm, uint32_t bp, uint32_t bw, int x, int y)
+{
+    switch (psm) {
+    default:
+    case GS_PSMCT32: case GS_PSMCT24: case GS_PSMT8H: case GS_PSMT4HL: case GS_PSMT4HH:
+        return gs_a32(gs_tab32, bp, bw, (u32)x, (u32)y);
+    case GS_PSMZ32: case GS_PSMZ24:
+        return gs_a32(gs_tabz32, bp, bw, (u32)x, (u32)y);
+    case GS_PSMCT16: return gs_a16(gs_tab16, bp, bw, (u32)x, (u32)y);
+    case GS_PSMCT16S: return gs_a16(gs_tab16s, bp, bw, (u32)x, (u32)y);
+    case GS_PSMZ16: return gs_a16(gs_tabz16, bp, bw, (u32)x, (u32)y);
+    case GS_PSMZ16S: return gs_a16(gs_tabz16s, bp, bw, (u32)x, (u32)y);
+    case GS_PSMT8: return gs_a8(bp, bw, (u32)x, (u32)y);
+    case GS_PSMT4: return gs_a4(bp, bw, (u32)x, (u32)y);
+    }
+}
+
+uint32_t gs_mem_read(int psm, uint32_t bp, uint32_t bw, int x, int y)
+{
+    u32 a = gs_mem_addr(psm, bp, bw, x, y);
+    switch (psm) {
+    case GS_PSMCT32: case GS_PSMZ32: return gs_mem.w[a];
+    case GS_PSMCT24: case GS_PSMZ24: return gs_mem.w[a] & 0xffffffu;
+    case GS_PSMT8H: return gs_mem.w[a] >> 24;
+    case GS_PSMT4HL: return (gs_mem.w[a] >> 24) & 15;
+    case GS_PSMT4HH: return gs_mem.w[a] >> 28;
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S: return gs_mem.h[a];
+    case GS_PSMT8: return gs_mem.b[a];
+    case GS_PSMT4: return (gs_mem.b[a >> 1] >> ((a & 1) * 4)) & 15;
+    default: return gs_mem.w[a];
+    }
+}
+
+void gs_mem_write(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v)
+{
+    u32 a = gs_mem_addr(psm, bp, bw, x, y);
+    switch (psm) {
+    case GS_PSMCT32: case GS_PSMZ32: gs_mem.w[a] = v; break;
+    case GS_PSMCT24: case GS_PSMZ24:
+        gs_mem.w[a] = (gs_mem.w[a] & 0xff000000u) | (v & 0xffffffu); break;
+    case GS_PSMT8H: gs_mem.w[a] = (gs_mem.w[a] & 0x00ffffffu) | (v << 24); break;
+    case GS_PSMT4HL: gs_mem.w[a] = (gs_mem.w[a] & 0xf0ffffffu) | ((v & 15) << 24); break;
+    case GS_PSMT4HH: gs_mem.w[a] = (gs_mem.w[a] & 0x0fffffffu) | ((v & 15) << 28); break;
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S:
+        gs_mem.h[a] = (u16)v; break;
+    case GS_PSMT8: gs_mem.b[a] = (u8)v; break;
+    case GS_PSMT4: {
+        u8 *p = &gs_mem.b[a >> 1];
+        int sh = (a & 1) * 4;
+        *p = (u8)((*p & ~(15 << sh)) | ((v & 15) << sh));
+        break;
+    }
+    default: gs_mem.w[a] = v; break;
+    }
+}
+
+/* ---- transfers ---- */
+
+/* host-side bits per pixel of a transfer */
+static int trx_bits(int psm)
+{
+    switch (psm) {
+    case GS_PSMT8: case GS_PSMT8H: return 8;
+    case GS_PSMT4: case GS_PSMT4HL: case GS_PSMT4HH: return 4;
+    default: return gs_psm_bits(psm);
+    }
+}
+
+static void trx_next(GSTransfer *t)
+{
+    if (++t->x >= t->w) {
+        t->x = 0;
+        if (++t->y >= t->h) t->dir = 3;   /* done */
+    }
+}
+
+static void trx_put(GSTransfer *t, u32 v)
+{
+    gs_mem_write(t->psm, t->bp, t->bw, (int)((t->x0 + t->x) & 2047),
+                 (int)((t->y0 + t->y) & 2047), v);
+    trx_next(t);
+}
+
+static void local_to_local(void)
+{
+    u64 b = gs.bitbltbuf, p = gs.trxpos;
+    int spsm = GS_BITS(b, 24, 6), dpsm = GS_BITS(b, 56, 6);
+    u32 sbp = GS_BITS(b, 0, 14), sbw = GS_BITS(b, 16, 6);
+    u32 dbp = GS_BITS(b, 32, 14), dbw = GS_BITS(b, 48, 6);
+    int sx = GS_BITS(p, 0, 11), sy = GS_BITS(p, 16, 11);
+    int dx = GS_BITS(p, 32, 11), dy = GS_BITS(p, 48, 11), dir = GS_BITS(p, 59, 2);
+    int w = GS_BITS(gs.trxreg, 0, 12), h = GS_BITS(gs.trxreg, 32, 12);
+    int i, j;
+    /* DIR: 0 upper-left -> lower-right, 1 lower-left -> upper-right,
+     *      2 upper-right -> lower-left, 3 lower-right -> upper-left */
+    for (j = 0; j < h; j++) {
+        int y = (dir & 1) ? h - 1 - j : j;
+        for (i = 0; i < w; i++) {
+            int x = (dir & 2) ? w - 1 - i : i;
+            u32 v = gs_mem_read(spsm, sbp, sbw, (sx + x) & 2047, (sy + y) & 2047);
+            gs_mem_write(dpsm, dbp, dbw, (dx + x) & 2047, (dy + y) & 2047, v);
+        }
+    }
+    gs.stats.transfers_bytes += (u64)w * h * (u64)trx_bits(dpsm) / 8;
+}
+
+static void local_to_host(void)
+{
+    u64 b = gs.bitbltbuf, p = gs.trxpos;
+    int spsm = GS_BITS(b, 24, 6);
+    u32 sbp = GS_BITS(b, 0, 14), sbw = GS_BITS(b, 16, 6);
+    int sx = GS_BITS(p, 0, 11), sy = GS_BITS(p, 16, 11);
+    int w = GS_BITS(gs.trxreg, 0, 12), h = GS_BITS(gs.trxreg, 32, 12);
+    int bits = trx_bits(spsm), x, y;
+    size_t n = ((size_t)w * h * bits / 8 + 15) & ~(size_t)15, o = 0;
+    u8 *buf = (u8 *)calloc(n ? n : 16, 1);
+    u32 nib = 0;
+    if (!buf) return;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++) {
+            u32 v = gs_mem_read(spsm, sbp, sbw, (sx + x) & 2047, (sy + y) & 2047);
+            switch (bits) {
+            case 32: memcpy(buf + o, &v, 4); o += 4; break;
+            case 24: buf[o] = (u8)v; buf[o + 1] = (u8)(v >> 8); buf[o + 2] = (u8)(v >> 16); o += 3; break;
+            case 16: buf[o] = (u8)v; buf[o + 1] = (u8)(v >> 8); o += 2; break;
+            case 8: buf[o++] = (u8)v; break;
+            case 4:
+                if (nib & 1) buf[o++] |= (u8)((v & 15) << 4);
+                else buf[o] = (u8)(v & 15);
+                nib++;
+                break;
+            }
+        }
+    free(gs.rd_buf);
+    gs.rd_buf = buf;
+    gs.rd_len = n;
+    gs.rd_pos = 0;
+}
+
+size_t gs_read_transfer(gs_u128 *out, size_t n)
+{
+    size_t q = 0;
+    while (q < n && gs.rd_buf && gs.rd_pos + 16 <= gs.rd_len) {
+        memcpy(&out[q].lo, gs.rd_buf + gs.rd_pos, 8);
+        memcpy(&out[q].hi, gs.rd_buf + gs.rd_pos + 8, 8);
+        gs.rd_pos += 16;
+        q++;
+    }
+    return q;
+}
+
+void gs_trx_start(void)
+{
+    GSTransfer *t = &gs.trx;
+    u64 b = gs.bitbltbuf, p = gs.trxpos;
+    t->dir = GS_BITS(gs.trxdir, 0, 2);
+    t->npend = 0;
+    switch (t->dir) {
+    case 0:
+        t->psm = GS_BITS(b, 56, 6);
+        t->bp = GS_BITS(b, 32, 14);
+        t->bw = GS_BITS(b, 48, 6);
+        t->x0 = GS_BITS(p, 32, 11);
+        t->y0 = GS_BITS(p, 48, 11);
+        t->w = GS_BITS(gs.trxreg, 0, 12);
+        t->h = GS_BITS(gs.trxreg, 32, 12);
+        t->x = t->y = 0;
+        if (!t->w || !t->h) t->dir = 3;
+        break;
+    case 1: local_to_host(); t->dir = 3; break;
+    case 2: local_to_local(); t->dir = 3; break;
+    default: break;
+    }
+}
+
+void gs_trx_write(const u8 *d, size_t n)
+{
+    GSTransfer *t = &gs.trx;
+    size_t i = 0;
+    int bits;
+    if (t->dir != 0) return;
+    bits = trx_bits(t->psm);
+    gs.stats.transfers_bytes += n;
+    switch (bits) {
+    case 32:
+        while (i < n && t->dir == 0) {
+            t->pend[t->npend++] = d[i++];
+            if (t->npend == 4) {
+                trx_put(t, (u32)t->pend[0] | (u32)t->pend[1] << 8 |
+                           (u32)t->pend[2] << 16 | (u32)t->pend[3] << 24);
+                t->npend = 0;
+            }
+        }
+        break;
+    case 24:
+        while (i < n && t->dir == 0) {
+            t->pend[t->npend++] = d[i++];
+            if (t->npend == 3) {
+                trx_put(t, (u32)t->pend[0] | (u32)t->pend[1] << 8 | (u32)t->pend[2] << 16);
+                t->npend = 0;
+            }
+        }
+        break;
+    case 16:
+        while (i < n && t->dir == 0) {
+            t->pend[t->npend++] = d[i++];
+            if (t->npend == 2) {
+                trx_put(t, (u32)t->pend[0] | (u32)t->pend[1] << 8);
+                t->npend = 0;
+            }
+        }
+        break;
+    case 8:
+        while (i < n && t->dir == 0) trx_put(t, d[i++]);
+        break;
+    case 4:
+        while (i < n && t->dir == 0) {
+            trx_put(t, d[i] & 15);
+            if (t->dir == 0) trx_put(t, d[i] >> 4);
+            i++;
+        }
+        break;
+    }
+}
+
+/* ---- CLUT ---- */
+
+static int psm_indexed(int psm)
+{
+    return psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMT8H ||
+           psm == GS_PSMT4HL || psm == GS_PSMT4HH;
+}
+
+void gs_clut_load(u64 tex0)
+{
+    int psm = GS_BITS(tex0, 20, 6);
+    u32 cbp = GS_BITS(tex0, 37, 14);
+    int cpsm = GS_BITS(tex0, 51, 4), csm = GS_BITS(tex0, 55, 1);
+    int csa = GS_BITS(tex0, 56, 5), cld = GS_BITS(tex0, 61, 3);
+    int eight, n, i, off;
+    if (!psm_indexed(psm)) return;
+    switch (cld) {
+    case 1: break;
+    case 2: gs.cbp0 = cbp; break;
+    case 3: gs.cbp1 = cbp; break;
+    case 4: if (cbp == gs.cbp0) return; gs.cbp0 = cbp; break;
+    case 5: if (cbp == gs.cbp1) return; gs.cbp1 = cbp; break;
+    default: return;
+    }
+    eight = psm == GS_PSMT8 || psm == GS_PSMT8H;
+    n = eight ? 256 : 16;
+    /* CT32: CSA picks one of 16 sets of 16 (the high halves live 256
+     * halfwords up); CT16: one of 32 sets. 8-bit CLUTs ignore CSA. */
+    off = eight ? 0 : (cpsm == GS_PSMCT32 ? (csa & 15) : csa) * 16;
+    for (i = 0; i < n; i++) {
+        int x, y;
+        u32 bw = 1, v;
+        u32 bp = cbp;
+        if (csm == 0) {
+            if (eight) {
+                /* CSM1: 16x16, index bits 3 and 4 swapped */
+                int p = (i & 0xe7) | ((i & 8) << 1) | ((i & 16) >> 1);
+                x = p & 15; y = p >> 4;
+            } else {
+                x = i & 7; y = i >> 3;   /* 8x2 */
+            }
+        } else {
+            /* CSM2: one line at (COU*16, CBV) of a CBW*64-wide buffer */
+            bw = GS_BITS(gs.texclut, 0, 6);
+            x = GS_BITS(gs.texclut, 6, 6) * 16 + i;
+            y = GS_BITS(gs.texclut, 12, 10);
+        }
+        v = gs_mem_read(cpsm == GS_PSMCT32 ? GS_PSMCT32 : cpsm, bp, bw, x, y);
+        if (cpsm == GS_PSMCT32 || cpsm == GS_PSMCT24) {
+            gs.clut[(off + i) & 255] = (u16)v;
+            gs.clut[256 + ((off + i) & 255)] = (u16)(v >> 16);
+        } else {
+            gs.clut[(off + i) & 511] = (u16)v;
+        }
+    }
+}
