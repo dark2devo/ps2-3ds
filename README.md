@@ -325,3 +325,41 @@ own licenses.
 ## AI Disclosure
 
 Claude Opus 5.5 was used to help make this project possible. Specifically, it decompiled the game in full and ported it to the 3DS, and helped me debug in Azahar, then I tested by myself on real hardware (on a New Nintendo 3DS XL).
+
+## Yu-Gi-Oh! Capsule Monster Coliseum (yugioh branch, early work)
+
+A second port has started on the `yugioh` branch: the PS2 game
+Yu-Gi-Oh! Capsule Monster Coliseum (SLUS-20940). Nothing of the game
+runs yet. What exists:
+
+- `ygo3ds/` -- the 3DS app shell (New 3DS only). At boot it writes
+  `sdmc:/ygocmc_log.txt`, checks that the disc's 19 main files are in
+  `sdmc:/YGOCMC/`, logs each with its size, shows how many it found and
+  waits for START. Its CIA, `YGO-CMC-3DS.cia`, has the title ID
+  `0004000009AE9A00`, so it installs beside the NFSHP2 port's
+  (`000400000EC54E00`). The HOME Menu banner and icon are plain
+  placeholders.
+- `tools/ygo_make_card.py` -- copies the disc's files to `<card>/YGOCMC/`.
+- `tools/build_ygo_cia.sh` -- builds the .3dsx and the CIA.
+
+To build (WSL or Linux with devkitPro; `makerom` and `bannertool` are the
+Windows binaries in `tools/3ds-bin`, run through WSL interop):
+
+```
+tools/build_ygo_cia.sh
+```
+
+The output is `ygo3ds/YGO-CMC-3DS.3dsx` and `ygo3ds/YGO-CMC-3DS.cia`.
+`make -C ygo3ds` alone builds the .3dsx.
+
+To make the card, copy the whole disc's root (its files plus `MOVIE/` and
+`IRX/`) into `PS2 Files/YGO-CMC`, or give the .iso (needs `bsdtar`):
+
+```
+python3 tools/ygo_make_card.py --card <SD card root>
+python3 tools/ygo_make_card.py --disc <disc>.iso --card <SD card root>
+```
+
+Files already on the card with the same size and time are skipped;
+`--dry-run` lists what would be copied. The disc's files take about
+2.1 GB.
