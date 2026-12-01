@@ -47,6 +47,19 @@ void vu_drain(VUState *vu)
         vu_syncp(vu, vu->p_ready);
 }
 
+#ifdef VU_PROFILE
+VUProf vu_prof;
+
+static void prof_add(uint32_t libpair, uint32_t pairs, uint64_t ns)
+{
+    if (libpair < VU_PROF_PAIRS) {
+        vu_prof.calls[libpair]++;
+        vu_prof.pairs[libpair] += pairs;
+        vu_prof.ns[libpair] += ns;
+    }
+}
+#endif
+
 int vu_exec(VUState *vu, uint32_t pc)
 {
     for (;;) {
@@ -74,6 +87,18 @@ int vu_exec(VUState *vu, uint32_t pc)
                 return VU_STOP_SPLIT;
             }
         }
+#ifdef VU_PROFILE
+        if (vu_prof.clock) {
+            uint32_t c0 = vu->cycle;
+            uint64_t x0 = vu_prof.excl ? *vu_prof.excl : 0;
+            uint64_t t0 = vu_prof.clock();
+            r = b->fn(vu, off - b->lo, base);
+            t0 = vu_prof.clock() - t0;
+            if (vu_prof.excl)
+                t0 -= *vu_prof.excl - x0;
+            prof_add(u - 1, vu->cycle - c0, t0);
+        } else
+#endif
         r = b->fn(vu, off - b->lo, base);
         if (r != VU_RET_JUMP)
             return r;

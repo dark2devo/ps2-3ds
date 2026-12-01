@@ -116,6 +116,21 @@ size_t vu_state_size(void);
 void   vu_state_save(const VUState *vu, uint8_t *out);
 void   vu_state_load(VUState *vu, const uint8_t *in);
 
+/* Built with -DVU_PROFILE: per library entry pair (where vu_exec entered
+ * a block), the dispatches, the model's cycles and the host time between
+ * entering the block and leaving it (vu_xgkick included). Counting runs
+ * while `clock` (ns) is set. */
+#ifdef VU_PROFILE
+#define VU_PROF_PAIRS 0x2800u
+typedef struct VUProf {
+    uint64_t (*clock)(void);
+    const uint64_t *excl;    /* optional: time to leave out (GS in XGKICK) */
+    uint32_t calls[VU_PROF_PAIRS];
+    uint64_t pairs[VU_PROF_PAIRS], ns[VU_PROF_PAIRS];
+} VUProf;
+extern VUProf vu_prof;
+#endif
+
 /* The generated module table (build-ygo/vu/vu_modules.c). */
 typedef int (*VUBlockFn)(VUState *vu, uint32_t entry, uint32_t base);
 typedef struct VUBlock {

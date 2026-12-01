@@ -29,6 +29,7 @@
 #include "rt.h"
 #include "sound_out.h"
 #include "gs.h"
+#include "vu_state.h"
 #include "../../gs/tools/png_write.h"
 
 /* each vsync: the displayed picture as a PNG when it changed */
@@ -123,12 +124,58 @@ static void prof_report(void)
     prof_last.steps = rt.frame_steps;
 }
 
+/* YGO_VU_PROF=1 with --profile: the hottest VU modules of each window
+ * (host time inside the module's code, the GS's XGKICK work left out) */
+static int vu_prof_on;
+
+static int cmp_desc(const void *a, const void *b)
+{
+    const uint64_t *x = (const uint64_t *)a, *y = (const uint64_t *)b;
+    return x[0] < y[0] ? 1 : x[0] > y[0] ? -1 : 0;
+}
+
+static void vu_prof_report(uint32_t n)
+{
+    static uint64_t row[256][4];   /* ns, pairs, calls, module */
+    uint32_t m, k, nm = vu_nmodules < 256 ? vu_nmodules : 256;
+    uint64_t tot = 0;
+    memset(row, 0, sizeof row);
+    for (m = 0; m < nm; m++)
+        row[m][3] = m;
+    for (k = 0; k < VU_PROF_PAIRS; k++) {
+        if (!vu_prof.calls[k])
+            continue;
+        for (m = 0; m < nm; m++)
+            if (k * 8 >= vu_modules[m].entry && k * 8 < vu_modules[m].end)
+                break;
+        if (m == nm)
+            continue;
+        row[m][0] += vu_prof.ns[k];
+        row[m][1] += vu_prof.pairs[k];
+        row[m][2] += vu_prof.calls[k];
+        tot += vu_prof.ns[k];
+    }
+    qsort(row, nm, sizeof row[0], cmp_desc);
+    for (m = 0; m < nm && m < 12 && row[m][0]; m++)
+        printf("  vu %-34s %6.3f ms/vsync %5.1f %%  %8.0f pairs/vsync "
+               "%6.0f calls/vsync\n", vu_modules[row[m][3]].name,
+               row[m][0] * 1e-6 / n, 100.0 * (double)row[m][0] / (double)tot,
+               (double)row[m][1] / n, (double)row[m][2] / n);
+    memset(vu_prof.calls, 0, sizeof vu_prof.calls);
+    memset(vu_prof.pairs, 0, sizeof vu_prof.pairs);
+    memset(vu_prof.ns, 0, sizeof vu_prof.ns);
+}
+
 static void on_frame_prof(uint32_t vsync, void *user)
 {
     if (user)
         on_frame(vsync, user);
-    if (rt.vsync_count - prof_last.vsync >= prof_every)
+    if (rt.vsync_count - prof_last.vsync >= prof_every) {
+        uint32_t n = rt.vsync_count - prof_last.vsync;
         prof_report();
+        if (vu_prof_on)
+            vu_prof_report(n);
+    }
 }
 
 static void usage(void)
@@ -194,6 +241,11 @@ int main(int argc, char **argv)
         cfg.clock = clock_ns;
         cfg.on_frame = on_frame_prof;
         prof_last.t = clock_ns();
+        if (getenv("YGO_VU_PROF")) {
+            vu_prof_on = 1;
+            vu_prof.clock = clock_ns;
+            vu_prof.excl = &rt.prof_gs_in_vu;
+        }
     }
     /* the EE FPU chops: round toward zero for all host float code */
     fesetround(FE_TOWARDZERO);

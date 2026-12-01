@@ -15,7 +15,7 @@ CC      ?= gcc
 OPT     ?= -O1
 INC     := -I$(ROOT)/ps2recomp/include -I$(ROOT)/ps2rt -I$(ROOT)/ps2recomp/vu \
            -I$(ROOT)/gs
-CFLAGS  := $(OPT) -g -std=gnu99 -Wall -Wextra -Wno-unused-parameter \
+CFLAGS  := $(OPT) -g -std=gnu99 -Wall -Wextra -Wno-unused-parameter -DVU_PROFILE \
            -Wno-format-truncation $(INC)
 GENFLAGS := $(OPT) -std=gnu99 -w -fno-strict-aliasing \
            -I$(ROOT)/ps2recomp/include -I$(GEN) -include $(ROOT)/ps2rt/rt_hook.h
