@@ -55,6 +55,9 @@ class Analysis(object):
         self.text_lo = text_lo if text_lo is not None else prog.base
         self.text_hi = text_hi if text_hi is not None else prog.end
         self.user_text_hi = text_hi is not None
+        # code outside .text proper (static constructors placed among the
+        # data): [(lo, hi)], traced like text but never grown into
+        self.extra_text = []
         self.funcs = {}             # addr -> Func
         self.jt_targets = set()     # case labels, never function entries
         self.rejected = {}          # addr -> reason, for the report
@@ -65,7 +68,22 @@ class Analysis(object):
     # ---- helpers ---------------------------------------------------------
 
     def in_text(self, a):
-        return self.text_lo <= a < self.text_hi and not a & 3
+        if a & 3:
+            return False
+        if self.text_lo <= a < self.text_hi:
+            return True
+        for lo, hi in self.extra_text:
+            if lo <= a < hi:
+                return True
+        return False
+
+    def in_extra(self, a):
+        return any(lo <= a < hi for lo, hi in self.extra_text)
+
+    def text_top(self):
+        """The highest traced address of .text proper."""
+        return max(a for f in self.funcs.values() for a in f.body
+                   if not self.in_extra(a))
 
     def w(self, a):
         return self.prog.word(a)
@@ -370,7 +388,7 @@ class Analysis(object):
             new_calls |= nxt
             todo = nxt
         if grew:
-            top = max(a for f in self.funcs.values() for a in f.body)
+            top = self.text_top()
             self.text_hi = (top + 4 + 15) & ~15
             self.log("text grows to 0x%08x" % self.text_hi)
         return new_calls
@@ -414,7 +432,7 @@ class Analysis(object):
             self.add(a, "extra")
         self.trace_all(set(self.funcs))
         if not self.user_text_hi:
-            top = max(a for f in self.funcs.values() for a in f.body)
+            top = self.text_top()
             self.text_hi = (top + 4 + 15) & ~15
             self.log("text: 0x%08x..0x%08x (end of traced code)"
                      % (self.text_lo, self.text_hi))

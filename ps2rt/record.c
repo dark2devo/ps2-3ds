@@ -42,7 +42,7 @@ void rt_rec(uint32_t kind, uint32_t a, uint32_t b, const void *data,
     }
     uint8_t *p = rt.rec + rt.rec_len;
     uint32_t h[4] = { kind, a, b, len };
-    uint64_t cy = rt.cycles;
+    uint64_t cy = rt_cycles;
     memcpy(p, h, 16);
     memcpy(p + 16, &cy, 8);
     if (len)

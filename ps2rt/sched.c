@@ -14,6 +14,7 @@
 #include "rt.h"
 
 Rt rt;
+uint64_t rt_cycles, rt_next_event;
 
 #define IRQ_STACK_TOP 0x00078000u   /* kernel RAM: the interrupt stack */
 #define THREAD_HOST_STACK (512u * 1024u)
@@ -189,18 +190,18 @@ void rt_update_next_event(void)
         if (rt.cbs[i].when < n)
             n = rt.cbs[i].when;
     }
-    rt.next_event = n;
+    rt_next_event = n;
 }
 
 void rt_events(void)
 {
-    if (rt.cycles >= rt.next_vblank_s) {
+    if (rt_cycles >= rt.next_vblank_s) {
         rt.next_vblank_e = rt.next_vblank_s +
                            (uint64_t)RT_VBLANK_LINES * RT_HSYNC_CYCLES;
         rt.next_vblank_s += RT_VSYNC_CYCLES;
         rt_hw_vblank_start();
     }
-    if (rt.cycles >= rt.next_vblank_e) {
+    if (rt_cycles >= rt.next_vblank_e) {
         rt.next_vblank_e = ~0ull;
         rt_hw_vblank_end();
     }
@@ -211,10 +212,10 @@ void rt_events(void)
 static int soft_due(void)
 {
     for (int i = 0; i < 64; i++)
-        if (rt.alarms[i].used && rt.alarms[i].when <= rt.cycles)
+        if (rt.alarms[i].used && rt.alarms[i].when <= rt_cycles)
             return 1;
     for (int i = 0; i < rt.ncbs; i++)
-        if (rt.cbs[i].when <= rt.cycles)
+        if (rt.cbs[i].when <= rt_cycles)
             return 1;
     return 0;
 }
@@ -284,7 +285,7 @@ void rt_deliver_irqs(void)
             any = 1;
             rt.i_stat &= ~(1u << c);
             rt_trace(RT_T_IRQ, "INTC %d at cycle %llu\n", c,
-                     (unsigned long long)rt.cycles);
+                     (unsigned long long)rt_cycles);
             run_handlers(rt.intc_h[c], c);
         }
         uint32_t dp = rt.d_stat & (rt.d_stat >> 16) & 0x3ffu;
@@ -294,12 +295,12 @@ void rt_deliver_irqs(void)
             any = 1;
             rt.d_stat &= ~(1u << ch);
             rt_trace(RT_T_IRQ, "DMAC %d at cycle %llu\n", ch,
-                     (unsigned long long)rt.cycles);
+                     (unsigned long long)rt_cycles);
             run_handlers(rt.dmac_h[ch], ch);
         }
         for (int i = 0; i < 64; i++) {
             RtAlarm *a = &rt.alarms[i];
-            if (!a->used || a->when > rt.cycles)
+            if (!a->used || a->when > rt_cycles)
                 continue;
             any = 1;
             a->used = 0;
@@ -308,7 +309,7 @@ void rt_deliver_irqs(void)
                           NULL);
         }
         for (int i = 0; i < rt.ncbs;) {
-            if (rt.cbs[i].when > rt.cycles) {
+            if (rt.cbs[i].when > rt_cycles) {
                 i++;
                 continue;
             }
@@ -328,10 +329,10 @@ void rt_deliver_irqs(void)
 
 void rt_poll(EECtx *ctx)
 {
-    (void)ctx;
     if (rt.in_irq)
         return;
-    if (rt.cycles >= rt.next_event)
+    rt.poll_ctx = ctx;
+    if (rt_cycles >= rt_next_event)
         rt_events();
     if ((!rt.cur || rt.cur->ie) && rt_irq_pending())
         rt_deliver_irqs();
@@ -365,15 +366,15 @@ void rt_sched_run(void)
         if (!t) {
             /* idle: jump to the next event */
             rt_update_next_event();
-            if (rt.next_event == ~0ull) {
+            if (rt_next_event == ~0ull) {
                 rt_log("deadlock: no thread ready and no event pending\n");
                 dump_threads();
                 rt.quit = 1;
                 rt.exit_code = 3;
                 break;
             }
-            if (rt.cycles < rt.next_event)
-                rt.cycles = rt.next_event;
+            if (rt_cycles < rt_next_event)
+                rt_cycles = rt_next_event;
             rt_events();
             if (rt_irq_pending())
                 rt_deliver_irqs();

@@ -24,6 +24,7 @@
 #include <stddef.h>
 #include "ee_ctx.h"
 #include "rt_platform.h"
+#include "rt_hook.h"
 
 #define RT_EE_HZ        294912000u
 #define RT_BUS_HZ       (RT_EE_HZ / 2)
@@ -31,7 +32,7 @@
 #define RT_VSYNC_CYCLES 4920120u
 #define RT_HSYNC_CYCLES 18743u      /* 4920120 / 262.5 */
 #define RT_VBLANK_LINES 22u         /* VBLANK_S .. VBLANK_E */
-#define RT_LOOP_CYCLES  32u         /* one loop back edge */
+
 #define RT_SYSCALL_CYCLES 200u
 
 #define RT_IOP_RAM_SIZE 0x00200000u
@@ -105,8 +106,8 @@ enum { RT_REC_PRIV = 1, RT_REC_DMA = 2, RT_REC_GIF = 3, RT_REC_FIFO = 4,
 typedef struct Rt {
     uint8_t *ram, *spr, *vu0mem, *vu1mem, *vu0code, *vu1code;
     uint8_t *iop_ram;
-    uint64_t cycles;
-    uint64_t next_event;
+
+    uint64_t max_vsyncs;
     unsigned trace;
     int      quit, exit_code;
     const char *disc_dir;
@@ -155,6 +156,7 @@ typedef struct Rt {
     /* time */
     uint64_t next_vblank_s, next_vblank_e;
     uint32_t vsync_count;
+    EECtx   *poll_ctx;              /* the context of the last poll */
     uint32_t frame_steps;           /* calls of the game's frame step */
     uint32_t flips;                 /* DISPFB changes */
 
@@ -243,6 +245,14 @@ int  rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
                  uint8_t *recv, uint32_t rsize, uint32_t send_addr,
                  uint32_t recv_addr);
 uint32_t rt_iop_alloc(uint32_t size);
+
+/* pad.c */
+int  rt_pad_load_script(const char *path);
+void rt_pad_vblank(void);
+int  rt_pad_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
+                uint8_t *recv, uint32_t rsize);
+int  rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
+               uint8_t *recv, uint32_t rsize);
 
 /* cdvd.c */
 int  rt_cd_init(const char *disc_dir);

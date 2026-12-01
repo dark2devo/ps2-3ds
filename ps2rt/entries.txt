@@ -1,0 +1,24 @@
+# Extra function entries for ps2recomp (--entries), one hex address a line:
+# addresses ps2rt reported through ee_unresolved_call, and code reached
+# only through tables.
+# static constructors, table 0x0045bbd0..0x0045bc20 (run by crt0 0x00134c70)
+0045a300
+0045a440
+0045a480
+0045a500
+0045af70
+0045b370
+0045b6e0
+0045b7c0
+0045b810
+0045b820
+0045b880
+0045b930
+0045b970
+0045b9a0
+0045b9b0
+0045ba10
+0045ba20
+0045ba60
+0045ba80
+0045ba90

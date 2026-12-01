@@ -20,7 +20,7 @@ static size_t tty_len;
 /* force the next poll point to look at interrupts */
 static void kick_poll(void)
 {
-    rt.next_event = 0;
+    rt_next_event = 0;
 }
 
 void rt_intc_raise(int cause)
@@ -62,10 +62,10 @@ static void tim_sync(int i)
 {
     uint64_t div = tim_div(i);
     if (!(rt.tim[i].mode & 0x80)) {
-        rt.tim[i].base = rt.cycles;
+        rt.tim[i].base = rt_cycles;
         return;
     }
-    uint64_t n = (rt.cycles - rt.tim[i].base) / div;
+    uint64_t n = (rt_cycles - rt.tim[i].base) / div;
     rt.tim[i].base += n * div;
     uint64_t c = rt.tim[i].count + n;
     uint32_t comp = rt.tim[i].comp & 0xffff;
@@ -115,8 +115,8 @@ static void tim_fire(int i)
         /* nothing: the next compare is a full wrap away */
     }
     tim_plan(i);
-    if (rt.tim[i].next <= rt.cycles)
-        rt.tim[i].next = rt.cycles + tim_div(i);
+    if (rt.tim[i].next <= rt_cycles)
+        rt.tim[i].next = rt_cycles + tim_div(i);
 }
 
 uint64_t rt_hw_next_event(void)
@@ -134,10 +134,10 @@ uint64_t rt_hw_next_event(void)
 void rt_hw_events(void)
 {
     for (int i = 0; i < 4; i++)
-        if (rt.tim[i].next <= rt.cycles)
+        if (rt.tim[i].next <= rt_cycles)
             tim_fire(i);
     for (int ch = 0; ch < 10; ch++) {
-        if (!rt.dma[ch].busy || rt.dma[ch].done_at > rt.cycles)
+        if (!rt.dma[ch].busy || rt.dma[ch].done_at > rt_cycles)
             continue;
         rt.dma[ch].busy = 0;
         rt.dma[ch].chcr &= ~0x100u;
@@ -156,6 +156,7 @@ void rt_hw_vblank_start(void)
     rt.gs_field ^= 1;
     rt_intc_raise(2);
     rt_gs_raise(1u << 3);           /* VSINT */
+    rt_pad_vblank();
     if (rt.vsync_flag_ptr) {
         rt_wr32(rt.vsync_flag_ptr, 1);
         if (rt.vsync_field_ptr) {
@@ -164,8 +165,17 @@ void rt_hw_vblank_start(void)
             rt_wr32(rt.vsync_field_ptr + 4, (uint32_t)(csr >> 32));
         }
     }
-    rt_trace(RT_T_IRQ, "vblank %u at cycle %llu\n", rt.vsync_count,
-             (unsigned long long)rt.cycles);
+    if (RT_TRACING(RT_T_IRQ)) {
+        EECtx *c = rt.poll_ctx;
+        rt_trace(RT_T_IRQ, "vblank %u at cycle %llu: thread %d last pc %08x "
+                 "ra %08x\n", rt.vsync_count, (unsigned long long)rt_cycles,
+                 rt.cur ? rt_thread_id(rt.cur) : 0, c ? c->pc : 0,
+                 c ? c->r[31].w[0] : 0);
+    }
+    if (rt.max_vsyncs && rt.vsync_count >= rt.max_vsyncs) {
+        rt_log("reached %llu vsyncs\n", (unsigned long long)rt.max_vsyncs);
+        rt.quit = 1;
+    }
 }
 
 void rt_hw_vblank_end(void)
@@ -343,7 +353,7 @@ void rt_hw_write(EECtx *ctx, uint32_t addr, uint64_t v64, int size)
             /* EQUF/OVFF are cleared by writing 1 */
             rt.tim[i].mode = (v & 0x3ff) |
                              (rt.tim[i].mode & 0xc00 & ~(v & 0xc00));
-            rt.tim[i].base = rt.cycles;
+            rt.tim[i].base = rt_cycles;
             break;
         case 0x20: rt.tim[i].comp = v & 0xffff; break;
         case 0x30: rt.tim[i].hold = v & 0xffff; break;

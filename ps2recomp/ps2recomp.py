@@ -4,7 +4,7 @@
     python3 -I ps2recomp/ps2recomp.py                 # SLUS_209.40 -> build-ygo/recomp
     python3 -I ps2recomp/ps2recomp.py ELF -o DIR [--per-file N] [--no-comments]
                                       [--entries FILE] [--text-hi ADDR]
-                                      [--hle FILE]
+                                      [--hle FILE] [--extra-text LO:HI]
 
 Writes into DIR (never commit it: it is derived from the game binary):
   recomp_funcs.h        prototypes of every f_XXXXXXXX
@@ -257,6 +257,9 @@ def main(argv=None):
     ap.add_argument("--entries", help="file of extra function entries (hex)")
     ap.add_argument("--hle", help="file of functions (hex) replaced by "
                     "native hle_XXXXXXXX(ctx)")
+    ap.add_argument("--extra-text", action="append", default=[],
+                    metavar="LO:HI", help="code outside .text (hex range, "
+                    "repeatable), e.g. static constructors among the data")
     ap.add_argument("--text-hi", type=lambda s: int(s, 0),
                     help="end of .text (default: found by tracing)")
     a = ap.parse_args(argv)
@@ -266,7 +269,11 @@ def main(argv=None):
     prog = Program(elf)
     extra = list(read_entries(a.entries)) if a.entries else []
     hle = set(read_entries(a.hle)) if a.hle else set()
-    an = Analysis(prog, text_hi=a.text_hi, log=print).run(extra + sorted(hle))
+    an = Analysis(prog, text_hi=a.text_hi, log=print)
+    for r in a.extra_text:
+        lo, hi = r.split(":")
+        an.extra_text.append((int(lo, 16), int(hi, 16)))
+    an.run(extra + sorted(hle))
     t1 = time.time()
     timings.append(("analysis", t1 - t0))
     em, sources = generate(prog, an, a.out, a.per_file, not a.no_comments,

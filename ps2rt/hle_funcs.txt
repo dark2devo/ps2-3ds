@@ -1,0 +1,19 @@
+# Functions of SLUS_209.40 that ps2rt replaces by native code
+# (ps2recomp --hle): f_X calls hle_X(ctx); the recompiled body is orig_X.
+# Keep in step with hle.h.
+002854a8  # sceSifInitRpc
+00284dd8  # sceSifInitCmd
+00285be8  # sceSifBindRpc
+00285db8  # sceSifCallRpc
+00285fa8  # sceSifCheckStatRpc
+0028b008  # sceSifRebootIop
+0028afd0  # sceSifSyncIop
+00286e00  # sceOpen
+00287088  # sceClose
+00287440  # sceRead
+002876a0  # sceWrite
+00287208  # sceLseek
+00287960  # sceIoctl
+0028c860  # sceCdSearchFile (inner, with mode)
+002b6c80  # the game's frame step: counted, then the original runs
+0028bb18  # _InitSys: find the kernel's syscall table (FindAddress loop)

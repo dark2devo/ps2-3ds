@@ -1,0 +1,27 @@
+/*
+ * hle.h -- the native replacements of recompiled functions (hle_funcs.txt)
+ * and the recompiled originals they may call.
+ */
+#ifndef PS2RT_HLE_H
+#define PS2RT_HLE_H
+#include "ee_ctx.h"
+
+void hle_002854a8(EECtx *ctx);
+void hle_00284dd8(EECtx *ctx);
+void hle_00285be8(EECtx *ctx);
+void hle_00285db8(EECtx *ctx);
+void hle_00285fa8(EECtx *ctx);
+void hle_0028b008(EECtx *ctx);
+void hle_0028afd0(EECtx *ctx);
+void hle_00286e00(EECtx *ctx);
+void hle_00287088(EECtx *ctx);
+void hle_00287440(EECtx *ctx);
+void hle_002876a0(EECtx *ctx);
+void hle_00287208(EECtx *ctx);
+void hle_00287960(EECtx *ctx);
+void hle_0028c860(EECtx *ctx);
+void hle_002b6c80(EECtx *ctx);
+void hle_0028bb18(EECtx *ctx);
+void orig_002b6c80(EECtx *ctx);
+
+#endif

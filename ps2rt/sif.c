@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "rt.h"
+#include "hle.h"
 
 #define RPC_END_DELAY 2000u
 #define MAX_CLIENTS   64
@@ -133,7 +134,7 @@ void hle_00285db8(EECtx *ctx)
         if (rt.ncbs == 64)
             rt_fatal("too many pending RPC end functions\n");
         RtCallback *cb = &rt.cbs[rt.ncbs++];
-        cb->when = rt.cycles + RPC_END_DELAY;
+        cb->when = rt_cycles + RPC_END_DELAY;
         cb->func = endf;
         cb->arg = endp;
         cb->gp = ctx->r[28].w[0];
@@ -168,7 +169,7 @@ void hle_002b6c80(EECtx *ctx)
     if (rt.frame_steps == 1 || RT_TRACING(RT_T_CALL))
         rt_log("frame step %u (vsync %u, flips %u, cycle %llu)\n",
                rt.frame_steps, rt.vsync_count, rt.flips,
-               (unsigned long long)rt.cycles);
+               (unsigned long long)rt_cycles);
     if (rt.max_frames && rt.frame_steps > rt.max_frames) {
         rt_log("reached %u frames\n", rt.max_frames);
         rt.quit = 1;
@@ -192,9 +193,6 @@ static uint32_t get32(const uint8_t *b, uint32_t off)
     return v;
 }
 
-int rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
-              uint8_t *recv, uint32_t rsize);
-
 int rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
                 uint8_t *recv, uint32_t rsize, uint32_t send_addr,
                 uint32_t recv_addr)
@@ -216,13 +214,25 @@ int rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
         return 0;
     case 0x80000006:    /* LOADFILE */
         if (fno == 0 || fno == 6) {
-            char name[260];
+            char name[260], host[512];
             memcpy(name, send + 8, 252);
             name[252] = 0;
+            if (!strncmp(name, "cdrom", 5) &&
+                rt_cd_host_path(name, host, sizeof host) < 0) {
+                /* not on the disc (igFileIO.irx): KE_NOFILE */
+                rt_log("IOP load module %s: not on the disc\n", name);
+                put32(recv, rsize, 0, (uint32_t)-203);
+                put32(recv, rsize, 4, 0);
+                return 0;
+            }
             rt_log("IOP load module %s -> id %d\n", name, next_modid);
             put32(recv, rsize, 0, (uint32_t)next_modid++);
             put32(recv, rsize, 4, 0);
-        } else if (fno != 0xff) {
+        } else if (fno == 0xff) {
+            /* init: the IOP module's version, checked against libkernl's */
+            if (rsize >= 4)
+                memcpy(recv, "2710", 4);
+        } else {
             rt_unimpl(0x80000006u ^ (fno << 8), "LOADFILE fno %x\n", fno);
         }
         return 0;
@@ -230,6 +240,7 @@ int rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
     case 0x8000059a: case 0x8000059c:
         return rt_cd_rpc(sid, fno, send, ssize, recv, rsize);
     case 0x80000100: case 0x80000101:   /* PADMAN */
+        return rt_pad_rpc(sid, fno, send, ssize, recv, rsize);
     case 0x80000400:                    /* MCSERV */
     case 0x80000701:                    /* libsdr remote */
     case 0x80006500:                    /* WinkySoundDriver */

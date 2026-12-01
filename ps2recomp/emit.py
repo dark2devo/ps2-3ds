@@ -31,8 +31,8 @@ class FuncEmitter(object):
         self.comments = comments
         self.untranslated = {}      # name -> count (sites)
 
-    def emit(self, f, name=None):
-        """f's C; `name` replaces f_XXXXXXXX (the HLE overrides keep the
+    def emit(self, f, cname=None):
+        """f's C; `cname` replaces f_XXXXXXXX (the HLE overrides keep the
         recompiled body as orig_XXXXXXXX)."""
         prog = self.prog
         word = prog.word
@@ -145,7 +145,7 @@ class FuncEmitter(object):
             if succ is not None and succ != nxt:
                 lines.append("    " + self._jump(succ, pc))
             chunks.append((pc, lines))
-        out = ["void %s(EECtx *ctx)\n{" % (name or "f_%08x" % f.addr)]
+        out = ["void %s(EECtx *ctx)\n{" % (cname or "f_%08x" % f.addr)]
         if need_c:
             out.append("    int c_;")
         if need_t:

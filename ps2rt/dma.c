@@ -312,7 +312,7 @@ void rt_dma_kick(int ch)
     else
         n = run_normal(ch);
     rt.dma[ch].busy = 1;
-    rt.dma[ch].done_at = rt.cycles + DMA_MIN_CYCLES + n * DMA_QW_CYCLES;
+    rt.dma[ch].done_at = rt_cycles + DMA_MIN_CYCLES + n * DMA_QW_CYCLES;
     rt_update_next_event();
 }
 

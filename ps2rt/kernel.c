@@ -8,6 +8,7 @@
  */
 #include <string.h>
 #include "rt.h"
+#include "hle.h"
 
 #define KE_OK 0
 #define KE_ERROR (-1)
@@ -146,7 +147,7 @@ static int set_alarm(uint32_t time, uint32_t func, uint32_t arg, uint32_t gp)
         if (a->used)
             continue;
         a->used = 1;
-        a->when = rt.cycles + (uint64_t)(time & 0xffffu) * RT_HSYNC_CYCLES;
+        a->when = rt_cycles + (uint64_t)(time & 0xffffu) * RT_HSYNC_CYCLES;
         a->func = func;
         a->arg = arg;
         a->gp = gp;
@@ -637,4 +638,13 @@ void rt_kernel_init(void)
 {
     /* NTSC 4:3, English (version 1 config word) */
     rt.osd_config = (1u << 4) | (1u << 13) | (1u << 16);
+}
+
+/* _InitSys's search of kernel memory for the syscall table (syscall 131
+ * FindAddress, installed by the same code through SetSyscall): there is no
+ * kernel to search. Leave a plausible table address where it keeps it. */
+void hle_0028bb18(EECtx *ctx)
+{
+    rt_wr32(0x003febf8u, 0x80011f80u);
+    rt_ret(ctx, 0);
 }
