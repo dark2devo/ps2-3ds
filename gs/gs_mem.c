@@ -99,7 +99,17 @@ void gs_tables_init(void)
         }
 }
 
-uint8_t *gs_vram(void) { return gs_mem.b; }
+u32 gs_page_gen[GS_PAGES];
+u32 gs_gen = 1;
+
+void gs_pages_touch_all(void)
+{
+    int i;
+    for (i = 0; i < GS_PAGES; i++) gs_page_gen[i] = gs_gen;
+}
+
+/* the caller may write anywhere through the pointer */
+uint8_t *gs_vram(void) { gs_pages_touch_all(); return gs_mem.b; }
 
 int gs_psm_bits(int psm)
 {
@@ -167,6 +177,12 @@ void gs_mem_write(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v)
         break;
     }
     default: gs_mem.w[a] = v; break;
+    }
+    switch (gs_psm_bits(psm)) {
+    case 8: gs_page_touch(a >> 13); break;
+    case 4: gs_page_touch(a >> 14); break;
+    case 16: gs_page_touch(a >> 12); break;
+    default: gs_page_touch(a >> 11); break;
     }
 }
 
@@ -355,6 +371,7 @@ void gs_clut_load(u64 tex0)
     int csa = GS_BITS(tex0, 56, 5), cld = GS_BITS(tex0, 61, 3);
     int eight, n, i, off;
     if (!psm_indexed(psm)) return;
+    gs.clut_gen++;
     switch (cld) {
     case 1: break;
     case 2: gs.cbp0 = cbp; break;

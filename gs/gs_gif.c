@@ -14,6 +14,14 @@ void gs_init(void)
     memset(&gs, 0, sizeof gs);
     memset(&gs_mem, 0, sizeof gs_mem);
     if (!tables) { gs_tables_init(); tables = 1; }
+    {
+        /* new VRAM and CLUT: no cache entry from before may match */
+        static u64 inits;
+        gs.clut_gen = ++inits << 32;
+        gs_gen++;
+        gs_pages_touch_all();
+        gs_gen++;
+    }
     gs.trx.dir = 3;
     gs.csr = (u64)0x1b << 16 | (u64)0x55 << 24;    /* REV, ID */
     gs.imr = 0x7f00;                                /* all masked */

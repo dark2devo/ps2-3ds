@@ -14,6 +14,7 @@
  * FBMSK -> write; Z written when the tests (and AFAIL) allow and ZMSK=0.
  */
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "gs_internal.h"
@@ -49,6 +50,7 @@ typedef struct Draw {
     int ta0, ta1, aem;
     u32 pal[256];
     int fogr, fogg, fogb;
+    const struct TexEntry *tc;   /* level 0 decoded, or NULL: read VRAM */
 } Draw;
 
 static Draw D;
@@ -117,6 +119,198 @@ static inline u32 texel(const Draw *restrict d, const TexLevel *t, int u, int v)
     }
 }
 
+/* ---- the decoded-texture cache ----
+ *
+ * Level 0 of a texture, read out of the swizzled VRAM into a linear array
+ * of its raw stored values (palette indices, 16-bit or 32-bit words): the
+ * palette, TEXA and the 24-bit alpha are still applied per texel, exactly
+ * as texel() does, so an entry depends on VRAM alone. It is valid while
+ * none of the pages it covers was written (gs_page_gen); a primitive whose
+ * own frame or Z pages overlap its texture reads VRAM directly. */
+
+typedef struct TexEntry {
+    u32 bp, bw;
+    int psm, tw, th, size;   /* size: bytes per element (1, 2, 4) */
+    u32 gen;                 /* gs_gen when decoded */
+    u64 used;
+    void *data;
+} TexEntry;
+
+#define TC_N 32
+#define TC_MAX_BYTES (8u << 20)
+static TexEntry tc[TC_N];
+static u64 tc_tick;
+static size_t tc_bytes;
+
+static int psm_size(int psm)
+{
+    switch (psm) {
+    case GS_PSMT8: case GS_PSMT4: return 1;
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S: return 2;
+    default: return 4;
+    }
+}
+
+/* page geometry: width, height (pixels) and pages per row of a buffer */
+static void page_geom(int psm, u32 bw, int *pw, int *ph, u32 *stride)
+{
+    switch (psm) {
+    case GS_PSMT8: *pw = 128; *ph = 64; *stride = bw >> 1; break;
+    case GS_PSMT4: *pw = 128; *ph = 128; *stride = bw >> 1; break;
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S:
+        *pw = 64; *ph = 64; *stride = bw; break;
+    default: *pw = 64; *ph = 32; *stride = bw; break;
+    }
+}
+
+/* the pages of the rectangle x0..x1, y0..y1 (inclusive, 0..2047) of a
+ * buffer at bp (256-byte blocks): touch them (touch=1) or return the
+ * newest generation among them */
+static u32 rect_pages(u32 bp, u32 bw, int psm, int x0, int x1, int y0, int y1, int touch)
+{
+    int pw, ph, px, py;
+    u32 stride, base = bp >> 5, newest = 0, k;
+    int extra = (bp & 31) != 0;
+    page_geom(psm, bw, &pw, &ph, &stride);
+    for (py = y0 / ph; py <= y1 / ph; py++)
+        for (px = x0 / pw; px <= x1 / pw; px++) {
+            u32 pg = base + (u32)py * stride + (u32)px;
+            for (k = 0; k <= (u32)extra; k++) {
+                u32 i = (pg + k) & (GS_PAGES - 1);
+                if (touch) gs_page_gen[i] = gs_gen;
+                else if (gs_page_gen[i] > newest) newest = gs_page_gen[i];
+            }
+        }
+    return newest;
+}
+
+static u32 raw_texel(int psm, u32 bp, u32 bw, int u, int v)
+{
+    switch (psm) {
+    case GS_PSMZ32: case GS_PSMZ24: return gs_mem.w[gs_a32(gs_tabz32, bp, bw, u, v)];
+    case GS_PSMCT16: return gs_mem.h[gs_a16(gs_tab16, bp, bw, u, v)];
+    case GS_PSMCT16S: return gs_mem.h[gs_a16(gs_tab16s, bp, bw, u, v)];
+    case GS_PSMZ16: return gs_mem.h[gs_a16(gs_tabz16, bp, bw, u, v)];
+    case GS_PSMZ16S: return gs_mem.h[gs_a16(gs_tabz16s, bp, bw, u, v)];
+    case GS_PSMT8: return gs_mem.b[gs_a8(bp, bw, u, v)];
+    case GS_PSMT4: {
+        u32 a = gs_a4(bp, bw, u, v);
+        return (gs_mem.b[a >> 1] >> ((a & 1) * 4)) & 15;
+    }
+    default: return gs_mem.w[gs_a32(gs_tab32, bp, bw, u, v)];
+    }
+}
+
+static int tc_known(int psm)
+{
+    switch (psm) {
+    case GS_PSMCT32: case GS_PSMCT24: case GS_PSMCT16: case GS_PSMCT16S:
+    case GS_PSMZ32: case GS_PSMZ24: case GS_PSMZ16: case GS_PSMZ16S:
+    case GS_PSMT8: case GS_PSMT4: case GS_PSMT8H: case GS_PSMT4HL: case GS_PSMT4HH:
+        return 1;
+    default: return 0;
+    }
+}
+
+static void tc_free(TexEntry *e)
+{
+    if (e->data) { free(e->data); tc_bytes -= (size_t)e->size << (e->tw + e->th); }
+    memset(e, 0, sizeof *e);
+}
+
+/* the valid entry of D's level 0, decoded now if needed; NULL if it is
+ * not cacheable */
+static const TexEntry *tc_get(void)
+{
+    const TexLevel *t = &D.lv[0];
+    int tw = 0, th = 0, i, u, v, size = psm_size(D.tpsm);
+    TexEntry *e = NULL, *victim = NULL;
+    size_t bytes;
+    while ((1 << tw) < t->w) tw++;
+    while ((1 << th) < t->h) th++;
+    if (!tc_known(D.tpsm) || tw + th > 18) return NULL;
+    bytes = (size_t)size << (tw + th);
+    for (i = 0; i < TC_N; i++) {
+        TexEntry *c = &tc[i];
+        if (c->data && c->bp == t->bp && c->bw == t->bw && c->psm == D.tpsm &&
+            c->tw == tw && c->th == th) { e = c; break; }
+    }
+    if (e && rect_pages(e->bp, e->bw, e->psm, 0, t->w - 1, 0, t->h - 1, 0) <= e->gen) {
+        e->used = ++tc_tick;
+        return e;
+    }
+    if (e) tc_free(e);
+    /* a free slot, evicting the least recently used until it fits */
+    for (;;) {
+        victim = NULL;
+        for (i = 0; i < TC_N; i++) {
+            if (!tc[i].data) { if (!e) e = &tc[i]; continue; }
+            if (!victim || tc[i].used < victim->used) victim = &tc[i];
+        }
+        if (e && tc_bytes + bytes <= TC_MAX_BYTES) break;
+        if (!victim) return NULL;
+        tc_free(victim);
+    }
+    e->data = malloc(bytes);
+    if (!e->data) return NULL;
+    tc_bytes += bytes;
+    e->bp = t->bp; e->bw = t->bw; e->psm = D.tpsm; e->tw = tw; e->th = th;
+    e->size = size;
+    e->gen = gs_gen++;
+    e->used = ++tc_tick;
+    for (v = 0; v < t->h; v++)
+        for (u = 0; u < t->w; u++) {
+            u32 r = raw_texel(D.tpsm, t->bp, t->bw, u, v), k = ((u32)v << tw) | (u32)u;
+            if (size == 1) ((u8 *)e->data)[k] = (u8)r;
+            else if (size == 2) ((u16 *)e->data)[k] = (u16)r;
+            else ((u32 *)e->data)[k] = r;
+        }
+    return e;
+}
+
+/* texel() for level 0 through the cache entry; u < w, v < h */
+static inline u32 texel_c(const Draw *restrict d, const TexEntry *e, int u, int v)
+{
+    u32 k = ((u32)v << e->tw) | (u32)u, w;
+    switch (d->tpsm) {
+    case GS_PSMCT32: case GS_PSMZ32: return ((const u32 *)e->data)[k];
+    case GS_PSMCT24: case GS_PSMZ24: return exp24(d, ((const u32 *)e->data)[k]);
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S:
+        return exp16(d, ((const u16 *)e->data)[k]);
+    case GS_PSMT8: case GS_PSMT4: return d->pal[((const u8 *)e->data)[k]];
+    case GS_PSMT8H: w = ((const u32 *)e->data)[k]; return d->pal[w >> 24];
+    case GS_PSMT4HL: w = ((const u32 *)e->data)[k]; return d->pal[(w >> 24) & 15];
+    case GS_PSMT4HH: w = ((const u32 *)e->data)[k]; return d->pal[w >> 28];
+    default: return 0;
+    }
+}
+
+static inline u32 texel_l(const Draw *restrict d, const TexLevel *t, int lvl, int u, int v)
+{
+    if (lvl == 0 && d->tc && (u32)u < (u32)t->w && (u32)v < (u32)t->h)
+        return texel_c(d, d->tc, u, v);
+    return texel(d, t, u, v);
+}
+
+/* Before a primitive's pixels: its texture through the cache, and its
+ * frame/Z pages marked written. A texture overlapping those pages is
+ * read from VRAM for this primitive (the model reads what it writes). */
+static void begin_prim(int x0, int x1, int y0, int y1)
+{
+    D.tc = D.tme ? tc_get() : NULL;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > 2047) x1 = 2047;
+    if (y1 > 2047) y1 = 2047;
+    if (x0 > x1 || y0 > y1) return;
+    rect_pages(D.fbp, D.fbw, D.fpsm, x0, x1, y0, y1, 1);
+    if (D.zwrite)
+        rect_pages(D.zbp, D.fbw, D.zpsm, x0, x1, y0, y1, 1);
+    if (D.tc && rect_pages(D.tc->bp, D.tc->bw, D.tc->psm, 0, D.lv[0].w - 1, 0,
+                           D.lv[0].h - 1, 0) > D.tc->gen)
+        D.tc = NULL;
+}
+
 static inline int wrap(int c, int size, int wm, int mn, int mx)
 {
     switch (wm) {
@@ -148,15 +342,15 @@ static inline u32 sample(const Draw *restrict d, s32 tu, s32 tv, int linear, int
     if (!linear) {
         int u = wrap(fdiv256(tu), t->w, d->wms, mnu, mxu);
         int v = wrap(fdiv256(tv), t->h, d->wmt, mnv, mxv);
-        return texel(d, t, u, v);
+        return texel_l(d, t, lvl, u, v);
     } else {
         s32 uu = tu - 128, vv = tv - 128;
         int u0 = fdiv256(uu), v0 = fdiv256(vv);
         u32 fu = (u32)uu & 255, fv = (u32)vv & 255;
         int ua = wrap(u0, t->w, d->wms, mnu, mxu), ub = wrap(u0 + 1, t->w, d->wms, mnu, mxu);
         int va = wrap(v0, t->h, d->wmt, mnv, mxv), vb = wrap(v0 + 1, t->h, d->wmt, mnv, mxv);
-        u32 c00 = texel(d, t, ua, va), c10 = texel(d, t, ub, va);
-        u32 c01 = texel(d, t, ua, vb), c11 = texel(d, t, ub, vb);
+        u32 c00 = texel_l(d, t, lvl, ua, va), c10 = texel_l(d, t, lvl, ub, va);
+        u32 c01 = texel_l(d, t, lvl, ua, vb), c11 = texel_l(d, t, lvl, ub, vb);
         return lerp4(lerp4(c00, c10, fu), lerp4(c01, c11, fu), fv);
     }
 }
@@ -455,8 +649,16 @@ static void setup(void)
         D.aem = (int)(gs.texa >> 15) & 1;
         D.ta1 = (int)((gs.texa >> 32) & 255);
         if (D.tpsm == GS_PSMT8 || D.tpsm == GS_PSMT4 || D.tpsm == GS_PSMT8H ||
-            D.tpsm == GS_PSMT4HL || D.tpsm == GS_PSMT4HH)
-            build_pal(&D, t0);
+            D.tpsm == GS_PSMT4HL || D.tpsm == GS_PSMT4HH) {
+            /* the palette depends on PSM, CPSM, CSA, TEXA and the CLUT */
+            static u64 key_tex, key_texa, key_gen;
+            static int key_ok;
+            u64 kt = t0 & ((0x3full << 20) | (0xfull << 51) | (0x1full << 56));
+            if (!key_ok || kt != key_tex || gs.texa != key_texa || gs.clut_gen != key_gen) {
+                build_pal(&D, t0);
+                key_tex = kt; key_texa = gs.texa; key_gen = gs.clut_gen; key_ok = 1;
+            }
+        }
     }
 }
 
@@ -505,6 +707,7 @@ static void draw_point(const GSVertex *v)
     Frag fr;
     s32 x = ceil16(v->x - D.ofx), y = ceil16(v->y - D.ofy);
     if (x < D.scx0 || x > D.scx1 || y < D.scy0 || y > D.scy1) return;
+    begin_prim(x, x, y, y);
     fr.r = v->r; fr.g = v->g; fr.b = v->b; fr.a = v->a; fr.f = v->f; fr.z = v->z;
     fr.lod = 0; fr.tu = fr.tv = 0;
     if (D.tme) texcoord(&fr, v->s, v->t, v->q, v->u / 16.0, v->v / 16.0);
@@ -565,6 +768,7 @@ static void draw_sprite(const GSVertex *a, const GSVertex *b)
     if (py0 < D.scy0) py0 = D.scy0;
     if (py1 > D.scy1) py1 = D.scy1;
     if (px0 > px1 || py0 > py1) return;
+    begin_prim(px0, px1, py0, py1);
     fr.r = b->r; fr.g = b->g; fr.b = b->b; fr.a = b->a; fr.f = b->f; fr.z = b->z;
     fr.lod = D.need_lod ? lod_of(D.fst ? 1.0f : b->q) : 0.0f;
     fr.tu = fr.tv = 0;
@@ -629,6 +833,7 @@ static void frag_from(Frag *fr, const double *a, const GSVertex *flat)
     fr->f = clamp255((int)(a[AF] + 1e-3));
     fr->z = z <= 0.0 ? 0 : z >= 4294967295.0 ? 0xffffffffu : (u32)z;
     fr->lod = 0;
+    fr->tu = fr->tv = 0;
     if (D.tme) {
         if (D.fst) texcoord(fr, 0, 0, 1, a[AS], a[AT]);
         else texcoord(fr, a[AS], a[AT], a[AQ], 0, 0);
@@ -645,6 +850,7 @@ static void draw_line(const GSVertex *a, const GSVertex *b)
     int i;
     Frag fr;
     vattr(a, A0); vattr(b, A1);
+    begin_prim(D.scx0, D.scx1, D.scy0, D.scy1);
     if (major_x) {
         if (!dx) return;
         lo = ceil16(dx > 0 ? x0 : x1); hi = ceil16(dx > 0 ? x1 : x0);
@@ -713,6 +919,7 @@ static void draw_tri(const GSVertex *v0, const GSVertex *v1, const GSVertex *v2)
     if (py0 < D.scy0) py0 = D.scy0;
     if (py1 > D.scy1) py1 = D.scy1;
     if (px0 > px1 || py0 > py1) return;
+    begin_prim(px0, px1, py0, py1);
 
     /* pixel() reads RGBA only with Gouraud (else the flat colour), F with
      * fog, Z with a Z test or write, STQ/UV with a texture */

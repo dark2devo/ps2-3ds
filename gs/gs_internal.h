@@ -30,6 +30,16 @@ extern union gs_vram_u { u8 b[GS_VRAM_SIZE]; u16 h[GS_VRAM_SIZE / 2];
 
 void gs_tables_init(void);
 
+/* Write generations of the 512 8 KB pages, for the decoded-texture and
+ * palette caches of gs_draw.c: a write to a page stores gs_gen in its
+ * entry; a cache entry made when gs_gen was G is valid while every page
+ * it covers stays <= G. */
+#define GS_PAGES 512
+extern u32 gs_page_gen[GS_PAGES];
+extern u32 gs_gen;
+static inline void gs_page_touch(u32 page) { gs_page_gen[page & (GS_PAGES - 1)] = gs_gen; }
+void gs_pages_touch_all(void);
+
 /* Addresses. bp: block pointer (256-byte units), bw: buffer width in 64
  * pixel units. Coordinates wrap at 2048 like the hardware's 11-bit ones. */
 static inline u32 gs_a32(u16 (*t)[64], u32 bp, u32 bw, u32 x, u32 y)
@@ -102,6 +112,7 @@ typedef struct GSState {
     int nv;
     /* CLUT buffer: 512 halfwords (a CT32 entry is lo at i, hi at i+256) */
     u16 clut[512];
+    u64 clut_gen;      /* changes with every CLUT load (and gs_init) */
     u32 cbp0, cbp1;
     GSPath path[4];
     GSTransfer trx;
