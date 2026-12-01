@@ -47,3 +47,6 @@ extracted-retail/
 # Local disc mounts and generated SD card folders
 /iso/
 /sdcard/
+
+# Yu-Gi-Oh! CMC entries and decoded PNG/WAV (tools/ygo_extract.py, ygo_tex.py, ygo_audio.py)
+extracted-ygo/
