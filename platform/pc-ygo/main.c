@@ -3,7 +3,7 @@
  *
  *   ygo_pc --disc DIR [--elf FILE] [--frames N] [--vsyncs N]
  *          [--input SCRIPT] [--trace syscalls,rpc,dma,gs,irq,thread,hw,file]
- *          [--dump-dir DIR] [--probe HEXADDR,...|all]
+ *          [--dump-dir DIR] [--probe HEXADDR,...|all[@VSYNC]]
  *          [--savedir DIR] [--memcard DIR|none] [--wav FILE]
  *
  * The memory card in slot 1 is the host directory --memcard, by default
@@ -83,7 +83,7 @@ static void usage(void)
     fprintf(stderr,
             "usage: ygo_pc --disc DIR [--elf FILE] [--frames N] [--vsyncs N]\n"
             "              [--input SCRIPT] [--trace LIST] [--dump-dir DIR]\n"
-            "              [--probe HEXADDR,...|all] [--savedir DIR]\n"
+            "              [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR]\n"
             "              [--memcard DIR|none] [--wav FILE]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
     exit(64);

@@ -7,7 +7,7 @@ with the PC platform layer (`platform/pc-ygo/`):
     timeout 600 build-ygo/pc/ygo_pc --disc "PS2 Files/YGO-CMC" \
         [--frames N] [--vsyncs N] [--input SCRIPT] [--dump-dir DIR] \
         [--trace syscalls,rpc,dma,gs,irq,thread,hw,file,call|all] \
-        [--probe HEXADDR,...|all] [--savedir DIR] [--memcard DIR|none]
+        [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR] [--memcard DIR|none]
 
 `--frames N` stops after N calls of the game's frame step `0x002b6c80`,
 `--vsyncs N` after N vblanks (59.94 Hz virtual time). `--dump-dir` gets

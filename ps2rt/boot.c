@@ -96,9 +96,12 @@ unsigned ps2rt_parse_trace(const char *s)
 int rt_probe;
 static uint32_t probes[64];
 static int nprobes, probe_all;
+static uint64_t probe_from;     /* "...@VSYNC": log from that vsync on */
 
 void rt_func_entry(EECtx *ctx, uint32_t addr)
 {
+    if (rt.vsync_count < probe_from)
+        return;
     if (!probe_all) {
         int i;
         for (i = 0; i < nprobes; i++)
@@ -118,7 +121,9 @@ static void parse_probes(const char *s)
     if (!s)
         return;
     rt_probe = 1;
-    if (!strcmp(s, "all")) {
+    if (strchr(s, '@'))
+        probe_from = strtoull(strchr(s, '@') + 1, NULL, 0);
+    if (!strncmp(s, "all", 3)) {
         probe_all = 1;
         return;
     }

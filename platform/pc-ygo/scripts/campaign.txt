@@ -1,0 +1,11 @@
+# ygo_pc --input script (with the default memory card, a fresh --savedir):
+# lines "VSYNC HEXBUTTONS", held until the next line.
+# 500: CROSS = "Create new system save data? Yes" (empty card)
+# 1500: START on the title; the main menu opens on "Campaign Mode"
+# 1760: CROSS = Campaign Mode (loading, then the island map, "Entrance Hall")
+500 4000
+510 0
+1500 0008
+1510 0
+1760 4000
+1770 0
