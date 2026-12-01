@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+r"""VU microcode -> C static recompiler for Alchemy's VU library (SLUS-20940).
+
+Reads the library out of the game's ELF (tools/ygo_vu.py), and writes one C
+file with a function per *block* (a module, or a SHARED group of modules
+uploaded together, see docs/ygo/vu-microcode.md):
+
+    static int vu_blk_XXXXX(VUState *vu, uint32_t entry, uint32_t base);
+
+`entry` is the byte offset inside the block to start at (a module entry, the
+pair after an E-bit's delay slot, or the pair after a bal/jalr's delay
+slot); `base` is the micro address the block was uploaded at, needed for the
+link values of bal/jalr and for jr targets, which are absolute. The function
+runs until the E-bit (returns VU_STOP_END), a jr/jalr or falling off the
+block (VU_RET_JUMP, vu->tpc = the target), or the budget. vu_exec() in
+vu_runtime.c dispatches by micro address through the upload map.
+
+Per module there is also
+
+    int vu1_mod_NAME(VUState *vu, uint32_t micro_addr);
+
+which runs the module as if its block were uploaded so that the module's
+entry is at micro_addr, without consulting the upload map for that first
+call (later jumps go through vu_exec).
+
+The output is derived from the game's code and is never committed:
+
+    python3 -I ps2recomp/vu/vurecomp.py          # -> build-ygo/vu/*.c, *.h
+    python3 -I ps2recomp/vu/vurecomp.py -o DIR
+
+One file per block (vu_blk_XXXXX.c, so they compile in parallel) plus
+vu_modules.c (tables, module wrappers) and vu_modules.h.
+"""
+import argparse
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import ygo_vu as V   # noqa: E402
+
+OUTDIR = os.path.join(ROOT, "build-ygo", "vu")
+
+COND = ("ibeq", "ibne", "ibltz", "ibgtz", "iblez", "ibgez")
+EFU_ENUM = {"eleng": "VU_EFU_ELENG", "erleng": "VU_EFU_ERLENG",
+            "ercpr": "VU_EFU_ERCPR", "eexp": "VU_EFU_EEXP",
+            "esadd": "VU_EFU_ESADD", "ersadd": "VU_EFU_ERSADD",
+            "esum": "VU_EFU_ESUM", "esqrt": "VU_EFU_ESQRT",
+            "ersqrt": "VU_EFU_ERSQRT"}
+P_LAT = {"eleng": 18, "erleng": 24, "ercpr": 12, "eexp": 44, "esadd": 11,
+         "ersadd": 18, "esum": 12, "esqrt": 12, "ersqrt": 18}
+Q_LAT = {"div": 7, "sqrt": 7, "rsqrt": 13}
+
+
+def lanes(mask):
+    return [k for k in range(4) if mask >> k & 1]
+
+
+def vf(r, k):
+    return "vu->vf[%d].u[%d]" % (r, k)
+
+
+def vi(r):
+    return "vu->vi[%d]" % r
+
+
+def set_vi(r, expr):
+    if r == 0:
+        return "(void)(%s);" % expr
+    return "vu->vi[%d] = (uint16_t)(%s);" % (r, expr)
+
+
+# ---------------------------------------------------------------------------
+# upper: (compute, commit)
+# ---------------------------------------------------------------------------
+
+def emit_upper(u):
+    op = u.op
+    if op == "nop":
+        return [], []
+    if op == "clip":
+        return ["vu_clpush(vu, cyc, vu_clipbits(%s, %s, %s, %s));" % (
+            vf(u.fs, 0), vf(u.fs, 1), vf(u.fs, 2), vf(u.ft, 3))], []
+    comp, commit = [], []
+    if op in ("itof", "ftoi", "abs"):
+        for k in lanes(u.dest):
+            if op == "abs":
+                e = "%s & 0x7fffffffu" % vf(u.fs, k)
+            else:
+                e = "vu_%s(%s, %d)" % (op, vf(u.fs, k), u.n)
+            comp.append("uint32_t r%d = %s;" % (k, e))
+            commit.append("%s = r%d;" % (vf(u.ft, k), k) if u.ft else
+                          "(void)r%d;" % k)
+        return comp, commit
+    if op in ("opmula", "opmsub"):
+        ks = [0, 1, 2]
+        for k, (a, b) in zip(ks, ((1, 2), (2, 0), (0, 1))):
+            if op == "opmula":
+                comp.append("uint32_t r%d = vu_fmul(%s, %s, &f%d);" % (
+                    k, vf(u.fs, a), vf(u.ft, b), k))
+            else:
+                comp.append("uint32_t r%d = vu_fmsub(vu->acc.u[%d], %s, %s, "
+                            "&f%d);" % (k, k, vf(u.fs, a), vf(u.ft, b), k))
+        comp.insert(0, "unsigned f0, f1, f2;")
+        comp.append("vu_flpush(vu, cyc, VU_MACL(0, f0) | VU_MACL(1, f1) | "
+                    "VU_MACL(2, f2));")
+        tgt = "vu->acc.u[%d]" if op == "opmula" else \
+            ("vu->vf[%d].u[%%d]" % u.fd if u.fd else None)
+        for k in ks:
+            commit.append("%s = r%d;" % (tgt % k, k) if tgt else
+                          "(void)r%d;" % k)
+        return comp, commit
+    ls = lanes(u.dest)
+    if not ls:
+        return [], []
+    if u.src == "q":
+        comp.append("vu_syncq(vu, cyc);")
+    fn = {"add": "vu_fadd", "sub": "vu_fsub", "mul": "vu_fmul",
+          "madd": "vu_fmadd", "msub": "vu_fmsub", "max": "vu_fmax",
+          "mini": "vu_fmin"}[op]
+    flags = u.sets_mac()
+    if flags:
+        comp.append("unsigned %s;" % ", ".join("f%d" % k for k in ls))
+    for k in ls:
+        b = {"bc": lambda: vf(u.ft, u.bc), "ft": lambda: vf(u.ft, k),
+             "i": lambda: "vu->i", "q": lambda: "vu->q"}[u.src]()
+        a = vf(u.fs, k)
+        if op in ("madd", "msub"):
+            e = "%s(vu->acc.u[%d], %s, %s, &f%d)" % (fn, k, a, b, k)
+        elif op in ("max", "mini"):
+            e = "%s(%s, %s)" % (fn, a, b)
+        else:
+            e = "%s(%s, %s, &f%d)" % (fn, a, b, k)
+        comp.append("uint32_t r%d = %s;" % (k, e))
+    if flags:
+        comp.append("vu_flpush(vu, cyc, %s);" % " | ".join(
+            "VU_MACL(%d, f%d)" % (k, k) for k in ls))
+    if u.acc:
+        commit += ["vu->acc.u[%d] = r%d;" % (k, k) for k in ls]
+    elif u.fd:
+        commit += ["%s = r%d;" % (vf(u.fd, k), k) for k in ls]
+    else:
+        commit += ["(void)r%d;" % k for k in ls]
+    return comp, commit
+
+
+# ---------------------------------------------------------------------------
+# lower: code (branches return their decision in bt / jt)
+# ---------------------------------------------------------------------------
+
+def emit_stall(l):
+    if l.op in Q_LAT or l.op == "waitq":
+        return ["cyc = vu_waitq(vu, cyc);"]
+    if l.op in P_LAT or l.op == "waitp":
+        return ["cyc = vu_waitp(vu, cyc);"]
+    return []
+
+
+def emit_lower(l, rel):
+    """rel: the pair's offset inside the block (for bal/jalr links)."""
+    op = l.op
+    out = []
+    if op in ("nop", "waitq", "waitp"):
+        return out
+    if op == "loi":
+        return ["vu->i = 0x%08xu;" % l.imm]
+    if op in ("iadd", "isub", "iand", "ior"):
+        o = {"iadd": "+", "isub": "-", "iand": "&", "ior": "|"}[op]
+        return [set_vi(l.id, "%s %s %s" % (vi(l.is_), o, vi(l.it)))]
+    if op in ("iaddi", "iaddiu"):
+        return [set_vi(l.it, "%s + %d" % (vi(l.is_), l.imm))]
+    if op == "isubiu":
+        return [set_vi(l.it, "%s - %d" % (vi(l.is_), l.imm))]
+    if op in ("lq", "lqi", "lqd"):
+        if op == "lq":
+            out.append("uint32_t a = VU_QW(vu, (int)%s + %d);" % (vi(l.is_),
+                                                                 l.imm))
+        elif op == "lqi":
+            out.append("uint32_t a = VU_QW(vu, %s);" % vi(l.is_))
+        else:
+            out.append("uint16_t n = (uint16_t)(%s - 1);" % vi(l.is_))
+            out.append("uint32_t a = VU_QW(vu, n);")
+            if l.is_:
+                out.append("%s = n;" % vi(l.is_))
+        if l.ft:
+            out += ["%s = vu->mem.w[a + %d];" % (vf(l.ft, k), k)
+                    for k in lanes(l.dest)]
+        else:
+            out.append("(void)a;")
+        if op == "lqi" and l.is_:
+            out.append("%s = (uint16_t)(%s + 1);" % (vi(l.is_), vi(l.is_)))
+        return out
+    if op in ("sq", "sqi", "sqd"):
+        if op == "sq":
+            out.append("uint32_t a = VU_QW(vu, (int)%s + %d);" % (vi(l.it),
+                                                                 l.imm))
+        elif op == "sqi":
+            out.append("uint32_t a = VU_QW(vu, %s);" % vi(l.it))
+            if l.it:
+                out.append("%s = (uint16_t)(%s + 1);" % (vi(l.it), vi(l.it)))
+        else:
+            out.append("uint16_t n = (uint16_t)(%s - 1);" % vi(l.it))
+            out.append("uint32_t a = VU_QW(vu, n);")
+            if l.it:
+                out.append("%s = n;" % vi(l.it))
+        out += ["vu->mem.w[a + %d] = %s;" % (k, vf(l.fs, k))
+                for k in lanes(l.dest)]
+        return out
+    if op in ("ilw", "ilwr"):
+        imm = l.imm if op == "ilw" else 0
+        lane = lanes(l.dest)[0]
+        return [set_vi(l.it, "vu->mem.w[VU_QW(vu, (int)%s + %d) + %d]" % (
+            vi(l.is_), imm, lane))]
+    if op in ("isw", "iswr"):
+        imm = l.imm if op == "isw" else 0
+        out.append("uint32_t a = VU_QW(vu, (int)%s + %d);" % (vi(l.is_), imm))
+        out += ["vu->mem.w[a + %d] = %s;" % (k, vi(l.it))
+                for k in lanes(l.dest)]
+        return out
+    if op == "move":
+        if l.ft:
+            out += ["%s = %s;" % (vf(l.ft, k), vf(l.fs, k))
+                    for k in lanes(l.dest)]
+        return out
+    if op == "mr32":
+        if l.ft:
+            src = (1, 2, 3, 0)
+            out += ["uint32_t m%d = %s;" % (k, vf(l.fs, src[k]))
+                    for k in lanes(l.dest)]
+            out += ["%s = m%d;" % (vf(l.ft, k), k) for k in lanes(l.dest)]
+        return out
+    if op == "mfir":
+        if l.ft:
+            out.append("uint32_t v = (uint32_t)(int32_t)(int16_t)%s;" %
+                       vi(l.is_))
+            out += ["%s = v;" % vf(l.ft, k) for k in lanes(l.dest)]
+        return out
+    if op == "mtir":
+        return [set_vi(l.it, vf(l.fs, l.fsf))]
+    if op == "mfp":
+        out.append("vu_syncp(vu, cyc);")
+        if l.ft:
+            out += ["%s = vu->p;" % vf(l.ft, k) for k in lanes(l.dest)]
+        return out
+    if op in Q_LAT:
+        if op == "div":
+            e = "vu_div(%s, %s, &st)" % (vf(l.fs, l.fsf), vf(l.ft, l.ftf))
+        elif op == "sqrt":
+            e = "vu_sqrt(%s, &st)" % vf(l.ft, l.ftf)
+        else:
+            e = "vu_rsqrt(%s, %s, &st)" % (vf(l.fs, l.fsf), vf(l.ft, l.ftf))
+        return ["uint32_t st, v = %s;" % e,
+                "vu_setq(vu, cyc, %d, v, st);" % Q_LAT[op]]
+    if op in P_LAT:
+        return ["vu_setp(vu, cyc, %d, vu_efu(%s, vu->vf[%d].u, %d));" % (
+            P_LAT[op], EFU_ENUM[op], l.fs, l.fsf)]
+    if op == "xtop":
+        return [set_vi(l.it, "vu->top")]
+    if op == "xitop":
+        return [set_vi(l.it, "vu->itop")]
+    if op == "xgkick":
+        return ["vu_xgkick(vu, %s);" % vi(l.is_)]
+    if op == "fcset":
+        return ["vu_synccl(vu, cyc);", "vu->clip = 0x%06xu;" % l.imm]
+    if op in ("fceq", "fcand", "fcor", "fcget"):
+        out.append("vu_synccl(vu, cyc);")
+        e = {"fceq": "vu->clip == 0x%06xu" % l.imm,
+             "fcand": "(vu->clip & 0x%06xu) != 0" % l.imm,
+             "fcor": "((vu->clip | 0x%06xu) & 0xffffffu) == 0xffffffu" % l.imm,
+             "fcget": "vu->clip & 0xfffu"}[op]
+        out.append(set_vi(l.it, e))
+        return out
+    if op in ("fsset", "fseq", "fsand", "fsor"):
+        out += ["vu_syncfl(vu, cyc);", "vu_syncq(vu, cyc);"]
+        if op == "fsset":
+            out.append("vu->status = (vu->status & 0x3fu) | 0x%03xu;" %
+                       (l.imm & 0xfc0))
+            return out
+        e = {"fseq": "(vu->status & 0xfffu) == 0x%03xu" % l.imm,
+             "fsand": "vu->status & 0x%03xu" % l.imm,
+             "fsor": "(vu->status | 0x%03xu) & 0xfffu" % l.imm}[op]
+        out.append(set_vi(l.it, e))
+        return out
+    if op in ("fmeq", "fmand", "fmor"):
+        out.append("vu_syncfl(vu, cyc);")
+        e = {"fmeq": "vu->mac == %s" % vi(l.is_),
+             "fmand": "vu->mac & %s" % vi(l.is_),
+             "fmor": "vu->mac | %s" % vi(l.is_)}[op]
+        out.append(set_vi(l.it, e))
+        return out
+    if op in ("b", "bal") + COND:
+        s = "(int16_t)%s" % vi(l.is_)
+        cond = {"b": "1", "bal": "1",
+                "ibeq": "%s == %s" % (vi(l.it), vi(l.is_)),
+                "ibne": "%s != %s" % (vi(l.it), vi(l.is_)),
+                "ibltz": "%s < 0" % s, "ibgtz": "%s > 0" % s,
+                "iblez": "%s <= 0" % s, "ibgez": "%s >= 0" % s}[op]
+        out.append("bt = %s;" % cond)
+        if op == "bal":
+            out.append(set_vi(l.it, "(((base + %du) & vu->micro_mask) + 16u) "
+                              ">> 3" % rel))
+        return out
+    if op in ("jr", "jalr"):
+        out.append("jt = ((uint32_t)%s * 8u) & vu->micro_mask;" % vi(l.is_))
+        if op == "jalr":
+            out.append(set_vi(l.it, "(((base + %du) & vu->micro_mask) + 16u) "
+                              ">> 3" % rel))
+        return out
+    raise NotImplementedError(op)
+
+
+def emit_pair(ins, rel, ind="    "):
+    """C for one pair: stall, upper compute, lower, upper commit, cyc++."""
+    lines = ["/* %s */" % ins.text().replace("*/", "* /")]
+    body = emit_stall(ins.lower)
+    comp, commit = emit_upper(ins.upper)
+    low = [] if ins.ibit else emit_lower(ins.lower, rel)
+    if ins.ibit:
+        low = ["vu->i = 0x%08xu;" % ins.lo]
+    inner = comp + (["{"] + ["    " + x for x in low] + ["}"] if low else [])
+    inner += commit
+    body += ["{"] + ["    " + x for x in inner] + ["}"] if inner else []
+    body.append("cyc++;")
+    return [ind + x for x in lines + body]
+
+
+# ---------------------------------------------------------------------------
+# blocks
+# ---------------------------------------------------------------------------
+
+def cname(s):
+    return "".join(c if c.isalnum() else "_" for c in s)
+
+
+def emit_block(lib, code, lo, hi, names):
+    ents = sorted(V.block_entries(lib, code, lo, hi))
+    labels = set(ents)
+    for pc in range(lo, hi, 8):
+        t = code[pc].lower.target
+        if t is not None and code[pc].lower.op in ("b", "bal") + COND:
+            if not lo <= t < hi:
+                raise SystemExit("branch leaves block: %s" % code[pc].text())
+            labels.add(t)
+    for pc in range(lo, hi, 8):
+        i = code[pc]
+        if (i.ebit or (not i.ibit and i.lower.op in V.BRANCHES)) and \
+                pc + 8 in labels and pc + 16 < hi:
+            labels.add(pc + 16)
+    fn = "vu_blk_%05x" % lo
+    o = []
+    o.append("/* %s */" % " ".join(names))
+    o.append("int %s(VUState *vu, uint32_t entry, uint32_t base);" % fn)
+    o.append("int %s(VUState *vu, uint32_t entry, uint32_t base)"
+             % fn)
+    o.append("{")
+    o.append("    uint32_t cyc = vu->cycle;")
+    o.append("    uint32_t jt = 0;")
+    o.append("    int bt = 0;")
+    o.append("    (void)jt; (void)bt;")
+    o.append("    switch (entry) {")
+    for e in ents:
+        o.append("    case 0x%x: goto L_%05x;" % (e - lo, e))
+    o.append("    default:")
+    o.append("        vu->tpc = (base + entry) & vu->micro_mask;")
+    o.append("        return VU_STOP_BADPC;")
+    o.append("    }")
+    exit_ = ("vu->cycle = cyc; vu_sync(vu, cyc - 1u);")
+    pc = lo
+    while pc < hi:
+        ins = code[pc]
+        if pc in labels:
+            o.append("L_%05x:" % pc)
+        o += emit_pair(ins, pc - lo)
+        l = ins.lower
+        if ins.ebit or (not ins.ibit and l.op in V.BRANCHES):
+            if pc + 8 >= hi:
+                raise SystemExit("delay slot outside block at %05x" % pc)
+            ds = code[pc + 8]
+            if ds.ebit or (not ds.ibit and ds.lower.op in V.BRANCHES):
+                raise SystemExit("branch/E-bit in a delay slot at %05x" % pc)
+            o += emit_pair(ds, pc + 8 - lo)
+            if ins.ebit:
+                if l.op in V.BRANCHES and not ins.ibit:
+                    raise SystemExit("E-bit on a branch at %05x" % pc)
+                o.append("    vu->tpc = (base + %du) & vu->micro_mask;" %
+                         (pc + 16 - lo))
+                o.append("    vu->cycle = cyc; vu_drain(vu);")
+                o.append("    return VU_STOP_END;")
+            elif l.op in ("jr", "jalr"):
+                o.append("    vu->tpc = jt; %s" % exit_)
+                o.append("    return VU_RET_JUMP;")
+            else:
+                t = l.target
+                cond = "" if l.op in ("b", "bal") else "if (bt) "
+                o.append("    %s{" % cond)
+                if t <= pc:
+                    o.append("        if (--vu->budget < 0) {")
+                    o.append("            vu->tpc = (base + %du) & "
+                             "vu->micro_mask; %s" % (t - lo, exit_))
+                    o.append("            return VU_STOP_BUDGET;")
+                    o.append("        }")
+                o.append("        goto L_%05x;" % t)
+                o.append("    }")
+            # the delay slot as a standalone pair, if something enters it
+            if pc + 8 in labels:
+                if pc + 16 < hi:
+                    o.append("    goto L_%05x;" % (pc + 16))
+                else:
+                    o.append("    vu->tpc = (base + %du) & vu->micro_mask; %s"
+                             % (pc + 16 - lo, exit_))
+                    o.append("    return VU_RET_JUMP;")
+                o.append("L_%05x:" % (pc + 8))
+                o += emit_pair(ds, pc + 8 - lo)
+                if pc + 16 >= hi:
+                    o.append("    vu->tpc = (base + %du) & vu->micro_mask; %s"
+                             % (pc + 16 - lo, exit_))
+                    o.append("    return VU_RET_JUMP;")
+            pc += 16
+            continue
+        pc += 8
+    o.append("    vu->tpc = (base + %du) & vu->micro_mask; %s" % (hi - lo,
+                                                                 exit_))
+    o.append("    return VU_RET_JUMP;")
+    o.append("}")
+    o.append("")
+    return fn, o
+
+
+PROLOGUE = ["/* Generated by ps2recomp/vu/vurecomp.py from SLUS_209.40's VU",
+            " * microcode library. Derived from the game: do not commit. */",
+            "#include \"vu_state.h\"",
+            "#include \"vu_float.h\"",
+            ""]
+
+
+def generate(lib, code):
+    """{file name: source}: one file per block (so they compile in
+    parallel) and vu_modules.c with the tables and the module wrappers."""
+    files = {}
+    fns = []
+    for lo, hi, names in lib.blocks:
+        fn, body = emit_block(lib, code, lo, hi, names)
+        fns.append((lo, hi, fn, names[0]))
+        files["%s.c" % fn] = "\n".join(PROLOGUE + body)
+    o = list(PROLOGUE)
+    for _lo, _hi, fn, _n in fns:
+        o.append("int %s(VUState *vu, uint32_t entry, uint32_t base);" % fn)
+    o.append("const VUBlock vu_blocks[] = {")
+    for lo, hi, fn, n in fns:
+        o.append("    { 0x%05xu, 0x%05xu, %s, \"%s\" }," % (lo, hi, fn, n))
+    o.append("};")
+    o.append("const uint32_t vu_nblocks = %d;" % len(fns))
+    o.append("const VUModule vu_modules[] = {")
+    for n, a, b in lib.modules:
+        o.append("    { \"%s\", 0x%05xu, 0x%05xu }," % (n, a, b))
+    o.append("};")
+    o.append("const uint32_t vu_nmodules = %d;" % len(lib.modules))
+    pb = [0xffff] * lib.npairs
+    for k, (lo, hi, _f, _n) in enumerate(fns):
+        for p in range(lo // 8, hi // 8):
+            pb[p] = k
+    o.append("const uint16_t vu_pair_block[%d] = {" % lib.npairs)
+    for k in range(0, len(pb), 16):
+        o.append("    " + ", ".join("%d" % x for x in pb[k:k + 16]) + ",")
+    o.append("};")
+    o.append("const uint32_t vu_lib_npairs = %d;" % lib.npairs)
+    o.append("")
+    o.append("#include \"vu_modules.h\"")
+    for n, a, _b in lib.modules:
+        k = next(i for i, (lo, hi, _f, _n) in enumerate(fns) if lo <= a < hi)
+        lo, _hi, fn, _ = fns[k]
+        o.append("int vu1_mod_%s(VUState *vu, uint32_t micro_addr)" %
+                 cname(n))
+        o.append("{")
+        o.append("    int r = %s(vu, 0x%xu, micro_addr - 0x%xu);" % (
+            fn, a - lo, a - lo))
+        o.append("    return r == VU_RET_JUMP ? vu_exec(vu, vu->tpc) : r;")
+        o.append("}")
+    o.append("")
+    files["vu_modules.c"] = "\n".join(o)
+    files["vu_modules.h"] = header(lib)
+    return files
+
+
+def header(lib):
+    o = ["/* Generated by ps2recomp/vu/vurecomp.py. Do not commit. */",
+         "#ifndef VU_MODULES_H", "#define VU_MODULES_H",
+         "#include \"vu_state.h\""]
+    for n, _a, _b in lib.modules:
+        o.append("int vu1_mod_%s(VUState *vu, uint32_t micro_addr);" %
+                 cname(n))
+    o.append("#endif")
+    return "\n".join(o) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-o", "--outdir", default=OUTDIR)
+    a = ap.parse_args()
+    lib = V.Library()
+    code = V.decode_all(lib)
+    os.makedirs(a.outdir, exist_ok=True)
+    files = generate(lib, code)
+    n = 0
+    for name, src in files.items():
+        path = os.path.join(a.outdir, name)
+        old = None
+        if os.path.exists(path):
+            with open(path) as f:
+                old = f.read()
+        if old != src:                  # keep mtimes for make
+            with open(path, "w") as f:
+                f.write(src)
+        n += src.count("\n")
+    print("%s: %d blocks, %d modules, %d files, %d lines" % (
+        a.outdir, len(lib.blocks), len(lib.modules), len(files), n))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
