@@ -278,3 +278,86 @@ not. The next steps would be a decoded-texture cache (the same cache the
 
 The model here is the oracle for all of these: a 3DS frame can be compared
 against `gsdump_render`'s PNG of the same dump.
+
+## The PICA200 back end (built)
+
+`gs/gs_hw.c` (portable front end, `gs/gs_hw.h`, unit-tested with a mock
+back end in `gs/tests/gs_hw_tests.c`) and `platform/3ds-ygo/gs_pica.c`
+(citro3d). The 3DS runs the GS on the GPU by default; R held at boot or
+`gs=sw` in `sdmc:/ygocmc_config.txt` keeps the software GS, and the PC
+runner never installs a back end (its output is unchanged).
+
+* **Where it hooks in**: `gs_vertex_kick` hands each primitive to
+  `gs_hw_kick` instead of rasterising; GIF parsing, registers, local
+  memory, transfers, the CLUT and the raw decoded-texture cache stay in
+  the model. `gs.regs_gen` (bumped by every register write but vertex
+  data, and by transfer data) tells the front end when to rebuild its
+  `GSHwState`.
+* **Targets**: a 512x512 RGBA8 texture in VRAM per (FBP, FBW, PSM) (the
+  GS's 640 columns drawn at 0.8, rows at 1.0: three 1 MB buffers fit the
+  6 MB of VRAM beside the top screen's target), a D24S8 buffer per ZBP
+  attached to whichever target draws with it. The game uses two frame
+  buffers (FBP 0 and 0x8c, 640x448 CT32, flipped every field) and one
+  Z16S buffer (ZBP 0x118).
+* **Vertices**: window x, y after XYOFFSET, Z / 2^bits -> depth (the
+  float24 shader path keeps 17 bits: exact for Z16, close for Z24/Z32),
+  STQ as w = 1/Q with S/Q, T/Q (the PICA's perspective-correct
+  interpolation gives the GS's per-pixel division; colours become
+  perspective-correct too, the GS's are affine), UV as texels. Sprites
+  are two triangles, lines and points thin quads, flat shading the last
+  colour. Triangles are batched per state: ~22 draw calls a frame.
+* **Textures**: `gs_tc_get` (the raw cache, page generations) -> the
+  palette or TEXA -> RGBA8 tiled into linear memory, cached per (raw
+  entry, its generation, a hash of the palette); 6 MB budget, LRU, freed
+  only after the GPU finished the frame. Sizes below 8 are stretched.
+* **Colour and alpha**: the GS's 0x80 = 1.0 alpha is stored doubled in
+  the targets; the combiner outputs alpha x2 (MODULATE with TCC x4), so
+  SRC/DST_ALPHA and the alpha test (reference doubled) work on GS values.
+  TFX: MODULATE tex*vtx x2, DECAL tex, HIGHLIGHT/HIGHLIGHT2 a second stage
+  (tex*vtx + a/2) x2. Fog: two stages, c*F + fogcol*(1-F), with F of the
+  primitive's last vertex.
+* **Blend** `((A-B)*C>>7)+D`, C = As/Ad/FIX as SRC_ALPHA/DST_ALPHA/
+  CONSTANT_ALPHA: every (A, B, D) maps onto src*f +/- dst*f except two
+  (below); `Cs*(1+X)` (A=Cs, B=0 or Cd, D=Cs) is a combiner stage before
+  the blender. The game uses `(Cs-Cd)*As+Cd`, `Cs*FIX+Cd`, `Cs*As+Cd`,
+  `Cd-Cs*FIX`, all exact.
+* **Display**: PMODE/DISPLAY/DISPFB give one or two textured quads from
+  the targets onto the top screen's 320x240 picture area, circuit 2 first,
+  circuit 1 blended by ALP (MMOD=1) or its alpha (MMOD=0) -- the game's
+  flicker filter (circuit 2 one line down at ALP 0x80) included. No CPU
+  readback of the picture.
+
+**What the GPU cannot do (approximated, logged once with `gshw:
+approximated:` and counted per primitive in `gs_hw_stats`)**:
+
+| GS | on the PICA |
+|---|---|
+| `(Cd-Cs)*X+Cd`, `(Cd-0)*X+Cd` (a destination factor above one) | `Cd - Cs*X` / `Cd`: the `+X*Cd` is dropped |
+| `Cs*(1+Ad)` (A=Cs, D=Cs, C=Ad) | `Cs` |
+| COLCLAMP=0 (wrap; the campaign map uses it with additive blends) | clamped |
+| PABE, DATE, FBA | ignored |
+| AFAIL FB_ONLY/ZB_ONLY/RGB_ONLY with a real alpha test | KEEP (exact when ATST is NEVER) |
+| FBMSK bits that are not whole bytes | the byte is written |
+| frame alpha above 0x80 (stored doubled, saturates) | 0x80 |
+| 16-bit frame buffers, dithering | RGBA8 target, no dither |
+| REGION_CLAMP/REPEAT, mipmaps (MXL > 0) | CLAMP/REPEAT, level 0 |
+| F varying across a primitive | F of the last vertex |
+| colours across a perspective triangle | perspective-correct |
+| rasterisation | the PICA's rules at 0.8 horizontal scale, not the GS's exact top-left rule |
+
+**Frame-buffer readback.** A target the GPU drew is "dirty": its pages in
+local memory are stale. Before the CPU side reads such pages -- a texture
+(render to texture), a CLUT load, a local->host or local->local transfer
+-- the target is downloaded (GPU finished, then read out of VRAM, scaled
+back to GS size, alpha halved); a host->local or local->local transfer
+into a target's pages is uploaded into it before the next draw or
+present; a target's first contents are uploaded from local memory. Every
+case is counted and logged (`gshw: ... read ... download`). **Seen in the
+game**: none. From boot through the memory-card screens, the Konami logo,
+the title, the main menu and the campaign's first map (PC runner to
+vsync 3 400, `gs.gsdump` scanned; 3DS to vsync 2 000): no local->host or
+local->local transfer at all, every host->local transfer goes to texture
+and CLUT memory above the frame and Z buffers (blocks 0x2bc0 up), no
+texture or CLUT is read from FBP 0/0x8c or ZBP 0x118, and the display
+only ever shows the two drawn buffers. The 3DS log of that run: 0
+downloads, 2 uploads (the two targets' initial, zeroed contents).

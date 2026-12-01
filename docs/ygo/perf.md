@@ -66,13 +66,60 @@ GS 37.1 of the menu's 39.5.
 vsync ~350 2.58 -> 1.99 s. The ARM11 gains more than the PC from the same
 changes (-23 % vs -19 % on the GS, plus the readback).
 
+## The GS on the PICA200 (3DS)
+
+`gs/gs_hw.c` + `platform/3ds-ygo/gs_pica.c` (design and the mapping in
+`gs.md`, "The PICA200 back end"): the GS's primitives are drawn by the
+GPU into off-screen targets, the display is composed by textured quads,
+nothing is read back. Same build, same SD card (a memory card with the
+system data already on it), input `1500 0008 / 1510 0` (START on the
+title), Azahar 2127.0.1 at its default clock (100 %); software GS selected
+with `gs=sw` in `sdmc:/ygocmc_config.txt`. vsync/s from the log's speed
+lines (one per emulated second, averaged over the
+window):
+
+| screen (vsyncs) | software GS | GPU | speed-up |
+|---|---|---|---|
+| memory-card check (300..400) | 1.12 vsync/s | 29.9 vsync/s | 27x |
+| boot to vsync 400 | 201 s (run 5 in `3ds.md`) | 13.7 s | 15x |
+| Konami logo (600..790) | -- (not reached in 10 min) | 93.6 vsync/s | |
+| title (1350..1450) | ~0.33 vsync/s (1.30 at 400 % clock, `3ds.md`) | 6.67 vsync/s | ~20x |
+| main menu (1700..1900) | -- | 6.68 vsync/s | |
+| boot to vsync 2000 (main menu) | ~2200 s (552 s at 400 %) | 176 s | ~12x |
+
+Where the time goes now (% of emulated ARM11 time, same windows):
+
+| screen | EE + runtime | VU | GS (GIF, front end, citro3d) | present | SPU2 + ndsp |
+|---|---|---|---|---|---|
+| memory-card check, software GS | 3.0 | 0.5 | 93.0 (+3.1 readback) | 0.1 | 0.1 |
+| memory-card check, GPU | 72.7 | 13.5 | 8.8 | 0.8 | 4.1 |
+| Konami logo, GPU | 56.3 | 9.2 | 19.2 | 2.6 | 12.7 |
+| title, GPU | 13.1 | 73.1 | 12.1 | 0.2 | 1.5 |
+| main menu, GPU | 13.5 | 73.3 | 11.6 | 0.2 | 1.5 |
+
+Waiting for the GPU (C3D_FrameBegin) is 0.0 % in Azahar, which runs the
+PICA on the host and does not charge it to the ARM11; on hardware the
+GPU's fill (a 512x512 target, ~700 k pixels a field at the title) runs
+beside the CPU. Over the 2 000 vsyncs: 3.42 M primitives, 101 k state
+builds, 20 900 draw calls (about 22 per presented frame), textures 98 315
+hits / 74 misses (11.9 MB decoded), no download, 2 uploads (the targets'
+first contents), no read of a target by the CPU side.
+
+The screens match the PC runner's dumps (same card and input; 320x240,
+mean absolute difference per channel 0.2 on the Konami logo, 3-4 on the
+memory-card screen, ~7 on the title and menu: bilinear scaling of a
+512-wide target against the PC's 640-wide picture, no missing geometry,
+texture or blend).
+
 ## What is left, and the next steps
 
-The GS is still ~94 % on the 3DS and ~94 % on the PC at the title: a
-software GS cannot run this game at full speed on an ARM11 (the PC itself
-needs 37 ms of GS per field). The next step is the PICA200 back end
-(`3ds.md`, "Performance plan"; mapping in `gs.md`); after it, VU1 (now
-1.9 ms of a title field on the PC) and then EE code (0.6 ms) are the costs,
-which is where the VU float32 fast path / flag liveness and the
-recompiler's register caching come in. The SPU2 mixer (0.04 ms per field
-on the PC, 0.1-0.2 % on the 3DS) does not need the second core.
+With the GS on the GPU, the title and menu are **VU1, 73 %**: the
+recompiled Alchemy microcode with every FMAC lane in double precision and
+exact flags (`vu-microcode.md`). EE code and the runtime are 13 %, the GS
+front end and citro3d 12 %. So the next step is the **VU float32 fast
+path / flag liveness**: at the title it alone bounds the speed-up (6.7 ->
+~20 vsync/s if VU1 got 4x cheaper). Then moving the VU1/GIF side to the
+second core (it overlaps with the EE once the VU is cheap enough not to be
+the critical path), and after both, recompiler register caching for the
+EE (13 % now; 70 % on the 2D memory-card screen, where the game spins in
+its own loops and the VU barely runs). The SPU2 mixer stays off the list.
