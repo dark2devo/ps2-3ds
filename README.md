@@ -337,8 +337,12 @@ runs yet. What exists:
   `sdmc:/YGOCMC/`, logs each with its size, shows how many it found and
   waits for START. Its CIA, `YGO-CMC-3DS.cia`, has the title ID
   `0004000009AE9A00`, so it installs beside the NFSHP2 port's
-  (`000400000EC54E00`). The HOME Menu banner and icon are plain
-  placeholders.
+  (`000400000EC54E00`). Its HOME Menu banner is the game's title logo,
+  its icon the Millennium Puzzle's eye from the game's memory-card icon,
+  and its banner sound three seconds of the game's music:
+  `tools/ygo_make_banner.py` makes them from the disc's files into
+  `ygo3ds/meta/ygo`, which is not committed. Without the disc the CIA
+  gets plain placeholders.
 - `tools/ygo_make_card.py` -- copies the disc's files to `<card>/YGOCMC/`.
 - `tools/build_ygo_cia.sh` -- builds the .3dsx and the CIA.
 

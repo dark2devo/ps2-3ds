@@ -22,6 +22,12 @@ trap 'rm -rf "$BIN"' EXIT
 cp "$REPO/tools/3ds-bin/makerom.exe" "$REPO/tools/3ds-bin/bannertool.exe" "$BIN/"
 chmod +x "$BIN/makerom.exe" "$BIN/bannertool.exe"
 
+# The HOME Menu banner, its sound and the icon come from the disc
+# (tools/ygo_make_banner.py, into ygo3ds/meta/ygo, which git ignores).
+# Without the disc's files the Makefile falls back to the placeholders.
+python3 -I "$REPO/tools/ygo_make_banner.py" ||
+    echo "warning: ygo_make_banner.py failed; the CIA gets the placeholder banner" >&2
+
 make -C "$REPO/ygo3ds" -j"$(nproc)"
 make -C "$REPO/ygo3ds" cia MAKEROM="$BIN/makerom.exe" BANNERTOOL="$BIN/bannertool.exe"
 python3 "$REPO/tools/check_3dsx.py" "$REPO/ygo3ds/YGO-CMC-3DS.3dsx"
