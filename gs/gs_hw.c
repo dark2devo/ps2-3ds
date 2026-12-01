@@ -1,0 +1,762 @@
+/* gs_hw.c -- the hardware back end's front end: GS state, vertices,
+ * textures, render-target tracking and the display, for a GPU back end
+ * (gs_hw.h). Portable C99; the PICA200 back end is
+ * platform/3ds-ygo/gs_pica.c, the unit tests' mock is in gs/tests. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "gs_internal.h"
+#include "gs_hw.h"
+
+int gs_hw_on;
+static const GSHwBackend *be;
+static GSHwStats st;
+static gs_hw_log_fn logfn;
+static u32 tex_budget = 8u << 20;
+
+static void logf_(const char *msg, u32 a, u32 b, u32 c)
+{
+    char line[160];
+    if (!logfn) return;
+    snprintf(line, sizeof line, msg, (unsigned)a, (unsigned)b, (unsigned)c);
+    logfn(line);
+}
+
+/* ---- render targets and depth buffers ---- */
+
+typedef struct Target {
+    u32 bp, bw;          /* bp in 256-byte blocks */
+    int psm, isz;
+    void *h;
+    int maxy;            /* rows in use (from the scissor) - 1 */
+    int dirty;           /* the GPU drew: local memory is stale */
+    int up, ux0, uy0, ux1, uy1;   /* a pending upload from local memory */
+} Target;
+
+#define NTG 8
+static Target tg[NTG];
+static int ntg;
+
+static int page_h(int psm)
+{
+    switch (psm) {
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S: return 64;
+    case GS_PSMT8: return 64;
+    case GS_PSMT4: return 128;
+    default: return 32;
+    }
+}
+
+static int page_w(int psm) { return psm == GS_PSMT8 || psm == GS_PSMT4 ? 128 : 64; }
+
+/* the pages [*p0, *p1) a rectangle of a buffer spans (rows of pages are
+ * contiguous in between: an over-estimate for narrow rectangles) */
+static void span(u32 bp, u32 bw, int psm, int x0, int y0, int x1, int y1, u32 *p0, u32 *p1)
+{
+    u32 stride = (psm == GS_PSMT8 || psm == GS_PSMT4) ? bw >> 1 : bw;
+    int ph = page_h(psm), pw = page_w(psm);
+    if (!stride) stride = 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    *p0 = (bp >> 5) + (u32)(y0 / ph) * stride + (u32)(x0 / pw);
+    *p1 = (bp >> 5) + (u32)(y1 / ph) * stride + (u32)(x1 / pw) + 1 + ((bp & 31) != 0);
+}
+
+static void tg_span(const Target *t, u32 *p0, u32 *p1)
+{
+    span(t->bp, t->bw, t->psm, 0, 0, (int)t->bw * 64 - 1, t->maxy, p0, p1);
+}
+
+static u32 rgba_from_mem(const Target *t, int x, int y)
+{
+    u32 v = gs_mem_read(t->psm == GS_PSMCT24 ? GS_PSMCT32 : t->psm, t->bp, t->bw, x, y), a;
+    switch (t->psm) {
+    case GS_PSMCT16: case GS_PSMCT16S:
+        v = ((v & 0x1f) << 3) | (((v >> 5) & 0x1f) << 11) | (((v >> 10) & 0x1f) << 19) |
+            ((v & 0x8000) ? 0x80000000u : 0);
+        break;
+    case GS_PSMCT24: v = (v & 0xffffff) | 0x80000000u; break;
+    default: break;
+    }
+    a = (v >> 24) * 2;
+    return (v & 0xffffff) | (a > 255 ? 255u : a) << 24;
+}
+
+static void do_upload(Target *t)
+{
+    int w = t->ux1 - t->ux0 + 1, h = t->uy1 - t->uy0 + 1, x, y;
+    u32 *buf;
+    t->up = 0;
+    if (w <= 0 || h <= 0 || !t->h || t->isz) return;
+    buf = (u32 *)malloc((size_t)w * h * 4);
+    if (!buf) return;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++)
+            buf[y * w + x] = rgba_from_mem(t, t->ux0 + x, t->uy0 + y);
+    be->upload(t->h, t->ux0, t->uy0, w, h, buf);
+    free(buf);
+    st.uploads++;
+}
+
+static void do_download(Target *t)
+{
+    int w = (int)t->bw * 64, h = t->maxy + 1, x, y;
+    u32 *buf;
+    t->dirty = 0;
+    if (t->isz || !t->h || w <= 0) return;
+    buf = (u32 *)malloc((size_t)w * h * 4);
+    if (!buf) return;
+    if (be->download(t->h, 0, 0, w, h, buf)) {
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                u32 v = buf[y * w + x], a = ((v >> 24) + 1) >> 1;
+                v = (v & 0xffffff) | a << 24;
+                if (t->psm == GS_PSMCT16 || t->psm == GS_PSMCT16S)
+                    v = ((v >> 3) & 0x1f) | ((v >> 11) & 0x1f) << 5 | ((v >> 19) & 0x1f) << 10 |
+                        (a >= 0x80 ? 0x8000u : 0);
+                gs_mem_write(t->psm, t->bp, t->bw, x, y, v);
+            }
+        st.downloads++;
+    }
+    free(buf);
+}
+
+static Target *target(u32 bp, u32 bw, int psm, int isz, int maxy)
+{
+    int i;
+    Target *t;
+    for (i = 0; i < ntg; i++) {
+        t = &tg[i];
+        if (t->bp == bp && t->bw == bw && t->psm == psm && t->isz == isz) {
+            if (maxy > t->maxy) t->maxy = maxy;
+            return t;
+        }
+    }
+    if (ntg == NTG) return NULL;
+    t = &tg[ntg];
+    memset(t, 0, sizeof *t);
+    t->bp = bp; t->bw = bw; t->psm = psm; t->isz = isz; t->maxy = maxy;
+    t->h = isz ? be->depth_create(bp, bw, psm) : be->target_create(bp, bw, psm);
+    if (!t->h) return NULL;
+    ntg++;
+    logf_(isz ? "gshw: depth buffer ZBP %#x FBW %u PSM %#x" : "gshw: render target FBP %#x FBW %u PSM %#x",
+          bp, bw, (u32)psm);
+    if (!isz) {
+        /* local memory written before the GPU's first draw: copy it in */
+        u32 p0, p1, p;
+        tg_span(t, &p0, &p1);
+        for (p = p0; p < p1; p++)
+            if (gs_page_gen[p & (GS_PAGES - 1)]) {
+                t->up = 1; t->ux0 = 0; t->uy0 = 0;
+                t->ux1 = (int)bw * 64 - 1; t->uy1 = maxy;
+                break;
+            }
+    }
+    return t;
+}
+
+void gs_hw_vram_read(int why, u32 bp, u32 bw, int psm, int x0, int y0, int x1, int y1)
+{
+    static const char *const what[] = { "texture", "CLUT", "local->host", "local->local" };
+    u32 a0, a1, b0, b1;
+    int i;
+    if (!be) return;
+    span(bp, bw, psm, x0, y0, x1, y1, &a0, &a1);
+    for (i = 0; i < ntg; i++) {
+        Target *t = &tg[i];
+        if (!t->dirty) continue;
+        tg_span(t, &b0, &b1);
+        if (a1 <= b0 || b1 <= a0) continue;
+        switch (why) {
+        case GSHW_RD_TEXTURE: st.rb_texture++; break;
+        case GSHW_RD_CLUT: st.rb_clut++; break;
+        case GSHW_RD_LOCAL_HOST: st.rb_local_host++; break;
+        default: st.rb_local_local++; break;
+        }
+        if (logfn && st.downloads < 16) {
+            char line[160];
+            snprintf(line, sizeof line, "gshw: %s read (BP %#x PSM %#x) of %s %#x: %s",
+                     what[why & 3], (unsigned)bp, (unsigned)psm,
+                     t->isz ? "Z buffer" : "render target", (unsigned)t->bp,
+                     t->isz ? "not downloadable" : "download");
+            logfn(line);
+        }
+        do_download(t);
+    }
+}
+
+void gs_hw_vram_write(int why, u32 bp, u32 bw, int psm, int x0, int y0, int x1, int y1)
+{
+    u32 a0, a1, b0, b1;
+    int i;
+    if (!be) return;
+    span(bp, bw, psm, x0, y0, x1, y1, &a0, &a1);
+    for (i = 0; i < ntg; i++) {
+        Target *t = &tg[i];
+        if (t->isz) continue;
+        tg_span(t, &b0, &b1);
+        if (a1 <= b0 || b1 <= a0) continue;
+        if (why == GSHW_WR_HOST_LOCAL) st.wr_host_local++;
+        else st.wr_local_local++;
+        if (st.uploads < 16)
+            logf_(why == GSHW_WR_HOST_LOCAL ? "gshw: host->local write (BP %#x) into render target %#x: upload%.0u"
+                                            : "gshw: local->local write (BP %#x) into render target %#x: upload%.0u",
+                  bp, t->bp, 0);
+        /* the written pixels in the target's coordinates: whole target
+         * unless it is the same buffer */
+        if (bp == t->bp && bw == t->bw && psm == t->psm) {
+            if (!t->up) { t->ux0 = x0; t->uy0 = y0; t->ux1 = x1; t->uy1 = y1; }
+            else {
+                if (x0 < t->ux0) t->ux0 = x0;
+                if (y0 < t->uy0) t->uy0 = y0;
+                if (x1 > t->ux1) t->ux1 = x1;
+                if (y1 > t->uy1) t->uy1 = y1;
+            }
+            if (t->uy1 > t->maxy) t->uy1 = t->maxy;
+            if (t->ux1 > (int)t->bw * 64 - 1) t->ux1 = (int)t->bw * 64 - 1;
+        } else {
+            t->ux0 = 0; t->uy0 = 0; t->ux1 = (int)t->bw * 64 - 1; t->uy1 = t->maxy;
+        }
+        /* GPU content outside the rectangle is kept: bring it back first */
+        if (t->dirty) do_download(t);
+        t->up = 1;
+    }
+}
+
+/* ---- textures ---- */
+
+typedef struct HwTex {
+    u32 bp, bw, gen;
+    int psm, tw, th;
+    u64 pal;             /* palette / TEXA hash */
+    void *h;
+    u32 bytes;
+    u64 used;
+} HwTex;
+
+#define NHT 96
+static HwTex ht[NHT];
+static u64 ht_tick;
+static u32 ht_bytes;
+static u32 *scratch;
+static size_t scratch_n;
+
+static u32 pal[256];
+static u64 pal_hash;
+static u64 pal_key_tex, pal_key_texa, pal_key_gen;
+static int pal_ok;
+
+static u64 fnv(const u32 *p, int n, u64 h)
+{
+    int i;
+    for (i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
+static inline u32 exp16(u32 c, int ta0, int ta1, int aem)
+{
+    u32 r = (c & 0x1f) << 3, g = ((c >> 5) & 0x1f) << 3, b = ((c >> 10) & 0x1f) << 3, a;
+    if (c & 0x8000) a = (u32)ta1;
+    else a = (aem && !(c & 0x7fff)) ? 0 : (u32)ta0;
+    return r | g << 8 | b << 16 | a << 24;
+}
+
+static int indexed(int psm)
+{
+    return psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMT8H ||
+           psm == GS_PSMT4HL || psm == GS_PSMT4HH;
+}
+
+static void build_pal(u64 tex0)
+{
+    int psm = GS_BITS(tex0, 20, 6), cpsm = GS_BITS(tex0, 51, 4), csa = GS_BITS(tex0, 56, 5);
+    int eight = psm == GS_PSMT8 || psm == GS_PSMT8H, n = eight ? 256 : 16, i;
+    int off = eight ? 0 : (cpsm == GS_PSMCT32 ? (csa & 15) : csa) * 16;
+    int ta0 = (int)(gs.texa & 255), aem = (int)(gs.texa >> 15) & 1, ta1 = (int)((gs.texa >> 32) & 255);
+    for (i = 0; i < n; i++) {
+        if (cpsm == GS_PSMCT32 || cpsm == GS_PSMCT24) {
+            int j = (off + i) & 255;
+            pal[i] = gs.clut[j] | (u32)gs.clut[256 + j] << 16;
+        } else {
+            pal[i] = exp16(gs.clut[(off + i) & 511], ta0, ta1, aem);
+        }
+    }
+    pal_hash = fnv(pal, n, 0xcbf29ce484222325ull);
+}
+
+static void tex_drop(HwTex *e)
+{
+    if (e->h) { be->tex_free(e->h); ht_bytes -= e->bytes; st.tex_evictions++; }
+    memset(e, 0, sizeof *e);
+}
+
+/* the back-end texture for TEX0 (level 0), NULL when not decodable */
+static void *texture(u64 t0)
+{
+    int psm = GS_BITS(t0, 20, 6), tw = GS_BITS(t0, 26, 4), th = GS_BITS(t0, 30, 4);
+    u32 bp = GS_BITS(t0, 0, 14), bw = GS_BITS(t0, 14, 6), n, k;
+    int w, h, i, ta0 = (int)(gs.texa & 255), aem = (int)(gs.texa >> 15) & 1;
+    int ta1 = (int)((gs.texa >> 32) & 255);
+    const TexEntry *raw;
+    HwTex *e = NULL, *victim;
+    u64 key;
+    if (tw > 10) tw = 10;
+    if (th > 10) th = 10;
+    w = 1 << tw; h = 1 << th;
+    gs_hw_vram_read(GSHW_RD_TEXTURE, bp, bw, psm, 0, 0, w - 1, h - 1);
+    raw = gs_tc_get(psm, bp, bw, w, h);
+    if (!raw) return NULL;
+    if (indexed(psm)) {
+        u64 kt = t0 & ((0x3full << 20) | (0xfull << 51) | (0x1full << 56));
+        if (!pal_ok || kt != pal_key_tex || gs.texa != pal_key_texa || gs.clut_gen != pal_key_gen) {
+            build_pal(t0);
+            pal_key_tex = kt; pal_key_texa = gs.texa; pal_key_gen = gs.clut_gen; pal_ok = 1;
+        }
+        key = pal_hash;
+    } else if (psm == GS_PSMCT32 || psm == GS_PSMZ32) {
+        key = 0;
+    } else {
+        key = gs.texa & 0xff000080ffull;
+    }
+    for (i = 0; i < NHT; i++) {
+        HwTex *c = &ht[i];
+        if (c->h && c->bp == bp && c->bw == bw && c->psm == psm && c->tw == tw && c->th == th) {
+            if (c->gen == raw->gen && c->pal == key) {
+                c->used = ++ht_tick;
+                st.tex_hits++;
+                return c->h;
+            }
+        }
+    }
+    st.tex_misses++;
+    /* decode to RGBA8 */
+    n = (u32)w * (u32)h;
+    if (scratch_n < n) {
+        free(scratch);
+        scratch = (u32 *)malloc((size_t)n * 4);
+        scratch_n = scratch ? n : 0;
+        if (!scratch) return NULL;
+    }
+    for (k = 0; k < n; k++) {
+        u32 v;
+        switch (psm) {
+        case GS_PSMT8: case GS_PSMT4: v = pal[((const u8 *)raw->data)[k]]; break;
+        case GS_PSMT8H: v = pal[((const u32 *)raw->data)[k] >> 24]; break;
+        case GS_PSMT4HL: v = pal[(((const u32 *)raw->data)[k] >> 24) & 15]; break;
+        case GS_PSMT4HH: v = pal[((const u32 *)raw->data)[k] >> 28]; break;
+        case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S:
+            v = exp16(((const u16 *)raw->data)[k], ta0, ta1, aem); break;
+        case GS_PSMCT24: case GS_PSMZ24:
+            v = ((const u32 *)raw->data)[k] & 0xffffff;
+            v |= (u32)((aem && !v) ? 0 : ta0) << 24;
+            break;
+        default: v = ((const u32 *)raw->data)[k]; break;
+        }
+        scratch[k] = v;
+    }
+    /* a slot: free, or the least recently used; keep within the budget */
+    for (;;) {
+        victim = NULL;
+        e = NULL;
+        for (i = 0; i < NHT; i++) {
+            if (!ht[i].h) { if (!e) e = &ht[i]; continue; }
+            if (ht[i].bp == bp && ht[i].bw == bw && ht[i].psm == psm && ht[i].tw == tw &&
+                ht[i].th == th && ht[i].gen != raw->gen) { tex_drop(&ht[i]); if (!e) e = &ht[i]; continue; }
+            if (!victim || ht[i].used < victim->used) victim = &ht[i];
+        }
+        if (e && ht_bytes + n * 4 <= tex_budget) break;
+        if (!victim) break;
+        tex_drop(victim);
+    }
+    if (!e) return NULL;
+    e->h = be->tex_create(scratch, w, h);
+    if (!e->h) return NULL;
+    e->bp = bp; e->bw = bw; e->psm = psm; e->tw = tw; e->th = th;
+    e->gen = raw->gen; e->pal = key; e->bytes = n * 4; e->used = ++ht_tick;
+    ht_bytes += e->bytes;
+    st.tex_bytes += e->bytes;
+    return e->h;
+}
+
+/* ---- state ---- */
+
+static GSHwState S;
+static u32 S_gen = ~0u;
+static int S_ok, S_iip, S_fst;
+static s32 S_ofx, S_ofy;
+static float S_zscale;
+static u32 S_zmax;
+static Target *S_t;
+static u32 approx_seen;
+
+/* ((A - B) * C >> 7) + D as src*f op dst*f. Index A*9 + B*3 + D with
+ * 0 = Cs, 1 = Cd, 2 = 0. Each entry: [?][S] op src dst, where op is
+ * a(dd), s(ub: src - dst), r(everse: dst - src); factors 0, 1, X (the C
+ * alpha), I (1 - X); 'S': the combiner outputs Cs*(1+X) (C = As or FIX
+ * only); '?': no GPU equation (a destination factor above one), the
+ * nearest one is used. */
+static const char *const blend_tab[27] = {
+    /* A=Cs B=Cs */ "a10", "a01", "a00",
+    /* A=Cs B=Cd */ "Ss1X", "aXI", "sXX",
+    /* A=Cs B=0  */ "Sa10", "aX1", "aX0",
+    /* A=Cd B=Cs */ "aIX", "?rX1", "rXX",
+    /* A=Cd B=Cd */ "a10", "a01", "a00",
+    /* A=Cd B=0  */ "a1X", "?a01", "a0X",
+    /* A=0  B=Cs */ "aI0", "rX1", "a00",
+    /* A=0  B=Cd */ "s1X", "a0I", "a00",
+    /* A=0  B=0  */ "a10", "a01", "a00",
+};
+
+static void map_blend(int a, int b, int c, int d)
+{
+    const char *e = blend_tab[a * 9 + b * 3 + d];
+    int x = c == 0 ? GSHW_BF_SRC_ALPHA : c == 1 ? GSHW_BF_DST_ALPHA : GSHW_BF_CONST_ALPHA;
+    int i, f[2];
+    if (*e == '?') { S.approx |= GSHW_APPROX_BLEND; e++; }
+    if (*e == 'S') {
+        if (c == 1) S.approx |= GSHW_APPROX_BLEND;   /* Cs*(1+Ad) */
+        else S.src_scale = 1;
+        e++;
+    }
+    S.bop = *e == 's' ? GSHW_BOP_SUB : *e == 'r' ? GSHW_BOP_REVSUB : GSHW_BOP_ADD;
+    e++;
+    for (i = 0; i < 2; i++) {
+        switch (e[i]) {
+        case '0': f[i] = GSHW_BF_ZERO; break;
+        case '1': f[i] = GSHW_BF_ONE; break;
+        case 'X': f[i] = x; break;
+        default: f[i] = x + 1; break;   /* 'I' */
+        }
+    }
+    S.bsrc = (u8)f[0];
+    S.bdst = (u8)f[1];
+}
+
+static void apply_pending_upload(Target *t)
+{
+    if (t && t->up) do_upload(t);
+}
+
+static int build_state(void)
+{
+    u64 attr = (gs.prmodecont & 1) ? gs.prim : gs.prmode;
+    const GSContext *c = &gs.ctx[(attr >> 9) & 1];
+    u64 f = c->frame, z = c->zbuf, te = c->test, al = c->alpha;
+    int fpsm = GS_BITS(f, 24, 6), zpsm = GS_BITS(z, 24, 4) | 0x30;
+    int zte = GS_BITS(te, 16, 1), ztst = GS_BITS(te, 17, 2), zmsk = GS_BITS(z, 32, 1);
+    int ate = GS_BITS(te, 0, 1), atst = GS_BITS(te, 1, 3), afail = GS_BITS(te, 12, 2);
+    u32 fbmsk = (u32)(f >> 32), i;
+    Target *t, *zt = NULL;
+
+    st.state_builds++;
+    memset(&S, 0, sizeof S);
+    S_iip = (int)(attr >> 3) & 1;
+    S_fst = (int)(attr >> 8) & 1;
+    S.sc_x0 = (int16_t)GS_BITS(c->scissor, 0, 11);
+    S.sc_x1 = (int16_t)GS_BITS(c->scissor, 16, 11);
+    S.sc_y0 = (int16_t)GS_BITS(c->scissor, 32, 11);
+    S.sc_y1 = (int16_t)GS_BITS(c->scissor, 48, 11);
+    S_ofx = (s32)GS_BITS(c->xyoffset, 0, 16);
+    S_ofy = (s32)GS_BITS(c->xyoffset, 32, 16);
+
+    t = target(GS_BITS(f, 0, 9) * 32, GS_BITS(f, 16, 6), fpsm, 0, S.sc_y1);
+    if (!t) return 0;
+    S_t = t;
+    S.target = t->h;
+    if (fpsm != GS_PSMCT32) S.approx |= GSHW_APPROX_FRAME16;
+
+    /* colour write mask, per byte */
+    S.color_mask = 0;
+    for (i = 0; i < 4; i++) {
+        u32 m = (fbmsk >> (i * 8)) & 255;
+        if (m != 255) S.color_mask |= (u8)(1u << i);
+        if (m != 0 && m != 255) S.approx |= GSHW_APPROX_FBMSK;
+    }
+    if (fpsm == GS_PSMCT24) S.color_mask &= 7;
+
+    /* depth */
+    S.ztest = GSHW_ALWAYS;
+    if (zte) {
+        static const u8 zf[4] = { GSHW_NEVER, GSHW_ALWAYS, GSHW_GEQUAL, GSHW_GREATER };
+        S.ztest = zf[ztst];
+        S.zwrite = !zmsk;
+        if (S.ztest != GSHW_ALWAYS || S.zwrite) {
+            zt = target(GS_BITS(z, 0, 9) * 32, GS_BITS(f, 16, 6), zpsm, 1, S.sc_y1);
+            if (zt) S.depth = zt->h;
+            else { S.ztest = GSHW_ALWAYS; S.zwrite = 0; }
+        }
+    }
+    S_zmax = zpsm == GS_PSMZ32 ? 0xffffffffu : zpsm == GS_PSMZ24 ? 0xffffffu : 0xffffu;
+    S_zscale = (float)(1.0 / ((double)S_zmax + 1.0));
+
+    /* alpha test */
+    S.atest = GSHW_ALWAYS;
+    if (ate) {
+        S.atest = (u8)atst;
+        S.aref = (u8)GS_BITS(te, 4, 8);
+        if (atst == GSHW_NEVER) {
+            /* everything fails: AFAIL says what is written */
+            S.atest = GSHW_ALWAYS;
+            switch (afail) {
+            case 0: S.color_mask = 0; S.zwrite = 0; break;
+            case 1: S.zwrite = 0; break;                 /* FB_ONLY */
+            case 2: S.color_mask = 0; break;             /* ZB_ONLY */
+            default: S.color_mask &= 7; S.zwrite = 0; break;   /* RGB_ONLY */
+            }
+        } else if (afail && atst != GSHW_ALWAYS) {
+            S.approx |= GSHW_APPROX_AFAIL;
+        }
+    }
+    if (GS_BITS(te, 14, 1)) S.approx |= GSHW_APPROX_DATE;
+
+    /* blending */
+    S.bop = GSHW_BOP_ADD; S.bsrc = GSHW_BF_ONE; S.bdst = GSHW_BF_ZERO;
+    if (((attr >> 6) & 1) || ((attr >> 7) & 1)) {
+        int a = GS_BITS(al, 0, 2), b = GS_BITS(al, 2, 2), cc = GS_BITS(al, 4, 2), d = GS_BITS(al, 6, 2);
+        if (a == 3) a = 2;
+        if (b == 3) b = 2;
+        if (cc == 3) cc = 2;
+        if (d == 3) d = 2;
+        S.blend = 1;
+        S.bfix = (u8)GS_BITS(al, 32, 8);
+        map_blend(a, b, cc, d);
+        if (!(gs.colclamp & 1)) S.approx |= GSHW_APPROX_COLCLAMP;
+        if (gs.pabe & 1) S.approx |= GSHW_APPROX_PABE;
+    }
+    if ((c->fba & 1) && fpsm != GS_PSMCT24) S.approx |= GSHW_APPROX_FBA;
+
+    /* texture */
+    S.tme = (u8)((attr >> 4) & 1);
+    if (S.tme) {
+        u64 t0 = c->tex0;
+        int wms = GS_BITS(c->clamp, 0, 2), wmt = GS_BITS(c->clamp, 2, 2);
+        int mmag = GS_BITS(c->tex1, 5, 1), mmin = GS_BITS(c->tex1, 6, 3);
+        int tw = GS_BITS(t0, 26, 4), th = GS_BITS(t0, 30, 4);
+        S.tfx = (u8)GS_BITS(t0, 35, 2);
+        S.tcc = (u8)GS_BITS(t0, 34, 1);
+        S.linear = (u8)(mmag | ((mmin == 1 || mmin >= 4) ? 2 : 0));
+        if (GS_BITS(c->tex1, 2, 3)) S.approx |= GSHW_APPROX_MIPMAP;
+        if (wms >= 2 || wmt >= 2) S.approx |= GSHW_APPROX_REGION;
+        S.clamp_s = (u8)(wms == 1 || wms == 2);
+        S.clamp_t = (u8)(wmt == 1 || wmt == 2);
+        S.tex_w = (float)(1 << (tw > 10 ? 10 : tw));
+        S.tex_h = (float)(1 << (th > 10 ? 10 : th));
+        S.tex = texture(t0);
+        if (!S.tex) { S.tme = 0; S.approx |= GSHW_APPROX_TEXTURE; }
+    }
+    if ((attr >> 5) & 1) {
+        S.fog = 1;
+        S.fogcol = (u32)(gs.fogcol & 0xffffff);
+    }
+    apply_pending_upload(t);
+    S_gen = gs.regs_gen;
+    S_ok = 1;
+    return 1;
+}
+
+/* ---- vertices ---- */
+
+static void conv(GSHwVertex *o, const GSVertex *g, const GSVertex *col)
+{
+    o->x = (float)(g->x - S_ofx) * (1.0f / 16.0f);
+    o->y = (float)(g->y - S_ofy) * (1.0f / 16.0f);
+    o->z = (float)(g->z > S_zmax ? S_zmax : g->z) * S_zscale;
+    o->r = col->r; o->g = col->g; o->b = col->b; o->a = col->a;
+    if (!S.tme) {
+        o->q = 1.0f; o->u = 0.0f; o->v = 0.0f;
+    } else if (S_fst) {
+        o->q = 1.0f;
+        o->u = (float)g->u * (1.0f / 16.0f);
+        o->v = (float)g->v * (1.0f / 16.0f);
+    } else {
+        float s = g->s, t = g->t, q = g->q;
+        if (q < 0.0f) { s = -s; t = -t; q = -q; }
+        if (!(q > 1e-20f)) { q = 1.0f; }
+        o->q = q;
+        o->u = s / q * S.tex_w;
+        o->v = t / q * S.tex_h;
+    }
+}
+
+static void quad(GSHwVertex *o, float x0, float y0, float x1, float y1, const GSHwVertex *a,
+                 const GSHwVertex *b)
+{
+    GSHwVertex c[4];
+    int k;
+    for (k = 0; k < 4; k++) {
+        c[k] = *b;
+        c[k].q = 1.0f;
+        c[k].x = (k & 1) ? x1 : x0;
+        c[k].y = (k & 2) ? y1 : y0;
+        c[k].u = (k & 1) ? b->u : a->u;
+        c[k].v = (k & 2) ? b->v : a->v;
+    }
+    o[0] = c[0]; o[1] = c[1]; o[2] = c[2];
+    o[3] = c[1]; o[4] = c[3]; o[5] = c[2];
+}
+
+void gs_hw_kick(int prim, const GSVertex *vq)
+{
+    GSHwVertex v[6], a, b;
+    int n = prim == GS_TRIANGLE || prim == GS_TRISTRIP || prim == GS_TRIFAN ? 3
+          : prim == GS_POINT ? 1 : 2, k;
+    const GSVertex *last = &vq[n - 1];
+    if (!be) return;
+    if (!S_ok || S_gen != gs.regs_gen) {
+        S_ok = 0;
+        if (!build_state()) return;
+    }
+    if (S_t->up) apply_pending_upload(S_t);
+    if (S.fog && S.fogf != last->f) S.fogf = last->f;
+    if (prim == GS_SPRITE || prim == GS_POINT || prim == GS_LINE || prim == GS_LINESTRIP) {
+        conv(&a, &vq[0], S_iip ? &vq[0] : last);
+        conv(&b, last, last);
+    }
+    switch (prim) {
+    case GS_TRIANGLE: case GS_TRISTRIP: case GS_TRIFAN:
+        for (k = 0; k < 3; k++) conv(&v[k], &vq[k], S_iip ? &vq[k] : last);
+        be->draw(&S, v, 3);
+        st.tris++;
+        break;
+    case GS_SPRITE:
+        quad(v, a.x, a.y, b.x, b.y, &a, &b);
+        be->draw(&S, v, 6);
+        st.tris += 2;
+        break;
+    case GS_POINT:
+        quad(v, b.x, b.y, b.x + 1.0f, b.y + 1.0f, &b, &b);
+        be->draw(&S, v, 6);
+        st.approx[13]++;
+        break;
+    default: {   /* lines: a one-pixel band along the major axis */
+        float dx = b.x - a.x, dy = b.y - a.y;
+        GSHwVertex c[4];
+        int horiz = (dx < 0 ? -dx : dx) >= (dy < 0 ? -dy : dy);
+        for (k = 0; k < 4; k++) {
+            c[k] = (k & 1) ? b : a;
+            if (horiz) c[k].y += (k & 2) ? 0.5f : -0.5f;
+            else c[k].x += (k & 2) ? 0.5f : -0.5f;
+        }
+        v[0] = c[0]; v[1] = c[1]; v[2] = c[2];
+        v[3] = c[1]; v[4] = c[3]; v[5] = c[2];
+        be->draw(&S, v, 6);
+        st.approx[13]++;
+        break;
+    }
+    }
+    st.prims++;
+    S_t->dirty = 1;
+    if (S.approx) {
+        for (k = 0; k < GSHW_APPROX_COUNT; k++)
+            if (S.approx & (1u << k)) {
+                st.approx[k]++;
+                if (!(approx_seen & (1u << k))) {
+                    static const char *const nm[GSHW_APPROX_COUNT] = {
+                        "blend equation", "COLCLAMP=0 (wrap)", "AFAIL", "DATE", "PABE", "FBA",
+                        "partial FBMSK", "dither", "16/24-bit frame", "region clamp/repeat",
+                        "mipmaps", "fog", "texture format", "lines/points" };
+                    char line[160];
+                    u64 al = gs.ctx[0].alpha;
+                    approx_seen |= 1u << k;
+                    if (logfn) {
+                        snprintf(line, sizeof line,
+                                 "gshw: approximated: %s (ALPHA_1 %08x%08x TEST_1 %08x)",
+                                 nm[k], (unsigned)(al >> 32), (unsigned)al,
+                                 (unsigned)gs.ctx[0].test);
+                        logfn(line);
+                    }
+                }
+            }
+    }
+}
+
+/* ---- display ---- */
+
+int gs_hw_present(void)
+{
+    GSHwCircuit cc[2];
+    int i, n = 0, mindx = 1 << 30, mindy = 1 << 30, cw = 0, ch = 0;
+    int interlaced = (int)(gs.smode2 & 1), ffmd = (int)(gs.smode2 >> 1) & 1;
+    int mmod = (int)(gs.pmode >> 5) & 1, slbg = (int)(gs.pmode >> 7) & 1;
+    int alp = (int)(gs.pmode >> 8) & 255;
+    struct { int on, ox, oy, w, lines, dbx, dby; Target *t; } c[2];
+    if (!be) return 0;
+    for (i = 0; i < 2; i++) {
+        u64 fb = gs.dispfb[i], d = gs.display[i];
+        int magh = GS_BITS(d, 23, 4) + 1, magv = GS_BITS(d, 27, 2) + 1;
+        int half = interlaced && ffmd;
+        c[i].on = (int)(gs.pmode >> i) & 1;
+        c[i].w = (GS_BITS(d, 32, 12) + 1) / magh;
+        c[i].lines = (GS_BITS(d, 44, 11) + 1) / magv;
+        c[i].ox = GS_BITS(d, 0, 12) / magh;
+        c[i].oy = GS_BITS(d, 12, 11);
+        c[i].dbx = GS_BITS(fb, 32, 11);
+        c[i].dby = GS_BITS(fb, 43, 11);
+        c[i].t = NULL;
+        if (c[i].on) {
+            int rows = half ? c[i].lines / 2 : c[i].lines;
+            c[i].t = target(GS_BITS(fb, 0, 9) * 32, GS_BITS(fb, 9, 6), GS_BITS(fb, 15, 5), 0,
+                            c[i].dby + rows - 1);
+            if (!c[i].t) c[i].on = 0;
+            else apply_pending_upload(c[i].t);
+            if (c[i].ox < mindx) mindx = c[i].ox;
+            if (c[i].oy < mindy) mindy = c[i].oy;
+        }
+    }
+    for (i = 0; i < 2; i++) {
+        if (!c[i].on) continue;
+        c[i].ox -= mindx;
+        c[i].oy -= mindy;
+        if (c[i].ox + c[i].w > cw) cw = c[i].ox + c[i].w;
+        if (c[i].oy + c[i].lines > ch) ch = c[i].oy + c[i].lines;
+    }
+    for (i = 1; i >= 0; i--) {
+        GSHwCircuit *o = &cc[n];
+        if (!c[i].on || (i == 1 && slbg)) continue;
+        o->target = c[i].t->h;
+        o->x = (float)c[i].dbx;
+        o->y = (float)c[i].dby;
+        o->w = (float)c[i].w;
+        o->h = (float)((interlaced && ffmd) ? c[i].lines / 2 : c[i].lines);
+        o->dx = (float)c[i].ox / (float)cw;
+        o->dy = (float)c[i].oy / (float)ch;
+        o->dw = (float)c[i].w / (float)cw;
+        o->dh = (float)c[i].lines / (float)ch;
+        o->alpha = i == 1 ? 255 : mmod ? alp : -1;
+        n++;
+    }
+    be->present(cc, n, (u32)(gs.bgcolor & 0xffffff));
+    return n > 0;
+}
+
+void gs_hw_sync_all(void)
+{
+    int i;
+    for (i = 0; i < ntg; i++)
+        if (tg[i].dirty) do_download(&tg[i]);
+}
+
+/* ---- setup ---- */
+
+void gs_hw_set_backend(const GSHwBackend *b)
+{
+    int i;
+    if (be)
+        for (i = 0; i < NHT; i++) if (ht[i].h) tex_drop(&ht[i]);
+    memset(ht, 0, sizeof ht);
+    ht_bytes = 0;
+    memset(tg, 0, sizeof tg);
+    ntg = 0;
+    memset(&st, 0, sizeof st);
+    S_ok = 0;
+    pal_ok = 0;
+    approx_seen = 0;
+    be = b;
+    gs_hw_on = b != NULL;
+}
+
+int gs_hw_active(void) { return gs_hw_on; }
+const GSHwStats *gs_hw_stats(void) { return &st; }
+void gs_hw_set_log(gs_hw_log_fn fn) { logfn = fn; }
+void gs_hw_set_tex_budget(uint32_t bytes) { tex_budget = bytes; }

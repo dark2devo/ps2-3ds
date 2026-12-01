@@ -113,6 +113,8 @@ typedef struct GSState {
     /* CLUT buffer: 512 halfwords (a CT32 entry is lo at i, hi at i+256) */
     u16 clut[512];
     u64 clut_gen;      /* changes with every CLUT load (and gs_init) */
+    u32 regs_gen;      /* changes with every register write but vertex
+                          data, and with transfers (gs_hw.c's state) */
     u32 cbp0, cbp1;
     GSPath path[4];
     GSTransfer trx;
@@ -133,6 +135,29 @@ void gs_clut_load(u64 tex0);                /* on TEX0/TEX2 with CLD */
 
 /* gs_draw.c */
 void gs_vertex_kick(const GSVertex *v, int draw);
+
+/* the raw decoded-texture cache of gs_draw.c: level 0 of a texture read
+ * out of the swizzled memory into a linear array of its stored values
+ * (palette indices, 16-bit or 32-bit words; 2^tw x 2^th, row-major),
+ * valid while none of its pages is written (gs_page_gen > gen) */
+typedef struct TexEntry {
+    u32 bp, bw;
+    int psm, tw, th, size;   /* size: bytes per element (1, 2, 4) */
+    u32 gen;                 /* gs_gen when decoded */
+    u64 used;
+    void *data;
+} TexEntry;
+const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h);
+
+/* gs_hw.c: the hardware back end's front end (gs_hw.h) */
+extern int gs_hw_on;
+void gs_hw_kick(int prim, const GSVertex *vq);
+/* local memory about to be read / just written on the CPU side: a
+ * rectangle (inclusive pixel bounds) of a buffer */
+enum { GSHW_RD_TEXTURE, GSHW_RD_CLUT, GSHW_RD_LOCAL_HOST, GSHW_RD_LOCAL_LOCAL };
+enum { GSHW_WR_HOST_LOCAL, GSHW_WR_LOCAL_LOCAL };
+void gs_hw_vram_read(int why, u32 bp, u32 bw, int psm, int x0, int y0, int x1, int y1);
+void gs_hw_vram_write(int why, u32 bp, u32 bw, int psm, int x0, int y0, int x1, int y1);
 
 /* gs_gif.c */
 void gs_raise(u32 bits);

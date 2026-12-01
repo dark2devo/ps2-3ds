@@ -145,6 +145,9 @@ static void write_tex0(int c, u64 v)
 
 void gs_write_reg(int addr, uint64_t v)
 {
+    if (addr != GS_RGBAQ && addr != GS_ST && addr != GS_UV && addr != GS_FOG &&
+        (addr < GS_XYZF2 || addr > GS_XYZ2) && addr != GS_XYZF3 && addr != GS_XYZ3)
+        gs.regs_gen++;
     switch (addr) {
     case GS_PRIM: gs.prim = v & 0x7ff; gs.nv = 0; break;
     case GS_RGBAQ: gs.rgbaq = v; break;

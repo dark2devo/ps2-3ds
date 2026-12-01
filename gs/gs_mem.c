@@ -298,9 +298,30 @@ void gs_trx_start(void)
         t->h = GS_BITS(gs.trxreg, 32, 12);
         t->x = t->y = 0;
         if (!t->w || !t->h) t->dir = 3;
+        else if (gs_hw_on)
+            gs_hw_vram_write(GSHW_WR_HOST_LOCAL, t->bp, t->bw, t->psm, (int)t->x0,
+                             (int)t->y0, (int)(t->x0 + t->w - 1), (int)(t->y0 + t->h - 1));
         break;
-    case 1: local_to_host(); t->dir = 3; break;
-    case 2: local_to_local(); t->dir = 3; break;
+    case 1:
+        if (gs_hw_on)
+            gs_hw_vram_read(GSHW_RD_LOCAL_HOST, GS_BITS(b, 0, 14), GS_BITS(b, 16, 6),
+                            GS_BITS(b, 24, 6), GS_BITS(p, 0, 11), GS_BITS(p, 16, 11),
+                            GS_BITS(p, 0, 11) + GS_BITS(gs.trxreg, 0, 12) - 1,
+                            GS_BITS(p, 16, 11) + GS_BITS(gs.trxreg, 32, 12) - 1);
+        local_to_host(); t->dir = 3; break;
+    case 2:
+        if (gs_hw_on)
+            gs_hw_vram_read(GSHW_RD_LOCAL_LOCAL, GS_BITS(b, 0, 14), GS_BITS(b, 16, 6),
+                            GS_BITS(b, 24, 6), GS_BITS(p, 0, 11), GS_BITS(p, 16, 11),
+                            GS_BITS(p, 0, 11) + GS_BITS(gs.trxreg, 0, 12) - 1,
+                            GS_BITS(p, 16, 11) + GS_BITS(gs.trxreg, 32, 12) - 1);
+        local_to_local();
+        if (gs_hw_on)
+            gs_hw_vram_write(GSHW_WR_LOCAL_LOCAL, GS_BITS(b, 32, 14), GS_BITS(b, 48, 6),
+                             GS_BITS(b, 56, 6), GS_BITS(p, 32, 11), GS_BITS(p, 48, 11),
+                             GS_BITS(p, 32, 11) + GS_BITS(gs.trxreg, 0, 12) - 1,
+                             GS_BITS(p, 48, 11) + GS_BITS(gs.trxreg, 32, 12) - 1);
+        t->dir = 3; break;
     default: break;
     }
 }
@@ -311,6 +332,7 @@ void gs_trx_write(const u8 *d, size_t n)
     size_t i = 0;
     int bits;
     if (t->dir != 0) return;
+    gs.regs_gen++;
     bits = trx_bits(t->psm);
     gs.stats.transfers_bytes += n;
     switch (bits) {
@@ -382,6 +404,14 @@ void gs_clut_load(u64 tex0)
     }
     eight = psm == GS_PSMT8 || psm == GS_PSMT8H;
     n = eight ? 256 : 16;
+    if (gs_hw_on) {
+        if (csm == 0)
+            gs_hw_vram_read(GSHW_RD_CLUT, cbp, 1, cpsm, 0, 0, eight ? 15 : 7, eight ? 15 : 1);
+        else
+            gs_hw_vram_read(GSHW_RD_CLUT, cbp, GS_BITS(gs.texclut, 0, 6), cpsm,
+                            GS_BITS(gs.texclut, 6, 6) * 16, GS_BITS(gs.texclut, 12, 10),
+                            GS_BITS(gs.texclut, 6, 6) * 16 + n - 1, GS_BITS(gs.texclut, 12, 10));
+    }
     /* CT32: CSA picks one of 16 sets of 16 (the high halves live 256
      * halfwords up); CT16: one of 32 sets. 8-bit CLUTs ignore CSA. */
     off = eight ? 0 : (cpsm == GS_PSMCT32 ? (csa & 15) : csa) * 16;

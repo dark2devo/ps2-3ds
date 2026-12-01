@@ -128,14 +128,6 @@ static inline u32 texel(const Draw *restrict d, const TexLevel *t, int u, int v)
  * none of the pages it covers was written (gs_page_gen); a primitive whose
  * own frame or Z pages overlap its texture reads VRAM directly. */
 
-typedef struct TexEntry {
-    u32 bp, bw;
-    int psm, tw, th, size;   /* size: bytes per element (1, 2, 4) */
-    u32 gen;                 /* gs_gen when decoded */
-    u64 used;
-    void *data;
-} TexEntry;
-
 #define TC_N 32
 #define TC_MAX_BYTES (8u << 20)
 static TexEntry tc[TC_N];
@@ -218,24 +210,23 @@ static void tc_free(TexEntry *e)
     memset(e, 0, sizeof *e);
 }
 
-/* the valid entry of D's level 0, decoded now if needed; NULL if it is
- * not cacheable */
-static const TexEntry *tc_get(void)
+/* the valid entry of a texture's level 0 (w x h texels, powers of two),
+ * decoded now if needed; NULL if it is not cacheable */
+const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h)
 {
-    const TexLevel *t = &D.lv[0];
-    int tw = 0, th = 0, i, u, v, size = psm_size(D.tpsm);
+    int tw = 0, th = 0, i, u, v, size = psm_size(psm);
     TexEntry *e = NULL, *victim = NULL;
     size_t bytes;
-    while ((1 << tw) < t->w) tw++;
-    while ((1 << th) < t->h) th++;
-    if (!tc_known(D.tpsm) || tw + th > 18) return NULL;
+    while ((1 << tw) < w) tw++;
+    while ((1 << th) < h) th++;
+    if (!tc_known(psm) || tw + th > 20) return NULL;
     bytes = (size_t)size << (tw + th);
     for (i = 0; i < TC_N; i++) {
         TexEntry *c = &tc[i];
-        if (c->data && c->bp == t->bp && c->bw == t->bw && c->psm == D.tpsm &&
+        if (c->data && c->bp == bp && c->bw == bw && c->psm == psm &&
             c->tw == tw && c->th == th) { e = c; break; }
     }
-    if (e && rect_pages(e->bp, e->bw, e->psm, 0, t->w - 1, 0, t->h - 1, 0) <= e->gen) {
+    if (e && rect_pages(e->bp, e->bw, e->psm, 0, w - 1, 0, h - 1, 0) <= e->gen) {
         e->used = ++tc_tick;
         return e;
     }
@@ -254,18 +245,23 @@ static const TexEntry *tc_get(void)
     e->data = malloc(bytes);
     if (!e->data) return NULL;
     tc_bytes += bytes;
-    e->bp = t->bp; e->bw = t->bw; e->psm = D.tpsm; e->tw = tw; e->th = th;
+    e->bp = bp; e->bw = bw; e->psm = psm; e->tw = tw; e->th = th;
     e->size = size;
     e->gen = gs_gen++;
     e->used = ++tc_tick;
-    for (v = 0; v < t->h; v++)
-        for (u = 0; u < t->w; u++) {
-            u32 r = raw_texel(D.tpsm, t->bp, t->bw, u, v), k = ((u32)v << tw) | (u32)u;
+    for (v = 0; v < h; v++)
+        for (u = 0; u < w; u++) {
+            u32 r = raw_texel(psm, bp, bw, u, v), k = ((u32)v << tw) | (u32)u;
             if (size == 1) ((u8 *)e->data)[k] = (u8)r;
             else if (size == 2) ((u16 *)e->data)[k] = (u16)r;
             else ((u32 *)e->data)[k] = r;
         }
     return e;
+}
+
+static const TexEntry *tc_get(void)
+{
+    return gs_tc_get(D.tpsm, D.lv[0].bp, D.lv[0].bw, D.lv[0].w, D.lv[0].h);
 }
 
 /* texel() for level 0 through the cache entry; u < w, v < h */
@@ -1037,7 +1033,10 @@ void gs_vertex_kick(const GSVertex *v, int draw)
     if (prim == 7) return;
     gs.vq[gs.nv++] = *v;
     if (gs.nv < need[prim]) return;
-    if (draw) {
+    if (draw && gs_hw_on) {
+        gs.stats.prims++;
+        gs_hw_kick(prim, gs.vq);
+    } else if (draw) {
         setup();
         gs.stats.prims++;
         switch (prim) {

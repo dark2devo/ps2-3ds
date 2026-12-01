@@ -2,18 +2,21 @@
 CC ?= gcc
 CFLAGS ?= -std=c99 -O2 -Wall -Wextra -pedantic
 BUILD ?= build
-CORE = gs_mem.c gs_gif.c gs_draw.c gs_display.c
+CORE = gs_mem.c gs_gif.c gs_draw.c gs_display.c gs_hw.c
 OBJ = $(CORE:%.c=$(BUILD)/%.o)
 
-all: $(BUILD)/libgs.a $(BUILD)/gs_tests $(BUILD)/gsdump_render $(BUILD)/gs_addr_dump $(BUILD)/gs_bench
+all: $(BUILD)/libgs.a $(BUILD)/gs_tests $(BUILD)/gs_hw_tests $(BUILD)/gsdump_render $(BUILD)/gs_addr_dump $(BUILD)/gs_bench
 
-$(BUILD)/%.o: %.c gs.h gs_internal.h | $(BUILD)
+$(BUILD)/%.o: %.c gs.h gs_internal.h gs_hw.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/libgs.a: $(OBJ)
 	ar rcs $@ $^
 
 $(BUILD)/gs_tests: tests/gs_tests.c $(BUILD)/libgs.a
+	$(CC) $(CFLAGS) $< $(BUILD)/libgs.a -lm -o $@
+
+$(BUILD)/gs_hw_tests: tests/gs_hw_tests.c $(BUILD)/libgs.a
 	$(CC) $(CFLAGS) $< $(BUILD)/libgs.a -lm -o $@
 
 $(BUILD)/gs_addr_dump: tests/gs_addr_dump.c $(BUILD)/libgs.a
@@ -29,6 +32,7 @@ $(BUILD):
 	mkdir -p $@
 
 test: all
+	$(BUILD)/gs_hw_tests
 	$(BUILD)/gs_tests
 	python3 -I tests/swizzle_ref.py $(BUILD)/gs_addr_dump
 
