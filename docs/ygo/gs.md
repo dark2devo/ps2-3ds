@@ -1,0 +1,280 @@
+# gs -- a Graphics Synthesizer model
+
+`gs/` is a portable C99 model of the PS2 Graphics Synthesizer. It has two
+jobs in the Yu-Gi-Oh! port:
+
+1. the **PC reference renderer**: the PC runner (`platform/pc-ygo/`) feeds
+   it the GIF packets and privileged-register writes the recompiled game
+   and the VU1 microcode produce, and shows `gs_readback_display()`;
+2. the **semantic reference for the 3DS back end**: the PICA200
+   translation must produce what this produces. The last section maps the
+   GS features onto the PICA200.
+
+The core (`gs_mem.c`, `gs_gif.c`, `gs_draw.c`, `gs_display.c`) uses the C
+library only (string, stdlib, math) and assumes a little-endian host. There
+is one GS, as on the hardware: the state is a global.
+
+## Use
+
+    make -C gs                 # build/libgs.a, the tests, the tools
+    make -C gs test            # unit tests + the swizzle cross-check
+    make -C gs bench           # fill rates
+    python3 -I gs/tests/smoke_scenes.py [OUTDIR]  # the game's art, end to end
+    gs/build/gsdump_render DUMP OUTDIR [--frames A-B] [--weave] [--final] [--vram FILE]
+
+API (`gs/gs.h`):
+
+| call | |
+|---|---|
+| `gs_init()` | reset everything, clear the 4 MB |
+| `gs_write_priv(reg, v)` / `gs_read_priv(reg)` | PMODE, SMODE1/2, SRFSH, SYNCH1/2, SYNCV, DISPFB1/2, DISPLAY1/2, EXTBUF/DATA/WRITE, BGCOLOR, CSR, IMR, BUSDIR, SIGLBLID; `reg` is the offset from `0x12000000` (a full address works too) |
+| `gs_gif_transfer(path, q, n)` | GIF qwords on PATH1/2/3; a packet may be split over calls (state is kept per path) |
+| `gs_gif_kick(path, mem, size, start)` | one whole packet (to the EOP tag) from a ring of qwords: XGKICK on VU1 data memory |
+| `gs_write_reg(addr, v)` | one general-register write (what A+D does) |
+| `gs_vsync()` | per field: toggles CSR.FIELD, raises VSINT |
+| `gs_set_irq_callback(fn, user)` | called with the CSR bits (SIGNAL, FINISH, VSINT, HSINT) that were raised and are not masked by IMR |
+| `gs_readback_display(rgba, &w, &h)` | the displayed picture, always 640x448 RGBA8 |
+| `gs_set_deinterlace(weave)` | half-height interlaced displays: line doubling (0) or field weave (1) |
+| `gs_read_transfer(q, n)` | local->host transfer data after TRXDIR=1 |
+| `gs_mem_read/write/addr(psm, bp, bw, x, y)` | direct, swizzled access (tools, tests) |
+
+The VU1 side glues on with one line:
+
+    void vu_xgkick(VUState *vu, uint16_t addr)
+    { gs_gif_kick(1, (const gs_u128 *)vu->mem.b, 1024, addr & 0x3ff); }
+
+(`VUState.mem` is a `uint32_t` union; on the ARM11 make sure it is 8-byte
+aligned, or copy the packet, before reading it as `uint64_t`s.)
+
+## The dump format (`gs/gs_dump.h`)
+
+A recording of everything the GS receives, replayed by
+`gs/tools/gsdump_render`. The header has `static inline` writers
+(`gsdump_open`, `gsdump_priv`, `gsdump_gif`, `gsdump_vsync`,
+`gsdump_record`) and a reader (`gsdump_check_header`, `gsdump_read`) so
+the runner can adopt it as is. Little endian throughout.
+
+    header   char magic[8] "PS2GSDMP", u32 version 1, u32 flags 0
+    record   u8 type, u8 path, u16 pad, u32 len, u8 payload[len]
+
+| type | name | payload |
+|---:|---|---|
+| 0 | `GSDUMP_PRIV` | 16 bytes: u32 reg (offset from 0x12000000), u32 pad, u64 value |
+| 1 | `GSDUMP_GIF` | `len/16` GIF qwords sent on `path` (1, 2 or 3; packets may span records) |
+| 2 | `GSDUMP_VSYNC` | 0 or 4 bytes (u32 field): a field ends; the replayer reads the display, writes `frame_NNNNN.png`, then calls `gs_vsync()` |
+| 3 | `GSDUMP_VRAM` | 4 194 304 bytes: a local-memory snapshot (to start a dump mid-game) |
+| 4 | `GSDUMP_REG` | 16 bytes: u32 general-register address, u32 pad, u64 value (a write outside GIF) |
+
+Unknown types are skipped by `len`.
+
+## Local memory
+
+4 MB = 512 pages of 8 KB; a page is 32 blocks of 256 bytes; a block is 4
+columns of 64 bytes. The layouts are written from the GS manual's
+description (the same arrangement GSdx/PCSX2 encode; this is an independent
+implementation):
+
+| PSM | page | block | blocks in a page |
+|---|---|---|---|
+| CT32, CT24, T8H, T4HL, T4HH | 64x32 | 8x8 | `0 1 4 5 16 17 20 21 / 2 3 6 7 ... / 8 9 12 13 ... / 10 11 14 15 ...` |
+| CT16 | 64x64 | 16x8 | 4 wide, 8 high: `0 2 8 10 / 1 3 9 11 / 4 6 12 14 / 5 7 13 15 / 16 ...` |
+| CT16S | 64x64 | 16x8 | `0 2 16 18 / 1 3 17 19 / 8 10 24 26 / 9 11 25 27 / 4 6 20 22 / ...` |
+| T8 | 128x64 | 16x16 | as CT32 |
+| T4 | 128x128 | 32x16 | as CT16 |
+| Z32, Z24, Z16, Z16S | as CT32, CT32, CT16, CT16S | | block number XOR 0x18 |
+
+Inside a column the 16 words sit like CT32's 8x2 pixels
+(`0 1 4 5 8 9 12 13 / 2 3 6 7 10 11 14 15`). CT16 splits each word into two
+16x2 halves (x bit 3 picks the half). T8 and T4 columns are 4 rows: on rows
+2-3 of an even column and rows 0-1 of an odd one the word order turns by
+half a row, x bit 3 (T8) or bits 3-4 (T4) and y bit 1 pick the byte/nibble.
+`gs_mem.c` builds one table per layout (offset inside a page), so an address
+is `bp*unit + page*pagesize + table[y][x]`; BP is *added* (a BP that is not
+page aligned shifts every block), coordinates wrap at 2048, and T8/T4 have
+`BW/2` pages per row. T8H/T4HL/T4HH are bits 24-31/24-27/28-31 of the CT32
+word; CT24/Z24 writes keep bits 24-31, which is what lets a game keep an
+8H/4H texture in a 24-bit frame buffer's spare byte.
+
+Transfers: host->local in every PSM (24-bit takes 3 bytes a pixel, 4-bit
+low nibble first, partial pixels carry over between HWREG/IMAGE qwords);
+local->local per TRXPOS.DIR (the copy order matters when the rectangles
+overlap); local->host into a buffer `gs_read_transfer` drains, padded to a
+qword.
+
+CLUT: a 512-halfword buffer like the hardware's (a CT32 entry is its low
+half at `i` and its high half at `i+256`). Loaded at the TEX0/TEX2 write
+per CLD (0 none, 1 always, 2/3 always and set CBP0/CBP1, 4/5 when CBP
+differs from CBP0/CBP1), for indexed PSMs only. CSM1: 8-bit CLUTs are
+16x16 with index bits 3 and 4 swapped, 4-bit ones 8x2, read at the block
+CBP; CSM2: one line at (COU*16, CBV) of a CBW-wide buffer. CSA picks one of
+16 (CT32) or 32 (CT16) sets of 16 for 4-bit textures; CT16 entries get
+TEXA's TA0/TA1/AEM when looked up.
+
+## Rasterizer
+
+Coordinates are the GS's: XYZ X/Y unsigned 12.4, minus XYOFFSET; pixel
+(px, py) is sampled at window point (px, py). Fill rules:
+
+* triangles (and strips, fans): inside, or on a top or left edge (an edge
+  is *left* when the interior is to its right, *top* when it is horizontal
+  with the interior below); exact 64-bit edge functions, span clipping per
+  row;
+* sprites: `ceil(x0) <= px < ceil(x1)`, the same for y; UV interpolated in
+  32.32 fixed point (the step rounded up, so a 1:1 or 2:1 mapping hits
+  texel boundaries exactly); flat, with the second vertex's colour/Z/F;
+* lines: the major axis over the same half-open range (the last vertex is
+  not drawn), minor axis rounded;
+* points: `(ceil(x), ceil(y))`.
+
+Vertex queue: XYZ2/XYZF2 kick, XYZ3/XYZF3 (and PACKED ADC=1) only queue;
+strips keep the last two, fans the first and last; PRIM resets it. Flat
+shading uses the last vertex. PRMODECONT/PRMODE select the attributes.
+PACKED ST stores Q for the next RGBAQ.
+
+Per pixel, in hardware order: texture -> TFX/TCC -> fog -> alpha test
+(8 functions, AFAIL KEEP/FB_ONLY/ZB_ONLY/RGB_ONLY) -> depth test
+(NEVER/ALWAYS/GEQUAL/GREATER against Z32/Z24/Z16/Z16S, Z clamped to the
+format) -> destination alpha test (DATE/DATM on bit 31 or 15) -> blend
+`((A-B)*C>>7)+D` (A/B/D from Cs/Cd/0, C from As/Ad/FIX; PABE skips it when
+As bit 7 is clear) -> dither (DIMX, 16-bit frames) -> COLCLAMP (clamp or
+wrap) -> FBA -> FBMSK -> write; Z written when ZMSK=0 and the tests allow.
+Ad of a 24-bit frame is 0x80; of a 16-bit one, bit 15 ? 0x80 : 0.
+
+Textures: every PSM including the Z formats and T8H/T4HL/T4HH; CT24 and
+CT16 alpha through TEXA (AEM makes black transparent); wrap REPEAT, CLAMP,
+REGION_CLAMP, REGION_REPEAT (`(u & MINU) | MAXU`); nearest or bilinear
+(8-bit weights, filtered after the CLUT) chosen by MMAG/MMIN from the LOD
+(LCM=1: K; else `log2(1/|Q|)*2^L + K`); mip levels 1-6 from MIPTBP1/2,
+nearest level. STQ is perspective-correct (S, T, Q interpolated, divided
+per pixel); UV is affine, as on the hardware. TFX: MODULATE `tex*vtx>>7`,
+DECAL, HIGHLIGHT `+ vtx.a` (alpha `tex.a + vtx.a`), HIGHLIGHT2; TCC=0 keeps
+the vertex alpha.
+
+## Display (PCRTC)
+
+Each enabled circuit (PMODE.EN1/EN2) reads `DW/(MAGH+1)` x `DH/(MAGV+1)`
+from DISPFB (FBP, FBW, PSM CT32/24/16/16S, DBX/DBY). They are placed by
+DISPLAY.DX/DY relative to each other and merged: circuit 1 over circuit 2
+(or BGCOLOR with SLBG=1 or circuit 2 off), alpha = circuit 1's pixel alpha
+(MMOD=0, 0x80 = 1.0) or ALP (MMOD=1). Interlaced FIELD mode (SMODE2 INT=1,
+FFMD=0) reads a full-height buffer (each field takes alternate lines);
+FRAME mode (FFMD=1) a half-height one, line-doubled or woven per CSR.FIELD.
+The picture is scaled (nearest) to 640x448. The game uses mode 4 (640x448
+NTSC interlaced) with either buffer height (ee-runtime.md section 6).
+
+CSR: SIGNAL (SIGLBLID.SIGID updated through IDMSK), FINISH, LABEL
+(LBLID), VSINT from `gs_vsync`; writing 1 clears; RESET clears the paths;
+IMR masks the callback.
+
+## Tests
+
+`make -C gs test`: 267 checks in `gs/tests/gs_tests.c`, and
+`gs/tests/swizzle_ref.py`.
+
+* swizzle: every layout is a bijection on its page; for every PSM pair
+  (169), random data written as A, read and rewritten as B over 4 pages,
+  leaves memory unchanged and reads back as A; hand-derived known answers
+  (PSMT4 (8,0) is bits 8-11 of PSMCT32 (0,0); T4 (0,2) is bits 4-7 of
+  CT32 (4,0); T4 (32,0) is CT32 block 2 = (0,8); T8 (0,4) is CT32 (4,2);
+  CT16 (8,0) is the high half of CT32 (0,0); CT16 vs CT16S block order; Z32
+  (0,0) is CT32 (32,16); T4HL/HH/T8H/CT24 sharing one word; page and BP
+  arithmetic). `swizzle_ref.py` writes the block/column tables out
+  literally (as the manual draws them) and compares every address of
+  every PSM at three BP/BW combinations with the C, which derives them from
+  the rule above;
+* GIF: PACKED with PRE and a packet split mid-way, ADC, REGLIST (with the
+  odd-count padding), IMAGE, `gs_gif_kick` on a wrapping ring;
+* transfers: CT24 upload, T4 upload and local->host back, local->local;
+* coverage: a two-triangle square covers exactly its 4x4 pixels; sprites
+  at integer and half-pixel edges and reversed; XYOFFSET + scissor; 200
+  random convex quads split on a diagonal (no pixel twice, every strictly
+  inside pixel once, none outside); tristrip; line; point;
+* shading: Gouraud vertex and mid values, flat = last vertex;
+* blending: `(Cs-Cd)*As+Cd`, the negative product, FIX, COLCLAMP clamp and
+  wrap, C=Ad, subtraction, PABE, FBA, FBMSK;
+* tests: ATST + AFAIL KEEP/RGB_ONLY, ZTST GEQUAL/GREATER, ZMSK, Z16 clamp,
+  DATE;
+* CLUT: CSM1 CT32 with T8 (the bit 3/4 swap), CLD 2/4 (no reload when CBP
+  matches) and 1, CSM1 CT16 + TEXA, CSM2, T4 with CSA;
+* texture: MODULATE, HIGHLIGHT, DECAL with TCC=0, bilinear (clamped corners,
+  mid value), STQ with Q=2, REGION_REPEAT; 16-bit frames (5551, FBA,
+  blending with 16-bit Cd); display readback (FIELD, FRAME doubling, ALP
+  merge over BGCOLOR), SIGNAL/FINISH/LABEL/CSR clear.
+
+**Smoke scenes from the game's art** (`gs/tests/smoke_scenes.py`, writes
+dumps and PNGs to `/tmp/claude-1000/gs-check/`):
+
+* `title`: D_SYS.BIN entry 24 (the 640x448 title logo, 8-bit indices + a
+  256-colour PSMCT16 palette) uploaded with IMAGE packets as PSMT8 and a
+  CSM1 16x16 PSMCT16 CLUT, drawn by one PACKED SPRITE (PRE, RGBAQ/UV/XYZ2)
+  with a game-like XYOFFSET, displayed through a 640x448 interlaced
+  DISPFB1/DISPLAY1. The frame buffer, read back through the Python swizzle
+  model, is **pixel-exact** against `tools/ygo_tex.py`'s CPU decode. (The
+  green is palette entry 0, the colour key: DECAL with TCC=0 draws it.)
+* `scene3d`: the same logo minified with bilinear filtering and
+  alpha-blended over the clear colour; two Gouraud triangles that cross in
+  depth with a Z24 buffer and GEQUAL; a translucent Gouraud tristrip band
+  with per-vertex alpha; a PSMT4 checker with a CT32 4-bit CLUT.
+
+## Accuracy notes and gaps
+
+* Not compared against hardware or a real game dump yet: the runner does not
+  write dumps yet. The swizzle checks are two independent models of the
+  documented layout plus a real-art end-to-end test (a wrong CLUT swizzle
+  or T8 layout would scramble the title).
+* AA1 (antialiasing) is treated as alpha blending on, no coverage alpha.
+* Lines are a simple DDA, not the GS's exact line rule.
+* Mipmapping is nearest-level only (no trilinear blend for MMIN 3/5);
+  MTBA (automatic mip addresses) is not implemented. LOD uses `log2f`.
+* Bilinear uses 8-bit weights (the GS uses fewer bits): last-bit
+  differences in filtered colours.
+* ZTE=0 (prohibited on hardware) means no Z test and no Z write.
+* 8-bit CLUTs ignore CSA. CLUT loads happen at the TEX0/TEX2 write.
+* SCANMSK, PRIM.FIX, SMODE1/SYNC timing, EXTBUF/EXTWRITE feedback,
+  the GS FIFO and SIGNAL stalls (a second SIGNAL before the CPU clears the
+  first) are not modelled. HSINT is never raised.
+* Display: DX/DY only position the circuits relative to each other.
+
+Performance (PC, one core, `make -C gs bench`, full-screen 640x448,
+process CPU time on a loaded machine): flat sprite with Z write 2.8 ms; T8
+sprite nearest 4.2 ms; T8 sprite bilinear + blend 9 ms; Gouraud + Z
+tristrip 4.5 ms; textured bilinear tristrip 11 ms; readback 1.4 ms; a
+640x448 PSMT8 upload 1.4 ms. A typical 2D frame (two or three textured
+layers) fits in a 60 Hz field; heavy full-screen bilinear overdraw does
+not. The next steps would be a decoded-texture cache (the same cache the
+3DS needs, below) and per-state specialised span loops.
+
+## Mapping to the PICA200 (the 3DS back end)
+
+| GS | PICA200 | how |
+|---|---|---|
+| triangles, strips, fans | same | direct; X/Y = (XYZ - XYOFFSET)/16 in a 640x448 (or scaled) viewport; Z mapped by the ZBUF format |
+| sprites | two triangles | expand on the CPU (4 vertices, UV at the corners) |
+| lines, points | none | thin quads; low priority (Alchemy draws triangles) |
+| flat shading | none | duplicate the last vertex's colour into all three |
+| Gouraud, perspective STQ | yes | STQ: pass S/Q, T/Q per vertex with W=1/Q, or use the PICA's perspective-correct UV with W; UV (affine on the GS) as plain UV |
+| scissor | yes | direct |
+| depth test GEQUAL/GREATER/ALWAYS/NEVER, ZMSK | yes | Z24 -> D24S8 exact; Z16 -> D16 exact; Z32 loses the low 8 bits |
+| alpha test (8 functions) | yes | AFAIL KEEP direct; FB_ONLY = depth write off; ZB_ONLY = colour mask off; RGB_ONLY = two passes (pass: all; fail: RGB mask only) |
+| blending `(A-B)*C+D` | `src*sf +/- dst*df` | the common cases map: `(Cs-Cd)*As+Cd` = SRC_ALPHA / ONE_MINUS_SRC_ALPHA, `(Cs-0)*As+Cd` = additive, `(Cd-Cs)*..` = reverse subtract, FIX = constant alpha. GS alpha 0x80 = 1.0: double As in the texture combiner (scale x2) before the blender; Ad cannot be rescaled in the blender, so keep the render target's alpha stored doubled (and halve it when it is read back or sampled) |
+| COLCLAMP=0 (wrap) | no | clamp (rare) |
+| PABE | no | two passes split by an alpha test at 0x80 |
+| DATE | no | stencil: keep a stencil bit equal to frame alpha bit 7 (write it with every colour write), test it instead of the alpha |
+| FBA | no | combiner: `a + 0x80` clamped is exact for a < 0x80 (the common case) |
+| FBMSK | colour write mask per channel | byte-wise masks direct; other bit masks need a software fallback |
+| 16-bit frames (CT16/16S) | RGBA5551 | direct; dithering (DIMX) dropped |
+| 24-bit frame + 8H/4H textures in the top byte | no | keep the alpha channel as the 8H store; 4HL/4HH need CPU conversion |
+| TFX | texture combiner | MODULATE = tex*vtx with scale x2; DECAL = tex; HIGHLIGHT = tex*vtx*2 + vtx.a (2 stages); HIGHLIGHT2; TCC selects the alpha source |
+| fog (per-vertex F) | fog LUT is depth-based | carry F in a spare attribute and lerp in the combiner, or compute on the CPU for sprites |
+| CT32/CT24 textures | RGBA8/RGB8 | re-tile (GS swizzle -> PICA 8x8 Morton) on upload |
+| CT16 textures | RGBA5551 | TEXA TA0/TA1 not 0/0xff -> RGBA8 |
+| **T8/T4/T8H/T4HL/T4HH + CLUT** | no paletted textures | **decode on upload** into RGBA8 through the CLUT; a texture cache keyed by (TBP, TBW, PSM, TW, TH, CLUT contents or a CLUT version, CPSM, CSA, TEXA) and invalidated per 8 KB page by VRAM writes (transfers *and* render-target writes) |
+| REPEAT / CLAMP | REPEAT / CLAMP_TO_EDGE | direct |
+| REGION_CLAMP / REGION_REPEAT | no | decode the region into its own texture (REGION_REPEAT: `(u & MSK) | FIX`, decoded per texel) |
+| nearest / bilinear, mipmaps | yes | MIPTBP levels uploaded as the PICA mip chain |
+| texture sizes 2^TW x 2^TH (<= 1024) | 8..1024, powers of two | direct (pad below 8) |
+| 4 MB local memory, FBP/TBP aliasing | separate VRAM buffers | the GS VRAM model stays as the backing store for uploads; render targets are PICA buffers keyed by (FBP, FBW, PSM); sampling a render target uses it directly when the formats agree, else downloads it into the model (slow; render-to-texture effects) |
+| PCRTC merge, interlace | GX display transfer | circuit 1 only in practice; 640x448 -> 400x240 by the display transfer's downscale (or a 2x horizontal downscale and a crop) |
+
+The model here is the oracle for all of these: a 3DS frame can be compared
+against `gsdump_render`'s PNG of the same dump.

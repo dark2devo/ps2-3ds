@@ -360,6 +360,13 @@ runs yet. What exists:
   game), and `ps2recomp/compile_check.py` builds it with gcc and devkitARM.
   The runtime that will host it is not written yet. Design, coverage and
   tests: [docs/ygo/recomp.md](docs/ygo/recomp.md).
+- `gs/` -- a portable C99 model of the PS2 Graphics Synthesizer: the
+  swizzled 4 MB local memory, GIF PACKED/REGLIST/IMAGE, the rasterizer
+  (textures with CLUT, blending, alpha/depth/destination-alpha tests) and
+  the display read-out. It is the PC reference renderer and the reference
+  for the 3DS back end; `make -C gs test` runs its tests,
+  `gs/tools/gsdump_render` replays a GS stream dump to PNGs. Design, the
+  dump format and the PICA200 mapping: [docs/ygo/gs.md](docs/ygo/gs.md).
 - `tools/ygo_make_card.py` -- copies the disc's files to `<card>/YGOCMC/`.
 - `tools/build_ygo_cia.sh` -- builds the .3dsx and the CIA.
 - `tools/ygo_elf_scan.py` -- surveys the ELF for the HLE runtime a static
