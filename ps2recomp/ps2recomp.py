@@ -4,6 +4,7 @@
     python3 -I ps2recomp/ps2recomp.py                 # SLUS_209.40 -> build-ygo/recomp
     python3 -I ps2recomp/ps2recomp.py ELF -o DIR [--per-file N] [--no-comments]
                                       [--entries FILE] [--text-hi ADDR]
+                                      [--hle FILE]
 
 Writes into DIR (never commit it: it is derived from the game binary):
   recomp_funcs.h        prototypes of every f_XXXXXXXX
@@ -14,6 +15,10 @@ Writes into DIR (never commit it: it is derived from the game binary):
   report.txt            coverage, opcode histogram, untranslated encodings,
                         jump tables, unresolved indirect jumps
   sources.txt           the .c files, one a line
+
+--hle FILE lists functions (one hex address a line) the runtime replaces by
+native code: f_XXXXXXXX becomes a call to `hle_XXXXXXXX(ctx)`, which the
+runtime defines, and the recompiled body stays available as orig_XXXXXXXX.
 
 The ELF is found at $YGO_DISC/SLUS_209.40, or in the first
 "PS2 Files/YGO-CMC" above this directory, when not given.
@@ -79,7 +84,7 @@ def histogram(prog, cov):
 
 
 def generate(prog, an, outdir, per_file=10000, comments=True, src_name="",
-             log=print):
+             log=print, hle=()):
     os.makedirs(outdir, exist_ok=True)
     funcs = an.funcs
     order = sorted(funcs)
@@ -92,6 +97,9 @@ def generate(prog, an, outdir, per_file=10000, comments=True, src_name="",
                 "#include \"ee_ctx.h\"\n")
         for a in order:
             f.write("void f_%08x(EECtx *ctx);\n" % a)
+        for a in sorted(hle):
+            f.write("void hle_%08x(EECtx *ctx);  /* runtime */\n"
+                    "void orig_%08x(EECtx *ctx);\n" % (a, a))
         f.write("#endif\n")
     # function files
     sources = []
@@ -112,7 +120,12 @@ def generate(prog, an, outdir, per_file=10000, comments=True, src_name="",
             f.write(hdr)
             f.write("#include \"ee_ops.h\"\n#include \"recomp_funcs.h\"\n\n")
             for a in grp:
-                f.write(em.emit(funcs[a]))
+                if a in hle:
+                    f.write(em.emit(funcs[a], "orig_%08x" % a))
+                    f.write("\nvoid f_%08x(EECtx *ctx) { hle_%08x(ctx); }\n"
+                            % (a, a))
+                else:
+                    f.write(em.emit(funcs[a]))
                 f.write("\n")
     # dispatch
     with open(os.path.join(outdir, "recomp_dispatch.c"), "w") as f:
@@ -242,6 +255,8 @@ def main(argv=None):
     ap.add_argument("--no-comments", action="store_true",
                     help="leave out the per-instruction disassembly comments")
     ap.add_argument("--entries", help="file of extra function entries (hex)")
+    ap.add_argument("--hle", help="file of functions (hex) replaced by "
+                    "native hle_XXXXXXXX(ctx)")
     ap.add_argument("--text-hi", type=lambda s: int(s, 0),
                     help="end of .text (default: found by tracing)")
     a = ap.parse_args(argv)
@@ -249,12 +264,13 @@ def main(argv=None):
     timings = []
     t0 = time.time()
     prog = Program(elf)
-    extra = read_entries(a.entries) if a.entries else ()
-    an = Analysis(prog, text_hi=a.text_hi, log=print).run(extra)
+    extra = list(read_entries(a.entries)) if a.entries else []
+    hle = set(read_entries(a.hle)) if a.hle else set()
+    an = Analysis(prog, text_hi=a.text_hi, log=print).run(extra + sorted(hle))
     t1 = time.time()
     timings.append(("analysis", t1 - t0))
     em, sources = generate(prog, an, a.out, a.per_file, not a.no_comments,
-                           os.path.basename(elf))
+                           os.path.basename(elf), hle=hle)
     t2 = time.time()
     timings.append(("C emission", t2 - t1))
     lines = write_report(prog, an, em, a.out, os.path.basename(elf), timings)
