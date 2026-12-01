@@ -9,6 +9,7 @@ SLUS-20940 (NTSC-U, Konami 2004). The disc is extracted locally to
 | `tools/ygo_extract.py` | `--list` / extract entries to `extracted-ygo/<CONTAINER>/NNNN.<ext>`, `--split` packs, writes `summary.csv` |
 | `tools/ygo_tex.py` | Q_/q_ sprite sheets and PS2 memory-card .ico textures to PNG |
 | `tools/ygo_audio.py` | D_AUDIO.BIN music to WAV (and `--stats`) |
+| `tools/ygo_c_check.py` | builds the 3DS app's C ports of the three above (`ygo3ds/source/ygo_disc.c`, `ygo_tex.c`, `ygo_adpcm.c`) on the PC and checks them against the Python, byte for byte |
 
 Run them with `python3 -I`. They find the disc at `$YGO_DISC`, or at the
 first `PS2 Files/YGO-CMC` above `tools/` (so a git worktree finds the main
@@ -189,7 +190,7 @@ type 0x0f (RLE-compressed), 1203 vertices. Their 128x128 RGB5A1 texture
 | 71 | q_ Manage Monsters screen |
 | 74 | blue band 512x160 |
 | 79 | Yugi portrait with mouth sprites (640x448 + 16x16s) |
-| 112 | **main menu buttons**, q_: New Game, Continue, Load, Options, Campaign Mode, Free Battle Mode, Versus Mode, Sound Mode (normal + highlighted, 256x16 strips) |
+| 112 | **main menu buttons**, q_, 48 images. 0-15: the normal buttons as top/bottom strip pairs (256x16, anchor y 16 then 0) in the order Campaign Mode, Free Battle Mode, Versus Mode, Sound Mode, Options, Load, New Game, Continue (the last two 192 wide); 16-31: the same highlighted (a wider, brighter plate, palette 2); 32-39 and 40-47: the labels alone, small and large, glowing on black (palettes 1 and 3) |
 | 113 | Config screen labels |
 | 115 | Shop screen |
 

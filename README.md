@@ -332,10 +332,20 @@ A second port has started on the `yugioh` branch: the PS2 game
 Yu-Gi-Oh! Capsule Monster Coliseum (SLUS-20940). Nothing of the game
 runs yet. What exists:
 
-- `ygo3ds/` -- the 3DS app shell (New 3DS only). At boot it writes
-  `sdmc:/ygocmc_log.txt`, checks that the disc's 19 main files are in
-  `sdmc:/YGOCMC/`, logs each with its size, shows how many it found and
-  waits for START. Its CIA, `YGO-CMC-3DS.cia`, has the title ID
+- `ygo3ds/` -- the 3DS app (New 3DS only). At boot it writes
+  `sdmc:/ygocmc_log.txt` and checks that the disc's 19 main files are in
+  `sdmc:/YGOCMC/`, logging each with its size; if any is missing it lists
+  them and waits for START. With them all there it shows the game's own
+  title screen (the logo and a blinking "Push the START button") and main
+  menu (New Game, Continue, Load, Campaign/Free Battle/Versus/Sound Mode,
+  Options), decoded at run time from `D_SYS.BIN`, with D_AUDIO.BIN track 0
+  looping as the music (silent if `ndsp` cannot start, e.g. without
+  `sdmc:/3ds/dspfirm.cdc`). START/A leaves the title, Up/Down and A/B work
+  the menu, whose items are not ported yet; START+SELECT or HOME exits.
+  The C readers in `ygo3ds/source/` (`ygo_disc.c`, `ygo_tex.c`,
+  `ygo_adpcm.c`) mirror the Python tools; `python3 -I tools/ygo_c_check.py`
+  builds them on the PC and compares their output with the tools' byte for
+  byte (`--frames DIR` also renders the two screens to PNG). Its CIA, `YGO-CMC-3DS.cia`, has the title ID
   `0004000009AE9A00`, so it installs beside the NFSHP2 port's
   (`000400000EC54E00`). Its HOME Menu banner is the game's title logo,
   its icon the Millennium Puzzle's eye from the game's memory-card icon,
