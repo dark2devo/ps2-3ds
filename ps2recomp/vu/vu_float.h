@@ -403,71 +403,89 @@ VU_INLINE uint32_t vu_fb(float f)
 #  define VU_UNLIKELY(x) (x)
 #endif
 
+#if defined(__GNUC__)
+#  define VU_XINLINE static inline __attribute__((always_inline))
+#else
+#  define VU_XINLINE static inline
+#endif
+
+/* the exact model, out of line (vu_runtime.c): the rare fall-backs */
+uint32_t vu_xslow_add(uint32_t a, uint32_t b);
+uint32_t vu_xslow_mul(uint32_t a, uint32_t b);
+uint32_t vu_xslow_madd(uint32_t acc, uint32_t a, uint32_t b);
+
+#define VU_XINF(r) (((r) & 0x7f800000u) == 0x7f800000u)
+
 /* exponent 0 -> signed zero */
-VU_INLINE uint32_t vu_xz(uint32_t r)
+VU_XINLINE uint32_t vu_xz(uint32_t r)
 {
     return (r & 0x7f800000u) ? r : (r & 0x80000000u);
 }
 
-VU_INLINE uint32_t vu_xadd(uint32_t a, uint32_t b)
+VU_XINLINE uint32_t vu_xadd(uint32_t a, uint32_t b)
 {
     uint32_t r = vu_fb(vu_bf(a) + vu_bf(b));
-    if (VU_UNLIKELY((r & 0x7f800000u) == 0x7f800000u)) {
-        unsigned f;
-        return vu_fadd(a, b, &f);
-    }
+    if (VU_UNLIKELY(VU_XINF(r)))
+        return vu_xslow_add(a, b);
     return vu_xz(r);
 }
-VU_INLINE uint32_t vu_xsub(uint32_t a, uint32_t b)
+VU_XINLINE uint32_t vu_xsub(uint32_t a, uint32_t b)
 {
     return vu_xadd(a, b ^ 0x80000000u);
 }
-VU_INLINE uint32_t vu_xmul(uint32_t a, uint32_t b)
+VU_XINLINE uint32_t vu_xmul(uint32_t a, uint32_t b)
 {
     uint32_t r = vu_fb(vu_bf(a) * vu_bf(b));
-    if (VU_UNLIKELY((r & 0x7f800000u) == 0x7f800000u)) {
-        unsigned f;
-        return vu_fmul(a, b, &f);
-    }
+    if (VU_UNLIKELY(VU_XINF(r)))
+        return vu_xslow_mul(a, b);
     return vu_xz(r);
 }
-VU_INLINE uint32_t vu_xmadd(uint32_t acc, uint32_t a, uint32_t b)
+/* acc + a*b, the product rounded first (no fused multiply-add: the
+ * builds use -ffp-contract=off); an exponent-255 product or operand makes
+ * the sum Inf/NaN too, so one test covers both. A product below 2^-126
+ * is not flushed before the sum (it only matters when acc is 0 or
+ * cancels, and then the sum is flushed). */
+VU_XINLINE uint32_t vu_xmadd(uint32_t acc, uint32_t a, uint32_t b)
 {
-    return vu_xadd(acc, vu_xmul(a, b));
+    float p = vu_bf(a) * vu_bf(b);
+    uint32_t r = vu_fb(vu_bf(acc) + p);
+    if (VU_UNLIKELY(VU_XINF(r)))
+        return vu_xslow_madd(acc, a, b);
+    return vu_xz(r);
 }
-VU_INLINE uint32_t vu_xmsub(uint32_t acc, uint32_t a, uint32_t b)
+VU_XINLINE uint32_t vu_xmsub(uint32_t acc, uint32_t a, uint32_t b)
 {
-    return vu_xsub(acc, vu_xmul(a, b));
+    return vu_xmadd(acc, a ^ 0x80000000u, b);
 }
 
 /* exponent 1..254 */
 #define VU_XNORMAL(b) ((uint32_t)(((b) >> 23 & 0xffu) - 1u) < 254u)
 
-VU_INLINE uint32_t vu_xdiv(uint32_t a, uint32_t b, uint32_t *st)
+VU_XINLINE uint32_t vu_xdiv(uint32_t a, uint32_t b, uint32_t *st)
 {
     uint32_t r;
     if (VU_UNLIKELY(!VU_XNORMAL(a) || !VU_XNORMAL(b)))
         return vu_div(a, b, st);
     r = vu_fb(vu_bf(a) / vu_bf(b));
-    if (VU_UNLIKELY((r & 0x7f800000u) == 0x7f800000u))
+    if (VU_UNLIKELY(VU_XINF(r)))
         return vu_div(a, b, st);
     *st = 0;
     return vu_xz(r);
 }
-VU_INLINE uint32_t vu_xsqrt(uint32_t b, uint32_t *st)
+VU_XINLINE uint32_t vu_xsqrt(uint32_t b, uint32_t *st)
 {
     if (VU_UNLIKELY(!VU_XNORMAL(b)))
         return vu_sqrt(b, st);
     *st = (b >> 31) ? 0x10u : 0u;
     return vu_fb(sqrtf(vu_bf(b & 0x7fffffffu)));
 }
-VU_INLINE uint32_t vu_xrsqrt(uint32_t a, uint32_t b, uint32_t *st)
+VU_XINLINE uint32_t vu_xrsqrt(uint32_t a, uint32_t b, uint32_t *st)
 {
     uint32_t r;
     if (VU_UNLIKELY(!VU_XNORMAL(a) || !VU_XNORMAL(b)))
         return vu_rsqrt(a, b, st);
     r = vu_fb(vu_bf(a) / sqrtf(vu_bf(b & 0x7fffffffu)));
-    if (VU_UNLIKELY((r & 0x7f800000u) == 0x7f800000u))
+    if (VU_UNLIKELY(VU_XINF(r)))
         return vu_rsqrt(a, b, st);
     *st = (b >> 31) ? 0x10u : 0u;
     return vu_xz(r);

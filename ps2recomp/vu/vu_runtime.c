@@ -106,6 +106,26 @@ int vu_exec(VUState *vu, uint32_t pc)
     }
 }
 
+/* ---- fast mode's fall-backs to the exact model (vu_float.h) ---------- */
+
+uint32_t vu_xslow_add(uint32_t a, uint32_t b)
+{
+    unsigned f;
+    return vu_fadd(a, b, &f);
+}
+
+uint32_t vu_xslow_mul(uint32_t a, uint32_t b)
+{
+    unsigned f;
+    return vu_fmul(a, b, &f);
+}
+
+uint32_t vu_xslow_madd(uint32_t acc, uint32_t a, uint32_t b)
+{
+    unsigned f;
+    return vu_fmadd(acc, a, b, &f);
+}
+
 /* ---- EFU: approximations built from the model's own ops (see the doc) */
 
 static const uint32_t eexp_c[6] = {
