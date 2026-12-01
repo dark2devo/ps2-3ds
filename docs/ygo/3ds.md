@@ -1,0 +1,191 @@
+# Yu-Gi-Oh! CMC on the New 3DS
+
+The recompiled `SLUS_209.40` (ps2recomp) on the HLE runtime (`ps2rt/`), the
+GS software model (`gs/`) and the recompiled VU microcode, built with
+devkitARM into the `ygo3ds` app. In Azahar it boots, shows the memory-card
+screens, creates the system save data, and reaches the Konami logo, the
+title screen and the main menu (Load / Campaign Mode / Free Battle Mode),
+pictures matching the PC runner's. Everything is correct and very slow:
+the software GS is 85-94 % of the time. Sound plays through ndsp (in
+bursts, at this speed).
+
+## Build
+
+    tools/build_ygo_cia.sh          # libygo.a, the .3dsx and the CIA
+
+or by hand (`DEVKITPRO=/opt/devkitpro DEVKITARM=$DEVKITPRO/devkitARM`):
+
+    make -C platform/3ds-ygo -j16   # build-ygo/3ds/libygo.a
+    make -C ygo3ds                  # links it when it exists
+    make -C ygo3ds cia MAKEROM=... BANNERTOOL=...
+
+`platform/3ds-ygo/Makefile` regenerates the C like the PC runner's
+(ps2recomp needs `PS2 Files/YGO-CMC/SLUS_209.40`; the generated C and the
+objects stay in `build-ygo/`, never committed) and archives the generated
+EE and VU code, `ps2rt/`, `gs/`, the VU runtime and the platform layer
+into one `libygo.a`. `ygo3ds/Makefile` adds it (and `-DYGO_HAVE_GAME`) when
+the archive exists; without it the app is the old title-screen viewer.
+
+| | |
+|---|---|
+| compiler | devkitARM GCC 16.1, `-march=armv6k -mtune=mpcore -mfloat-abi=hard`, ARM mode |
+| flags | EE code `-O2` (recomp_010.c: 323 KB of .text at -O2, 320 KB at -O1, 283 KB at -Os -- -O2 costs nothing in size); VU code `-O2` (3.9 MB vs 1.5 MB at -Os; it is per-vertex work and the memory mode has room); `gs/` `-O3` (5 % faster than -O2 on the PC); runtime `-O2` |
+| clean build | 3 min 10 s with 16 jobs (generation, 74 EE files, 145 VU files, runtime) |
+| size | libygo.a .text 23.0 MB; ELF .text 24.3 MB, .data 7.6 KB, .bss 5.5 MB (4 MB of it the GS VRAM); .3dsx 24.3 MB; CIA 11.6 MB (makerom compresses the code) |
+
+The code fits: the CIA's exheader asks for the 178 MB mode
+(`SystemModeExt: 178MB`, `meta/app.rsf`), which loads the whole 29 MB image
+and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
+(98 MB region under Azahar); this build is half that, and a single
+`bl` reaches across all of it (+-32 MB), so no long-call veneers are needed.
+
+`SELECT` held at boot starts the title-screen viewer instead of the game.
+
+## Platform layer (`platform/3ds-ygo/`)
+
+* **Coroutines** (`coro_arm.s`, `coro_3ds.c`): one per EE thread, as
+  `ps2rt/rt_platform.h` asks. A hand-written ARM switch stores r4-r11, sp,
+  lr and d8-d15 (26 words) of one context and loads the other's; a fresh
+  coroutine starts in `rt_coro_start` with its `rt_coro` in r4. No kernel
+  call per switch: libctru threads with handoff semaphores would cost two
+  SVCs and a reschedule each time, and ps2rt never runs two coroutines at
+  once anyway. Stacks: 4 MB for the main EE thread, 512 KB for the others.
+* **FPU**: VFP "RunFast" with round toward zero (FPSCR RMode=3, FZ, DN,
+  no traps) -- the EE FPU's chopping and denormal flush, and no VFP11
+  operation bounces to support code (Horizon has none).
+* **Files**: the disc's files from `sdmc:/YGOCMC/` (ps2rt's stdio/dirent
+  code works on `sdmc:/` paths unchanged); the memory card in slot 1 is the
+  directory `sdmc:/ygocmc_save/mc0` (ps2rt/memcard.c through rt_fs; beside
+  the disc folder, not in it, because cdvd.c maps every file under
+  `YGOCMC/` onto the virtual disc). An empty card makes the game offer to
+  create its system save data; A answers yes.
+* **Log**: stdout is reopened on `sdmc:/ygocmc_log.txt` (ps2rt's log, the
+  memory report, a speed line per second); stderr stays the bottom-screen
+  console.
+* **Clock**: `svcGetSystemTick` (268 111 856 Hz), handed to ps2rt as
+  `Ps2rtConfig.clock` for the time split.
+* **Display**: once per game frame (the first DISPFB flip after a frame
+  step) `gs_readback_display_scaled` samples the displayed picture at
+  320x240 (4:3, pillarboxed) and the host writes it into the top screen's
+  BGR8 framebuffer (columns of 240 pixels, bottom-up). No vsync wait: the
+  game runs on virtual time.
+* **Input**: each vblank, `Ps2rtConfig.pad_read`: A CROSS, B CIRCLE,
+  X TRIANGLE, Y SQUARE, START, SELECT, D-pad, L/R L1/R1, ZL/ZR L2/R2,
+  Circle Pad the left stick, C-Stick the right stick. START+SELECT quits.
+  `sdmc:/ygocmc_input.txt` (ps2rt/pad.c script format) is played on top,
+  for unattended runs.
+* **Sound**: the SPU2 mixer's 800/801 frames a field (`sound_out.h`) go to
+  a ring of four ndsp wave buffers, one field each; a field is dropped
+  when the ring is full. No `sdmc:/3ds/dspfirm.cdc`: silent, logged.
+
+## Memory
+
+Measured at boot (`ygo_game_report_memory`, Azahar, New 3DS, CIA):
+
+| | |
+|---|---|
+| APPLICATION region | 182 272 KB (178 MB mode) |
+| image (code+data+bss) | 29 369 KB |
+| heap (libctru) | 98 272 KB, 97 122 KB free before ps2rt allocates |
+| linear heap | 16 MB (`__ctru_linear_heap_size`), 14.8 MB free |
+| left unallocated by libctru | ~38 MB |
+
+ps2rt then takes 32 MB of EE RAM, 2 MB of IOP RAM, the scratchpad, two VU
+states, 4 MB + n x 512 KB of coroutine stacks, the SPU2 (2 MB) and the
+display buffer; the GS's 4 MB of VRAM is in .bss; the decoded-texture cache
+is capped at 8 MB. About 45 MB of the heap stays free.
+
+## What runs (Azahar 2127.0.1, New 3DS mode)
+
+Screenshots: `/tmp/claude-1000/ygo-3ds/` (not committed).
+
+| vsync | screen |
+|---|---|
+| 1..237 | black (IOP module loads, sound/memory-card init) |
+| 238 | "MEMORY CARD slots 1 and 2 / Checking memory card..." on the hieroglyph background |
+| ~450 | without a card: "Unable to find a memory card..."; with an empty one: create the system save data (A) -- `BASLUS-20940/` appears on the SD card |
+| ~990 | Konami logo |
+| ~1300 | title: "Yu-Gi-Oh! Capsule Monster Coliseum / Push the START button" (the black box behind the text is the same GS issue as on the PC) |
+| ~1510 | main menu after START: Load / Campaign Mode / Free Battle Mode |
+
+## Measured speed
+
+Azahar is not a 3DS: its tick counter advances with the instructions it
+executes (runs are deterministic to the tick), so "seconds" below are
+*emulated* ARM11 time, and how much ARM11 work Azahar assumes per second
+is a setting (`cpu_clock_percentage`): at 400 % the same build reaches the
+title in a quarter of the emulated time. Only the shares and the ratios
+between builds carry over to hardware; the absolute numbers do not. No
+real New 3DS has been measured.
+
+Default clock (100 %), memory-card check screen (the GS drawing the
+full-screen background and the text boxes every frame). "vsync 350" is
+the game frame (two fields) after vsync 350; "300..400" the average over
+those 100 fields:
+
+| build | vsync 350: s per frame | vsync/s 300..400 | boot to vsync 400 | split at vsync 350 (EE+runtime / VU / GS / readback / present / sound) |
+|---|---|---|---|---|
+| first boot (run 1) | 2.58 | 0.78 | 277 s | 1.4 / 0.5 / 88.6 / 9.3 / 0.2 / -- % |
+| + memory card, sound (run 3) | 2.60 | 0.84 | 269 s | 1.4 / 0.5 / 88.5 / 9.3 / 0.2 / 0.1 % |
+| + texture cache, gs/ -O3 (run 4) | 2.06 | 1.06 | 221 s | 1.7 / 0.7 / 87.3 / 10.0 / 0.2 / 0.1 % |
+| + early Z, scaled readback (run 5) | 1.99 | 1.11 | 201 s | 1.8 / 0.7 / 94.4 / 2.8 / 0.1 / 0.1 % |
+
+In 293 s of emulated time run 3 reached vsync 425, run 5 vsync 531.
+
+400 % clock, title screen (vsync ~1350, first build): 1.30 vsync/s, EE 0.7-1.6 %,
+VU 3.5 %, GS 93-94 %, readback 1.8 %. The whole boot to the main menu
+(vsync 1590) took 552 s of emulated time at 400 %.
+
+On the PC (`ygo_pc --profile 100`, -O1, one core of a desktop x86) the
+same title screen costs 44.6 ms per vsync before this work: EE 0.6,
+VU 1.7, GS 42.2, SPU2 0.04 ms. See `docs/ygo/perf.md`.
+
+## Hot spots
+
+1. **GS rasterisation, 85-94 %** everywhere a picture is drawn. The title
+   and menu are Alchemy 3D: 1.5 M primitives in the first 1 700 fields,
+   the textured triangles 11.5 pixels each on average, most of them bilinear PSMT8 with Gouraud, fog, alpha
+   blend and a Z test; the clears are full-screen sprites (464 M of the
+   1.15 G pixels). Per pixel the model interpolates in double precision,
+   divides by Q, samples four texels through the swizzle and the CLUT,
+   then runs the generic pipeline (alpha test, Z, blend) with two
+   swizzled address computations.
+2. **Display readback, 2-12 %**: fixed by sampling at 320x240.
+3. **VU1, 3.5 %** at the title (every FMAC lane in double precision with
+   exact flags).
+4. **EE code and runtime, 1-2 %** once the boot is over; boot itself
+   (ELF load, IOP modules, file scans) is ~3 s.
+5. **SPU2 mixer, 0.1-0.2 %** (1.9 % when nothing else runs): it does not
+   need the second core.
+
+## Performance plan
+
+The software GS cannot reach real time on an ARM11: on one desktop x86
+core it already needs 37-42 ms for a title-screen field (budget 16.7 ms),
+and in Azahar a field of the memory-card screen takes 0.9 s of emulated
+ARM11 time. In order of payoff:
+
+1. **GS -> PICA200** (the mapping table in `gs.md`): triangles, strips and
+   sprites become citro3d draws into PICA render targets keyed by
+   (FBP, FBW, PSM); the decoded-texture cache now in `gs_draw.c` (raw
+   values, page generations for invalidation) becomes the upload path to
+   PICA textures (tiled RGBA8 decoded through the CLUT; T8 is what the
+   game uses); depth GEQUAL/GREATER, alpha test, the `(Cs-Cd)*As+Cd` and
+   additive blends and fog map directly. The display is then a GX
+   display transfer of the front buffer (no readback). Render-to-texture
+   and CPU reads of VRAM (local->host transfers, CLUT loads from render
+   targets) need a download of the target into the GS model, done only
+   when the page generations say a target page is read. This removes
+   ~90 % of the time; everything else is then within a factor ~2-3 of
+   real time.
+2. **Second core**: with the PICA doing the pixels, the GIF/VU side
+   (vertex work in the recompiled VU1 code) moves to core 2 (the rsf has
+   `CanAccessCore2`), overlapping with the EE.
+3. **VU float32 fast path / flag liveness** (`vu-microcode.md`): VU1 is
+   the next cost once the GS is gone (3.5 % now, ~35 % after 1.).
+4. **Recompiler register caching** (`recomp.md`): EE code is ~1-2 % now;
+   it matters only after 1.-3.
+5. Smaller software-GS steps if the PICA path is late: float32 or
+   fixed-point interpolation (not bit-exact against the PC model, so
+   behind a switch), span functions specialised per state, a second core
+   splitting scanlines.
