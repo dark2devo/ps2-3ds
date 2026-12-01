@@ -64,7 +64,14 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   console.
 * **Clock**: `svcGetSystemTick` (268 111 856 Hz), handed to ps2rt as
   `Ps2rtConfig.clock` for the time split.
-* **Display**: once per game frame (the first DISPFB flip after a frame
+* **GS on the GPU** (default; `gs.md`, "The PICA200 back end"): the
+  primitives are drawn by citro3d into off-screen targets and, once per
+  game frame, composed onto the top screen (`gs_pica.c`); no readback.
+  R held at boot, or `gs=sw` in `sdmc:/ygocmc_config.txt`, keeps the
+  software GS below. The config file also takes `vsyncs=N` (stop there)
+  and `shots=V1,V2,...` (`sdmc:/ygocmc_shot_VVVVV.ppm` of the presented
+  picture, either GS), for unattended runs.
+* **Display (software GS)**: once per game frame (the first DISPFB flip after a frame
   step) `gs_readback_display_scaled` samples the displayed picture at
   320x240 (4:3, pillarboxed) and the host writes it into the top screen's
   BGR8 framebuffer (columns of 240 pixels, bottom-up). No vsync wait: the
@@ -177,6 +184,10 @@ core it already needs 37-42 ms for a title-screen field (budget 16.7 ms),
 and in Azahar a field of the memory-card screen takes 0.9 s of emulated
 ARM11 time. In order of payoff:
 
+0. **Done**: the GS on the PICA200. Boot to the main menu in 176 s of
+   emulated time instead of ~2 200 s; the title 6.7 vsync/s (was ~0.33),
+   the memory-card screen 29.9 (1.1). VU1 is now 73 % at the title, EE
+   13 %, the GS front end and citro3d 12 % (`perf.md`). Next: 3., then 2.
 1. **GS -> PICA200** (the mapping table in `gs.md`): triangles, strips and
    sprites become citro3d draws into PICA render targets keyed by
    (FBP, FBW, PSM); the decoded-texture cache now in `gs_draw.c` (raw
