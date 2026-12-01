@@ -121,6 +121,70 @@ void rt_gs_frame_stats(unsigned out[4])
 
 /* ---- VU ------------------------------------------------------------------- */
 
+#ifdef VU_PROFILE
+/* YGO_VU_REC=FILE,V0,V1[,MAX]: the VU programs started in vsyncs
+ * [V0, V1), up to MAX of them (default 4000), as cases for
+ * vu_check (tools/ygo_vu_fastcheck.py): unit, start
+ * address, the code upload map as runs, the state (vu_state_save). */
+static FILE *rec_f;
+static uint32_t rec_v0, rec_v1, rec_max = 4000, rec_n;
+static int rec_init;
+
+static void put32(uint32_t v)
+{
+    fwrite(&v, 4, 1, rec_f);   /* little-endian host */
+}
+
+static void vu_record(int unit, uint32_t addr, const VUState *vu)
+{
+    static uint8_t blob[64 * 1024];
+    uint32_t k, n, runs = 0, pass;
+    if (!rec_init) {
+        const char *e = getenv("YGO_VU_REC");
+        char path[512];
+        rec_init = 1;
+        if (e && sscanf(e, "%511[^,],%u,%u,%u", path, &rec_v0, &rec_v1,
+                        &rec_max) >= 3 && (rec_f = fopen(path, "wb"))) {
+            fwrite("VUC1", 1, 4, rec_f);
+            put32(0);
+        }
+    }
+    if (!rec_f || rt.vsync_count < rec_v0 || rt.vsync_count >= rec_v1 ||
+            rec_n >= rec_max || vu_state_size() > sizeof blob)
+        return;
+    n = (vu->micro_mask + 1u) / 8u;
+    put32((uint32_t)unit);
+    put32(addr);
+    for (pass = 0; pass < 2; pass++) {
+        if (pass)
+            put32(runs);
+        for (k = 0; k < n; ) {
+            uint32_t e = k + 1;
+            if (!vu->umap[k]) {
+                k++;
+                continue;
+            }
+            while (e < n && vu->umap[e] == vu->umap[e - 1] + 1u)
+                e++;
+            if (pass) {
+                put32(k * 8u);
+                put32((vu->umap[k] - 1u) * 8u);
+                put32((e - k) * 8u);
+            } else {
+                runs++;
+            }
+            k = e;
+        }
+    }
+    vu_state_save(vu, blob);
+    fwrite(blob, 1, vu_state_size(), rec_f);
+    rec_n++;
+    fseek(rec_f, 4, SEEK_SET);
+    put32(rec_n);
+    fseek(rec_f, 0, SEEK_END);
+}
+#endif
+
 static void vu_run(int unit, uint32_t addr)
 {
     VUState *vu = vus[unit];
@@ -135,6 +199,9 @@ static void vu_run(int unit, uint32_t addr)
         vu->itop = v->itops;
     }
     vu->budget = VU_BUDGET;
+#ifdef VU_PROFILE
+    vu_record(unit, addr, vu);
+#endif
     uint64_t t0 = prof_t0();
     rt.prof_in_vu++;
     int why = vu_exec(vu, addr);
@@ -416,6 +483,12 @@ void rt_gsvu_init(void)
 
 void rt_gsvu_close(void)
 {
+#ifdef VU_PROFILE
+    if (rec_f) {
+        fclose(rec_f);
+        rec_f = NULL;
+    }
+#endif
     if (dump_f) {
         fclose(dump_f);
         dump_f = NULL;

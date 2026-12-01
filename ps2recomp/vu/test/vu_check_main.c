@@ -6,6 +6,7 @@
  *
  * Formats are written/read by tools/ygo_vu_check.py (little endian).
  */
+#include <fenv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -163,6 +164,9 @@ int main(int argc, char **argv)
         perror("vu_check");
         return 2;
     }
+    /* the FPU mode of the runners (the EE FPU chops): the fast mode's
+     * float32 arithmetic relies on it, the exact model does not care */
+    fesetround(FE_TOWARDZERO);
     r = strcmp(argv[1], "float") == 0 ? run_float(in, out)
                                       : run_cases(in, out);
     fclose(in);
