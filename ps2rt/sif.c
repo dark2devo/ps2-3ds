@@ -11,8 +11,9 @@
  *
  * SifRpcClientData: hdr {pkt_addr 0, rpc_id 4, sema_id 8, mode 12},
  * command 16, buff 20, cbuff 24, end_function 28, end_param 32, server 36.
- * A bound client gets pkt_addr 0 (so the recompiled CheckStatRpc reports
- * "not busy" too) and a non-zero server pointer, which the libraries poll.
+ * A bound client gets pkt_addr 0 and a non-zero server pointer, which the
+ * libraries poll; sceSifCheckStatRpc reports a client busy while its end
+ * function is pending.
  */
 #include <stdio.h>
 #include <string.h>
@@ -138,13 +139,23 @@ void hle_00285db8(EECtx *ctx)
         cb->func = endf;
         cb->arg = endp;
         cb->gp = ctx->r[28].w[0];
+        cb->cd = cd;
         rt_update_next_event();
     }
     rt_ret(ctx, r);
 }
 
-void hle_00285fa8(EECtx *ctx)   /* sceSifCheckStatRpc(cd): never busy */
+void hle_00285fa8(EECtx *ctx)   /* sceSifCheckStatRpc(cd) */
 {
+    /* busy until the call's end function has run, as libkernl clears
+     * pkt_addr only after it (libmc's sceMcSync relies on that: the end
+     * function delivers GetInfo's and Read's results) */
+    uint32_t cd = RT_ARG(ctx, 0);
+    for (int i = 0; i < rt.ncbs; i++)
+        if (rt.cbs[i].cd == cd) {
+            rt_ret(ctx, 1);
+            return;
+        }
     rt_ret(ctx, 0);
 }
 
@@ -245,16 +256,7 @@ int rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
     case 0x80006500:                    /* WinkySoundDriver */
         return rt_sound_rpc(sid, fno, send, ssize, recv, rsize);
     case 0x80000400:                    /* MCSERV */
-        if (fno == 0xfe) {
-            /* init: result, MCSERV and MCMAN versions (libmc wants
-             * >= 0x20a and >= 0x20e) */
-            put32(recv, rsize, 0, 0);
-            put32(recv, rsize, 4, 0x20e);
-            put32(recv, rsize, 8, 0x20e);
-            return 0;
-        }
-        rt_unimpl(sid ^ (fno << 12), "MCSERV fno %x (zero reply)\n", fno);
-        return 0;
+        return rt_mc_rpc(sid, fno, send, ssize, recv, rsize);
     }
     rt_unimpl(sid ^ 0x40000000u ^ fno, "RPC to unknown server %08x fno %x\n",
               sid, fno);

@@ -4,6 +4,11 @@
  *   ygo_pc --disc DIR [--elf FILE] [--frames N] [--vsyncs N]
  *          [--input SCRIPT] [--trace syscalls,rpc,dma,gs,irq,thread,hw,file]
  *          [--dump-dir DIR] [--probe HEXADDR,...|all]
+ *          [--savedir DIR] [--memcard DIR|none]
+ *
+ * The memory card in slot 1 is the host directory --memcard, by default
+ * <savedir>/mc0 (savedir default: "save" in the current directory);
+ * "--memcard none" leaves slot 1 empty. Slot 2 is always empty.
  */
 #include <fenv.h>
 #include <stdio.h>
@@ -39,7 +44,8 @@ static void usage(void)
     fprintf(stderr,
             "usage: ygo_pc --disc DIR [--elf FILE] [--frames N] [--vsyncs N]\n"
             "              [--input SCRIPT] [--trace LIST] [--dump-dir DIR]\n"
-            "              [--probe HEXADDR,...|all]\n"
+            "              [--probe HEXADDR,...|all] [--savedir DIR]\n"
+            "              [--memcard DIR|none]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
     exit(64);
 }
@@ -47,6 +53,8 @@ static void usage(void)
 int main(int argc, char **argv)
 {
     Ps2rtConfig cfg;
+    const char *savedir = "save", *memcard = NULL;
+    static char memcard_buf[1024];
     memset(&cfg, 0, sizeof cfg);
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -62,10 +70,18 @@ int main(int argc, char **argv)
             cfg.trace = ps2rt_parse_trace(argv[++i]);
         else if (!strcmp(a, "--dump-dir") && v) cfg.dump_dir = argv[++i];
         else if (!strcmp(a, "--probe") && v) cfg.probe = argv[++i];
+        else if (!strcmp(a, "--savedir") && v) savedir = argv[++i];
+        else if (!strcmp(a, "--memcard") && v) memcard = argv[++i];
         else usage();
     }
     if (!cfg.disc_dir)
         usage();
+    if (!memcard) {
+        snprintf(memcard_buf, sizeof memcard_buf, "%s/mc0", savedir);
+        cfg.memcard_dir = memcard_buf;
+    } else if (strcmp(memcard, "none")) {
+        cfg.memcard_dir = memcard;
+    }
     if (cfg.dump_dir) {
         mkdir(cfg.dump_dir, 0777);
         cfg.on_frame = on_frame;

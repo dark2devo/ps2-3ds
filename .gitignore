@@ -59,3 +59,6 @@ ygo3ds/meta/ygo/
 
 # GS model build output
 gs/build/
+
+# ygo_pc memory cards (--savedir default): game saves, never committed
+/save/

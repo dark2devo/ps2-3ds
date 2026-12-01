@@ -96,6 +96,7 @@ typedef struct RtAlarm {
 typedef struct RtCallback {
     uint64_t when;
     uint32_t func, arg, gp;
+    uint32_t cd;            /* the SifRpcClientData: busy until it ran */
 } RtCallback;
 
 
@@ -256,6 +257,11 @@ int  rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
 
 int  rt_sound_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
                   uint8_t *recv, uint32_t rsize);
+
+/* memcard.c: MCSERV and the card in slot 1 (dir NULL: no card) */
+void rt_mc_init(const char *dir);
+int  rt_mc_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
+               uint8_t *recv, uint32_t rsize);
 
 /* cdvd.c */
 int  rt_cd_init(const char *disc_dir);

@@ -17,6 +17,8 @@ typedef struct Ps2rtConfig {
     void      (*on_frame)(uint32_t vsync, void *user);  /* each vblank */
     void       *on_frame_user;
     const char *probe;          /* "ADDR,ADDR..." or "all": log entries */
+    const char *memcard_dir;    /* host directory of the card in slot 1
+                                 * (created if missing), NULL: no card */
 } Ps2rtConfig;
 
 /* "syscalls,rpc,dma,gs,irq,thread,hw,file,all" -> trace bits */

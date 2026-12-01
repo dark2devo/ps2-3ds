@@ -227,6 +227,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt_gsvu_init();
     rt_kernel_init();
     rt_sif_init();
+    rt_mc_init(cfg->memcard_dir);
     rt_sched_init();
     rt_thread_init_main();
     rt.threads[1].entry = entry;
