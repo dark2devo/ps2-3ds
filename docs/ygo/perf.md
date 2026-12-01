@@ -111,15 +111,76 @@ memory-card screen, ~7 on the title and menu: bilinear scaling of a
 512-wide target against the PC's 640-wide picture, no missing geometry,
 texture or blend).
 
+## The VU fast mode
+
+`vurecomp.py --fast` (`vu-microcode.md`, "Fast mode"; the default build,
+`VU_EXACT=1` for the exact model): float32 arithmetic in round toward
+zero with an exact fall-back for exponent-255 results, MAC/status pushes
+only where a flag read can see them (89 of 4 377), nothing for results
+that only reach vf00, FTOI/ITOF through the host's conversions, and a
+cached whole-block check in `vu_exec`.
+
+Hot modules at the title (PC, `YGO_VU_PROF=1 ygo_pc --profile 400`,
+vsyncs 1200..1600, ~110 k VU pairs a vsync in ~360 module runs): TRANS_MV
+25 %, TRANS_MP 22 %, TRANS_MT_NONPROJECTIVE 18 %, VIEWPORT_KICK_END_ARRAY
+18 %, FOG_LINEAR 7 %, SCALE_COLORS 5 % of the exact build's VU time; the
+menu is the same chain. On the island (2000..2400) TRANS_CONVERT_MVP_SCALE,
+VIEWPORT_KICK_END_ARRAY and CLIP_SHARED (557 runs a vsync) lead.
+
+PC runner, VU ms per vsync (`--profile 400`, campaign script, -O1):
+
+| build | title (1200..1600) | menu (1600..2000) |
+|---|---|---|
+| exact (before) | 1.44 | 1.19 |
+| float32 + flag liveness (3f3cadb) | 0.48 | 0.39 |
+| + inlined helpers, one test per madd (9501140) | 0.37 | 0.31 |
+| + fast FTOI/ITOF, cached block check (261b659) | 0.31 | 0.25 |
+
+Azahar 2127.0.1, 100 % clock, same SD card and input as above (START at
+vsync 1500), vsync/s from the speed lines:
+
+| build | title (1350..1450) | menu (1700..1900) | boot to vsync 2000 |
+|---|---|---|---|
+| exact VU (before) | 6.67 | 6.68 | 176 s |
+| float32 + flag liveness | 13.30 | 13.42 | 99.0 s |
+| final (261b659) | **16.39** | **16.28** | **85.3 s** |
+
+Where the time goes now (% of emulated ARM11 time; the before row is the
+"title, GPU" row above):
+
+| screen | EE + runtime | VU | GS (GIF, front end, citro3d) | present | SPU2 + ndsp |
+|---|---|---|---|---|---|
+| title, exact VU | 13.1 | 73.1 | 12.1 | 0.2 | 1.5 |
+| title, fast VU | 32.2 | 35.4 | 28.3 | 0.5 | 3.7 |
+| main menu, fast VU | 32.5 | 35.2 | 28.2 | 0.5 | 3.6 |
+
+Per vsync that is VU 110 -> 21.6 ms of emulated time at the title (5.1x
+cheaper), EE 19.6 -> 19.6 ms, GS 18.1 -> 17.3 ms.
+
+Accuracy: on the title, menu and campaign island the fast mode's GIF
+packets are bit-identical to the exact mode's (3 510 recorded programs,
+887 372 packet words, `tools/ygo_vu_fastcheck.py`), and the PC runner's
+738 frames over vsyncs 0..2718 are byte-identical between `ygo_pc` and
+`ygo_pc_exact` (mean pixel difference 0). Only the MAC/status flags
+nothing reads and a few intermediate VF/memory words differ. The 3DS
+screenshots of the title and the menu look the same as before.
+
 ## What is left, and the next steps
 
-With the GS on the GPU, the title and menu are **VU1, 73 %**: the
-recompiled Alchemy microcode with every FMAC lane in double precision and
-exact flags (`vu-microcode.md`). EE code and the runtime are 13 %, the GS
-front end and citro3d 12 %. So the next step is the **VU float32 fast
-path / flag liveness**: at the title it alone bounds the speed-up (6.7 ->
-~20 vsync/s if VU1 got 4x cheaper). Then moving the VU1/GIF side to the
-second core (it overlaps with the EE once the VU is cheap enough not to be
-the critical path), and after both, recompiler register caching for the
-EE (13 % now; 70 % on the 2D memory-card screen, where the game spins in
-its own loops and the VU barely runs). The SPU2 mixer stays off the list.
+At the title and menu the ARM11 time is now split three ways: VU1 35 %,
+EE code and the runtime 32 %, the GS front end and citro3d 28 %
+(~16.4 vsync/s at a 100 % clock). Next:
+
+* **VU1 and the GIF/GS front end on the second core.** Together they are
+  ~64 % of the time and only need the VU memory and the GIF packets the EE
+  side hands over at MSCAL; run on core 2 of the New 3DS, they overlap
+  with the EE (~32 %), bounding the speed-up near 2x at the title.
+* **More VU work**: the remaining cost is mostly memory traffic (each VF
+  lane is loaded from and stored to `VUState`; stores to the data memory
+  stop the compiler from keeping VF lanes in registers). Caching VF lanes
+  in locals within a block (spilled at XGKICK and exits), and a cheaper
+  CLIP/Q pipeline, are the next steps; then HLE of the hottest chains
+  (TRANS_MV/MP/MT + VIEWPORT_KICK_END_ARRAY) as PICA200 vertex shaders
+  (`vu-microcode.md`, section 6).
+* **EE register caching** in the recompiler (32 % now; 70-86 % on the 2D
+  memory-card screen, where the game spins in its own loops).

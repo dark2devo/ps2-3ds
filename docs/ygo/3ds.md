@@ -188,6 +188,8 @@ ARM11 time. In order of payoff:
    emulated time instead of ~2 200 s; the title 6.7 vsync/s (was ~0.33),
    the memory-card screen 29.9 (1.1). VU1 is now 73 % at the title, EE
    13 %, the GS front end and citro3d 12 % (`perf.md`). Next: 3., then 2.
+   **3. done** (the VU fast mode, `perf.md`): title and menu 16.4 vsync/s
+   (was 6.7), boot to the menu 85 s; VU1 35 %, EE 32 %, GS 28 %.
 1. **GS -> PICA200** (the mapping table in `gs.md`): triangles, strips and
    sprites become citro3d draws into PICA render targets keyed by
    (FBP, FBW, PSM); the decoded-texture cache now in `gs_draw.c` (raw
