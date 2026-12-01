@@ -184,7 +184,7 @@ def emit_upper_fast(u):
         a = vf(u.fs, k)
         if op in ("itof", "ftoi", "abs"):
             e = ("%s & 0x7fffffffu" % a if op == "abs" else
-                 "vu_%s(%s, %d)" % (op, a, u.n))
+                 "vu_x%s(%s, %d)" % (op, a, u.n))
         else:
             b = {"bc": lambda: vf(u.ft, u.bc), "ft": lambda: vf(u.ft, k),
                  "i": lambda: "vu->i", "q": lambda: "vu->q"}[u.src]()

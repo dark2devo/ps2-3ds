@@ -458,6 +458,21 @@ VU_XINLINE uint32_t vu_xmsub(uint32_t acc, uint32_t a, uint32_t b)
     return vu_xmadd(acc, a ^ 0x80000000u, b);
 }
 
+/* FTOIn: below 2^31 after the scaling (exponent < 158 - n), the host's
+ * conversion truncates like the VU (an exponent-0 operand gives 0); the
+ * rest saturates, by the exact function. ITOFn: the host's conversion in
+ * round toward zero, then an exact power-of-two scaling. */
+VU_XINLINE uint32_t vu_xftoi(uint32_t b, int n)
+{
+    if (VU_UNLIKELY(((b >> 23) & 0xffu) >= (uint32_t)(158 - n)))
+        return vu_ftoi(b, n);
+    return (uint32_t)(int32_t)(vu_bf(b) * (float)(1 << n));
+}
+VU_XINLINE uint32_t vu_xitof(uint32_t b, int n)
+{
+    return vu_fb((float)(int32_t)b * (1.0f / (float)(1 << n)));
+}
+
 /* exponent 1..254 */
 #define VU_XNORMAL(b) ((uint32_t)(((b) >> 23 & 0xffu) - 1u) < 254u)
 

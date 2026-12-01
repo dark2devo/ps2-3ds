@@ -13,12 +13,14 @@ void vu_reset(VUState *vu, int unit)
     vu->data_mask = unit ? 0x3fffu : 0x0fffu;
     vu->micro_mask = unit ? 0x3fffu : 0x0fffu;
     vu->budget = 0x7fffffff;
+    vu->umap_gen = 1;
 }
 
 void vu_map_code(VUState *vu, uint32_t micro_addr, uint32_t lib_off,
                  uint32_t nbytes, const uint8_t *lib)
 {
     uint32_t k;
+    vu->umap_gen++;
     for (k = 0; k < nbytes; k += 8) {
         uint32_t ua = (micro_addr + k) & vu->micro_mask;
         if (lib)
@@ -30,6 +32,7 @@ void vu_map_code(VUState *vu, uint32_t micro_addr, uint32_t lib_off,
 void vu_unmap_code(VUState *vu, uint32_t micro_addr, uint32_t nbytes)
 {
     uint32_t k;
+    vu->umap_gen++;
     for (k = 0; k < nbytes; k += 8)
         vu->umap[((micro_addr + k) & vu->micro_mask) >> 3] = 0;
 }
@@ -79,12 +82,19 @@ int vu_exec(VUState *vu, uint32_t pc)
         b = &vu_blocks[bi];
         off = (u - 1) * 8;
         base = pc - (off - b->lo);
-        n = (b->hi - b->lo) / 8;
-        for (k = 0; k < n; k++) {
-            if (vu->umap[((base + 8 * k) & vu->micro_mask) >> 3] !=
-                    (uint16_t)(b->lo / 8 + k + 1)) {
-                vu->tpc = pc;
-                return VU_STOP_SPLIT;
+        if (bi >= VU_MAX_BLOCKS || vu->blk_gen[bi] != vu->umap_gen ||
+                vu->blk_base[bi] != base) {
+            n = (b->hi - b->lo) / 8;
+            for (k = 0; k < n; k++) {
+                if (vu->umap[((base + 8 * k) & vu->micro_mask) >> 3] !=
+                        (uint16_t)(b->lo / 8 + k + 1)) {
+                    vu->tpc = pc;
+                    return VU_STOP_SPLIT;
+                }
+            }
+            if (bi < VU_MAX_BLOCKS) {
+                vu->blk_gen[bi] = vu->umap_gen;
+                vu->blk_base[bi] = base;
             }
         }
 #ifdef VU_PROFILE

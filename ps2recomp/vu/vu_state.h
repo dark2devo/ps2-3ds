@@ -37,6 +37,7 @@ extern "C" {
 #define VU_DATA_SIZE   0x4000u   /* VU1 data memory; VU0 uses the first 4 KB */
 #define VU_MICRO_SIZE  0x4000u   /* VU1 micro memory; VU0 uses the first 4 KB */
 #define VU_NPAIRS      (VU_MICRO_SIZE / 8u)
+#define VU_MAX_BLOCKS  256u      /* >= vu_nblocks (143)                     */
 
 /* One VF register / ACC: lane 0 = x .. 3 = w, raw PS2 float bits. */
 typedef union VUVec {
@@ -73,6 +74,12 @@ typedef struct VUState {
     uint16_t umap[VU_NPAIRS]; /* per micro pair: library pair index + 1, or
                                  0 if not uploaded from the library        */
     void    *user;            /* for the embedder (GS back end, VIF)       */
+    /* vu_exec's check that a block is uploaded whole, cached: umap_gen
+     * changes at every vu_map_code/vu_unmap_code; blk_gen/blk_base say
+     * at which generation block k was found whole at base. */
+    uint32_t umap_gen;
+    uint32_t blk_gen[VU_MAX_BLOCKS];
+    uint32_t blk_base[VU_MAX_BLOCKS];
 } VUState;
 
 /* Why vu_exec returned. tpc is the address concerned in every case. */
