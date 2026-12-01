@@ -78,7 +78,7 @@ static void fill_frame(uint32_t a, uint16_t buttons)
     memcpy(p + 88, &frame_no, 4);       /* frame */
     uint32_t len = 8;
     memcpy(p + 96, &len, 4);            /* length */
-    p[100] = 2;                         /* modeConfSize */
+    p[100] = 2;                         /* modeConfig (!= currentTask) */
     p[101] = 0x73;                      /* modeCurId */
     p[102] = 3;                         /* model: DualShock 2 */
     p[103] = 1;                         /* buttonDataReady */
@@ -87,6 +87,7 @@ static void fill_frame(uint32_t a, uint16_t buttons)
     p[106] = 2;                         /* nrOfActuators */
     p[112] = 6;                         /* state: STABLE */
     p[113] = 0;                         /* reqState: COMPLETE */
+    p[114] = 1;                         /* currentTask: update pad */
 }
 
 void rt_pad_vblank(void)
