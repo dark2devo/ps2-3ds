@@ -30,11 +30,12 @@
  * to the log (stdout, sdmc:/ygocmc_log.txt).
  *
  * Threads: with "threads=2" in sdmc:/ygocmc_config.txt (and the GS on the
- * GPU), VIF1, VU1, the GIF, the GS front end and every citro3d call after
- * gs_pica_init run on a second thread on core 2 (core 1 if core 2 is not
- * available), fed by ps2rt's queue (ps2rt/gsvu.c, docs/ygo/threads.md);
- * the present is queued there too. "threads=1" (or the software GS) keeps
- * everything on the main thread.
+ * GPU), VIF1 and VU1 run on a second thread on core 2 (core 1 if core 2 is
+ * not available), fed by ps2rt's queue (ps2rt/gsvu.c, docs/ygo/threads.md);
+ * what they send the GS -- the GIF, the GS front end, every citro3d call
+ * and the present -- comes back through a second queue and runs on the
+ * main thread while the EE waits. "threads=1" (or the software GS) keeps
+ * everything on the main thread, in order.
  */
 #include <3ds.h>
 #include <malloc.h>
@@ -115,11 +116,11 @@ static int th_start(void (*fn)(void *arg), void *arg)
                                false);
         if (s_gs_th) {
             s_gs_core = cores[i];
-            printf("GS thread: core %d, priority 0x%x\n", cores[i],
+            printf("VU thread: core %d, priority 0x%x\n", cores[i],
                    (unsigned)prio);
             return 0;
         }
-        printf("GS thread: core %d refused\n", cores[i]);
+        printf("VU thread: core %d refused\n", cores[i]);
     }
     return -1;
 }
@@ -156,7 +157,7 @@ static const Ps2rtThreadOps s_threads = {
 /* the once-a-second report */
 typedef struct Snap {
     uint64_t tick, vu, gs, gs_in_vu, readback, present, snd, gpu_wait, draws;
-    uint64_t wait, idle;
+    uint64_t wait, idle, ee_idle;
     uint32_t vsync, steps, flips;
     unsigned presents;
 } Snap;
@@ -342,8 +343,9 @@ static const char *shot_due(void)
     return path;
 }
 
-/* on the thread that draws (the GS thread with threads=2): the GPU
- * composes the circuits onto the top screen; shot: "" or a path */
+/* as GS work, queued with threads=2 (it runs on the main thread in
+ * either mode): the GPU composes the circuits onto the top screen; shot:
+ * "" or a path */
 static void present_hw(void *shot)
 {
     uint64_t t0 = svcGetSystemTick();
@@ -406,6 +408,7 @@ static void snap(Snap *s)
     s->snd = rt.prof_snd + s_t_sink;
     s->wait = rt.prof_wait;
     s->idle = rt.prof_gs_idle;
+    s->ee_idle = rt.prof_ee_idle;
     s->vsync = rt.vsync_count;
     s->steps = rt.frame_steps;
     s->flips = rt.flips;
@@ -435,31 +438,38 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
     double ee = wall - vu - gs - rb - pr - snd;
     double vps = (double)(b->vsync - a->vsync) / sec;
     if (rt.gs_thread) {
-        /* two cores: the EE thread (EE code and runtime, sound, waiting
-         * for the GS thread) and the GS thread (VU1, GS, present, the VIF1
-         * parser and the rest of its work, idle) */
+        /* two cores: the main thread (EE code and runtime, sound, and
+         * in its waits the GS stage -- GIF, GS front end, citro3d, present
+         * -- or idle) and the VU thread (VU1, the VIF1 parser and the
+         * rest, idle). GS: the GS stage less the present */
         double wait = (double)(b->wait - a->wait);
+        double ee_idle = (double)(b->ee_idle - a->ee_idle);
         double busy = wall - (double)(b->idle - a->idle);
+        double stage = wait - ee_idle;
         ee = wall - wait - snd;
+        if (!rt.prof_detail)
+            gs = stage - pr;
         printf("speed %s: %.2f s wall, vsyncs %u (%.2f/s, %.1f%% of 59.94), "
-               "frame steps %u, flips %u, presents %u; EE thread: EE+runtime "
-               "%.1f%% sound %.1f%% wait %.1f%%; GS thread (core %d): VU %.1f%% "
-               "GS %.1f%% present %.1f%% VIF+other %.1f%% idle %.1f%%\n", what,
+               "frame steps %u, flips %u, presents %u; main thread: EE+runtime "
+               "%.1f%% sound %.1f%% GS %.1f%% present %.1f%% other wait "
+               "%.1f%% idle %.1f%%; VU thread (core %d): VU %.1f%% VIF+other "
+               "%.1f%% idle %.1f%%\n", what,
                sec, (unsigned)(b->vsync - a->vsync), vps, vps * 100.0 / 59.94,
                (unsigned)(b->steps - a->steps), (unsigned)(b->flips - a->flips),
                b->presents - a->presents, ee * 100 / wall, snd * 100 / wall,
-               wait * 100 / wall, s_gs_core, vu * 100 / wall, gs * 100 / wall,
-               pr * 100 / wall, (busy - vu - gs - pr) * 100 / wall,
+               gs * 100 / wall, pr * 100 / wall,
+               (stage - gs - pr) * 100 / wall, ee_idle * 100 / wall,
+               s_gs_core, vu * 100 / wall, (busy - vu) * 100 / wall,
                (wall - busy) * 100 / wall);
         printf("  gpu %s: %u draw calls\n", what,
                (unsigned)(b->draws - a->draws));
         fflush(stdout);
         fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row,
                 what, vps, vps * 100.0 / 59.94);
-        fprintf(stderr, "\x1b[%d;1H\x1b[2K EE %2.0f W %2.0f | VU %2.0f GS "
-                "%2.0f PR %2.0f %%", row + 1, ee * 100 / wall,
-                wait * 100 / wall, vu * 100 / wall, gs * 100 / wall,
-                pr * 100 / wall);
+        fprintf(stderr, "\x1b[%d;1H\x1b[2K EE %2.0f GS %2.0f I %2.0f | VU "
+                "%2.0f I %2.0f %%", row + 1, ee * 100 / wall,
+                stage * 100 / wall, ee_idle * 100 / wall, vu * 100 / wall,
+                (wall - busy) * 100 / wall);
         return;
     }
     printf("speed %s: %.2f s wall, vsyncs %u (%.2f/s, %.1f%% of 59.94), "
@@ -491,8 +501,9 @@ static void on_frame(uint32_t vsync, void *user)
     (void)user;
     read_input();
     /* aptMainLoop runs APT hooks on this thread (citro3d's saves the GPU
-     * state on HOME or sleep): the GS thread must be idle then. In this
-     * game the EE waits for it at each vblank anyway (the GS interrupt
+     * state on HOME or sleep): no GS work may be pending then (it would
+     * run on this thread later, with the GPU state saved). In this game
+     * the EE waits for the GS side at each vblank anyway (the GS interrupt
      * handler reads CSR), so this costs next to nothing */
     ps2rt_gs_sync();
     if (!aptMainLoop()) {
@@ -620,11 +631,12 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     s_hw = want_hw && gs_pica_init();
     printf("GS: %s\n", s_hw ? "PICA200 (gs_pica.c)" : "software (gs/)");
     fprintf(stderr, "\x1b[5;1H\x1b[2KGS: %s", s_hw ? "GPU" : "software (R held)");
-    /* the GS side on a second core: with the GPU back end only (the
-     * software GS's readback stays on the main thread) */
+    /* VIF1/VU1 on a second core: with the GPU back end only (the
+     * software GS stays serial) */
     if (want_threads == 2 && s_hw)
         cfg.gs_thread = &s_threads;
-    printf("threads: %s\n", cfg.gs_thread ? "GS side on a second core"
+    printf("threads: %s\n", cfg.gs_thread ? "VIF1/VU1 on a second core, GS "
+                                         "in the main thread's waits"
                                          : "serial");
     set_fpscr();
     snd_init();

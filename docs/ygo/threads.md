@@ -1,12 +1,14 @@
 # Yu-Gi-Oh! CMC -- the GS side on a second core
 
-VIF1, VU1, the GIF, the GS model and the platform's GS back end (citro3d
-on the 3DS) can run on a second host thread -- core 2 of the New 3DS --
-while the EE thread runs the recompiled game. The game sees exactly what
-it sees in serial mode. Code: `ps2rt/gsvu.c` (the queue and the waits),
+VIF1 and VU1 can run on a second host thread -- core 2 of the New 3DS --
+while the main thread runs the recompiled game; what they send the GS (the
+GIF, the GS model and the platform's GS back end, citro3d on the 3DS) comes
+back to the main thread and runs there while the EE waits for the GS side,
+which it does for most of each frame. The game sees exactly what it sees in
+serial mode. Code: `ps2rt/gsvu.c` (the queues and the waits),
 `platform/3ds-ygo/game3ds.c` (libctru thread and LightEvents),
 `platform/pc-ygo/main.c` (pthreads, for debugging). Measurements:
-`perf.md`, "The second core".
+`perf.md`, "The second core" and "Making the GS thread cheaper".
 
 ## Switching it on
 
@@ -21,36 +23,59 @@ one from before (same calls, same order).
 
 ## The split
 
-The **EE thread** runs the game, the kernel HLE, the DMAC, timers, IOP,
-SPU2, VIF0/VU0 (macro mode and VU0 microprograms share the EE's COP2
-state), input and the speed report.
-
-The **GS thread** owns VIF1's state, VU1 (data and micro memory, the
-recompiled microcode), the GIF paths, the GS model (`gs/`: registers,
+The **main (EE) thread** runs the game, the kernel HLE, the DMAC, timers,
+IOP, SPU2, VIF0/VU0 (macro mode and VU0 microprograms share the EE's COP2
+state), input and the speed report -- and, inside its waits for the GS
+side, the **GS stage**: the GIF paths, the GS model (`gs/`: registers,
 CSR/IMR/SIGLBLID, VRAM, the PICA200 front end `gs_hw.c`) and, on the 3DS,
-every citro3d call after `gs_pica_init` (draws, render targets, the
-present). `gs_pica_init`/`gs_pica_exit` stay on the main thread, before
-the GS thread starts and after it is joined.
+every citro3d call (draws, render targets, the present). So citro3d is
+used from one thread only, the one that ran `gs_pica_init`.
 
-The EE thread hands work over through one single-producer single-consumer
-ring (4 MB of 16-byte aligned records, at most 64 KB of data each):
+The **VU thread** owns VIF1's state and VU1 (data and micro memory, the
+recompiled microcode).
 
-| record | from | GS side does |
+Two single-producer single-consumer rings of 16-byte aligned records (at
+most 64 KB of data each) connect them. **q1** (4 MB), main -> VU thread:
+
+| record | from | VU thread does |
 |---|---|---|
-| VIF1 data (+ EE address, for MPG of the VU library) | DMA ch1 (also each TTE tag), VIF1 FIFO | the VIF parser: UNPACK, MPG, MSCAL/MSCNT (VU1 runs, XGKICK to PATH1), DIRECT to PATH2 |
-| GIF data (+ path) | DMA ch2, GIF FIFO | PATH3 |
-| privileged register write | `rt_gs_write`, GsPutIMR, cdvd's display setup | `gs_write_priv` |
-| vsync | vblank start | FIELD, VSINT in CSR (and the gsdump vsync record) |
+| VIF1 data (+ EE address, for MPG of the VU library) | DMA ch1 (also each TTE tag), VIF1 FIFO | the VIF parser: UNPACK, MPG, MSCAL/MSCNT (VU1 runs; each XGKICK copies its packet into q2), DIRECT data into q2 |
 | VU1 start | `ctc2 vi31` (CMSAR1) | `vu_exec` |
-| call (function + copied data) | the platform (`ps2rt_gs_call`) | the 3DS present and screenshots |
+| GIF data (+ path) | DMA ch2, GIF FIFO | passes it on to q2 |
+| privileged register write | `rt_gs_write`, GsPutIMR, cdvd's display setup | passes it on |
+| vsync | vblank start | passes it on |
+| call (function + copied data) | the platform (`ps2rt_gs_call`) | passes it on |
+
+**q2** (2 MB), VU thread -> GS stage, in the order the GS would have seen
+it serially: XGKICK packets (PATH1), DIRECT data (PATH2), GIF data
+(PATH3), privileged writes (`gs_write_priv`), vsyncs (FIELD, VSINT), calls
+(the 3DS present and screenshots). An XGKICK packet's length is found on
+the VU thread by walking its GIFtags as `gs_gif_kick` will (a copy of the
+PATH1 tag state, reset with the GS's paths by a CSR RESET write); the GS
+stage then runs `gs_gif_kick` on the copy, which takes exactly that many
+qwords.
 
 Everything is copied when queued, so the EE may reuse its buffers at once
-(the DMA chain is walked on the EE side, as before). Positions are 32-bit
-byte counters; the EE publishes `head`, the GS thread `tail`, both with
-sequentially consistent atomics. A side that finds nothing to do sets a
-"waiting" flag, re-checks, then blocks on its event; the other side
-signals only when it sees the flag (Dekker-style, so no wake-up is lost).
-The EE spins 256 times before it blocks.
+(the DMA chain is walked on the EE side, as before) and VU1 may overwrite
+a packet it kicked. Positions are 32-bit byte counters; each producer
+publishes `head`, each consumer `tail`, with sequentially consistent
+atomics. The VU thread publishes q2 at the end of each q1 record (and every
+8 KB within one), always before it moves q1's tail, so "q1 consumed up to
+X" means everything that came of it is visible in q2. A side that finds
+nothing to do sets a "waiting" flag, re-checks, then blocks on its event;
+the other side signals only when it sees the flag (Dekker-style, so no
+wake-up is lost).
+
+**The main thread's waits** (`ee_wait`): until the VU thread has consumed
+q1 up to a target -- room in q1, or all of it for a sync -- the main thread
+runs q2's records; for a sync it also empties q2 after that. It spins 256
+times before it blocks, and only when q2 is empty and q1 not consumed. The
+VU thread blocks when q1 is empty or q2 is full; q2 is drained by any wait
+of the main thread (even one for room in q1), so neither can stall the
+other for good. The GS stage only runs in the main thread's waits: in this
+game the EE waits at the CSR read in its GS interrupt handler every vblank
+(below), so a frame's GS work is done one field after its DMA kick at the
+latest, as before.
 
 ## What the EE keeps on its side
 
@@ -75,20 +100,23 @@ So that the common reads cost no wait:
 | when | why |
 |---|---|
 | read of GS CSR or SIGLBLID (the game's GS interrupt handler every vblank, `SetVSyncFlag`'s CSR copy) | the GS stream sets SIGNAL, FINISH and LABEL |
-| EE load/store to VU1 data or micro memory (0x1100_8000..0x1100_FFFF) | the GS side owns it (VU0's memories are the EE's) |
+| EE load/store to VU1 data or micro memory (0x1100_8000..0x1100_FFFF) | the VU thread owns it (VU0's memories are the EE's) |
 | VIF1/GIF data or a VU1 start queued while SIGNAL or FINISH is unmasked in (shadow) IMR | in serial mode the interrupt would be raised inside the same DMA kick, before `rt_update_next_event`; after the wait the EE raises what the GS side recorded |
 | `ps2rt_gs_sync()`: the PC runner's frame PNGs, the 3DS `on_frame` before `aptMainLoop` (citro3d's APT hook saves GPU state on HOME/sleep) | the platform reads or touches GS-side state |
 | per-field GIF counters, only with `--dump-dir` | `index.txt` |
-| end of the run | the queue's QUIT record, then join |
+| end of the run | q1's QUIT record, q2 emptied, then join |
+
+A wait for the GS side is `ee_wait` with "all of q1, then q2 empty": the
+VU thread's work and the GS stage's both done.
 
 Not sync points: DMA channel completion (virtual time, computed on the EE
 side from the chain length), D_STAT/CHCR polling, VIF1 STAT/FBRST, GIF
 STAT, VPU_STAT, MARK, the display registers, vsync itself, the frame
-buffer (nothing reads it back: the 3DS presents on the GS thread; local ->
+buffer (nothing reads it back: the 3DS presents in the GS stage; local ->
 host transfers land in the GS model, not in EE memory).
 
-Interrupts: SIGNAL and FINISH reach the GS model's callback on the GS
-thread, which only records them (VSINT is ignored there). The EE raises
+Interrupts: SIGNAL and FINISH reach the GS model's callback in the GS
+stage, which only records them (VSINT is ignored there). The EE raises
 INTC 0 after a wait. Because work queued with either interrupt unmasked is
 waited for at once, and IMR writes are queued in order (the GS side sees
 the same IMR for each piece of work as the EE's shadow did when queueing
@@ -117,13 +145,14 @@ max(E1, W) + E2 instead of E1 + E2 + W.
   side calls it only for unknown VIF codes, MPG outside the VU library and
   VU programs that stop early (none in the runs so far). Worst case: a
   message twice or lost.
-* Statistics (`rt.prof_vu/gs`, gs_hw/gs_pica counters, presents) are
-  written by the GS thread and read unlocked by the EE thread's speed
-  report: a torn or stale value in a report line, nothing else.
+* Statistics (`rt.prof_vu`, `rt.prof_gs_idle`) are written by the VU
+  thread and read unlocked by the main thread's speed report: a torn or
+  stale value in a report line, nothing else. The GS stage's counters are
+  the main thread's own.
 * `YGO_VU_REC` and `YGO_VU_PROF` (PC profiling) read `rt.vsync_count` or
   share counters across threads: use them in serial mode.
 * `rt_trace` output from both threads interleaves.
-* `rt_fatal` on the GS thread exits from that thread.
+* `rt_fatal` on the VU thread exits from that thread.
 * The PC threaded mode is for finding races; its frames are checked equal
   to serial ones (`perf.md`), its timing is not meaningful (the PC's
   software GS dominates).

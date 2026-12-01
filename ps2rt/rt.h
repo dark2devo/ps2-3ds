@@ -176,11 +176,12 @@ typedef struct Rt {
     /* threaded GS side (Ps2rtConfig.gs_thread, NULL: serial). prof_vu,
      * prof_gs and prof_gs_in_vu are then the GS thread's (VU0 programs
      * count as EE time); prof_wait is the EE thread's time blocked on it,
-     * prof_gs_idle the GS thread's time waiting for work, gs_syncs the
-     * waits for it to finish everything queued */
+     * prof_gs_idle the VU thread's time waiting (for work or for room),
+     * prof_ee_idle the part of prof_wait the EE thread slept (the rest it
+     * ran the GS stage), gs_syncs the waits for everything queued */
     const struct Ps2rtThreadOps *gs_thread;
     uint64_t prof_wait;
-    uint64_t prof_gs_idle;
+    uint64_t prof_gs_idle, prof_ee_idle;
     uint32_t gs_syncs;
 } Rt;
 

@@ -232,7 +232,8 @@ per-core split comes from a second run with `prof=1`, which costs about
 | before (13d1ee1) | | 16.18 / 16.19 | 18.10 / 18.12 |
 | 1. VIF1 UNPACK streamed and specialised, no busy-time clock per record | 4e8e1e0 | 19.41 / 19.45 | 22.52 / 22.60 |
 | 2. VU fast mode: VF/VI/ACC/I in C locals | 3e46228 | 21.47 / 21.44 | 25.19 / 25.28 |
-| 3. GS front end: XGKICK in runs, strip vertices converted once, state compare by serial | (this) | 23.70 / 23.63 | 28.30 / 28.61 |
+| 3. GS front end: XGKICK in runs, strip vertices converted once, state compare by serial | 027cebd | 23.70 / 23.63 | 28.30 / 28.61 |
+| 4. threads=2: VU1 on core 2, the GS stage on the main thread in its waits | (this) | 23.58 / 23.76 | **40.78 / 42.41** |
 
 Where the time goes with `threads=2` (% of emulated wall time per core,
 title; the menu is within 1 point):
@@ -243,6 +244,14 @@ title; the menu is within 1 point):
 | 1 | 16.7 | 4.9 | 78.4 | 47.6 | 39.4 | 7.1 | 0.5 | 5.4 |
 | 2 | 18.6 | 5.5 | 75.9 | 41.0 | 44.0 | 7.9 | 0.5 | 6.6 |
 | 3 | 21.1 | 6.2 | 72.8 | 46.6 | 37.5 | 9.0 | 0.6 | 6.3 |
+
+From step 4 on the GS front end runs on the main thread (core 0) and the
+second core has only VU1 and the VIF1 parser:
+
+| step | main: EE + runtime | sound | GS front end + citro3d | present | queue | idle | core 2: VU1 | VIF1 parser, rest | idle |
+|---|---|---|---|---|---|---|---|---|---|
+| 4, title | 30.1 | 9.0 | 54.4 | 1.1 | 1.2 | 4.3 | 72.0 | 13.1 | 14.9 |
+| 4, menu | 32.0 | 9.2 | 56.0 | 1.1 | 1.1 | 0.4 | 74.3 | 13.6 | 12.1 |
 
 **Step 1.** At the title the game UNPACKs ~13 000 vectors a vsync, almost
 all V3-32 (unmasked, or masked `0x40404040`: w from the row register),
@@ -305,6 +314,20 @@ computed per state, not per draw. The approximation counters are added per
 state, not per primitive. GS front end per vsync at the title: 17.7 ->
 13.3 ms of emulated time. The 3DS output is unchanged: the screenshots are
 byte-identical to the previous build's.
+
+**Step 4.** After step 3 the GS thread was still saturated (VU1 47 %, GS
+front end 38 %, VIF1 9 %, idle 6 %) while the EE waited 73 % of the time.
+The GS side is now two stages (`threads.md`): VIF1 and VU1 stay on core 2;
+each XGKICK packet (its length found by walking its GIFtags as
+`gs_gif_kick` will), DIRECT data and the records that go on to the GS are
+copied into a second queue, which the main thread runs while it waits for
+the GS side -- so the GS front end and every citro3d call stay on the main
+thread, the one that set citro3d up. With threads=2 the title and menu run
+at 40.8 / 42.4 vsync/s (28.3 / 28.6 before, 16.2 at the start of this
+work), and now the main thread is the busy one (idle 0.4-4 %): EE 30-32 %,
+sound 9 %, GS front end 54-56 %. The serial mode is unchanged (23.6 /
+23.8). Screenshots byte-identical in both modes; PC frames byte-identical,
+serial and `--threads 2`.
 
 ## What is left, and the next steps
 

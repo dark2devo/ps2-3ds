@@ -12,13 +12,16 @@
  * Everything the GS receives is also written to <dump-dir>/gs.gsdump
  * (gs/gs_dump.h format, replayable by gs/tools/gsdump_render).
  *
- * Threaded mode (rt.gs_thread, docs/ygo/threads.md): VIF1, VU1, the GIF
- * and the GS model (with the platform's GS back end) belong to a second
- * host thread, the "GS side". The EE thread copies what it hands over
- * (VIF1 and GIF data, privileged register writes, vsyncs, VU1 starts,
- * platform calls) into a single-producer single-consumer queue and goes on;
- * it waits for the GS side to finish everything queued (rt_gsvu_sync)
- * only where serial execution would show it a result of that work:
+ * Threaded mode (rt.gs_thread, docs/ygo/threads.md): VIF1 and VU1 belong
+ * to a second host thread (the VU thread); the GIF and the GS model (with
+ * the platform's GS back end) to the "GS stage", which runs on the EE
+ * thread inside its waits. The EE thread copies what it hands over (VIF1
+ * and GIF data, privileged register writes, vsyncs, VU1 starts, platform
+ * calls) into a queue to the VU thread and goes on; the VU thread passes
+ * what goes to the GS (with its XGKICK packets and DIRECT data) on through
+ * a second queue to the GS stage. The EE waits for the GS side to finish
+ * everything queued (rt_gsvu_sync) only where serial execution would show
+ * it a result of that work:
  *   - reads of CSR or SIGLBLID (the GS stream sets SIGNAL/FINISH/LABEL);
  *   - VU1 memory or micro memory read or written by the EE;
  *   - work queued while SIGNAL or FINISH is unmasked in IMR (its interrupt
@@ -101,7 +104,7 @@ static void prof_gs_add(uint64_t t0)
     if (rt.prof_detail) {
         uint64_t d = rt.clock() - t0;
         rt.prof_gs += d;
-        if (rt.prof_in_vu)
+        if (rt.prof_in_vu && !threaded)
             rt.prof_gs_in_vu += d;
     }
 }
@@ -147,102 +150,203 @@ static void vsync_exec(void)
     gs_vsync();
 }
 
-void vu_xgkick(VUState *vu, uint16_t addr)
+/* PATH1 packet from VU1 memory (a ring of 1024 qwords) at start: the GS */
+static size_t kick_exec(const uint8_t *mem, size_t ring, size_t start)
 {
-    size_t start = addr & 0x3ffu;
     uint64_t t0 = prof_t0();
-    size_t n = gs_gif_kick(1, (const gs_u128 *)(const void *)vu->mem.b,
-                           1024, start);
+    size_t n = gs_gif_kick(1, (const gs_u128 *)(const void *)mem, ring, start);
     prof_gs_add(t0);
     gif_qw[1] += (unsigned)n;
     if (dump_f) {
         /* the packet as sent, unwrapped from the ring */
         for (size_t i = 0; i < n; i++)
-            gsdump_gif(dump_f, 1, vu->mem.b + ((start + i) & 0x3ffu) * 16, 1);
+            gsdump_gif(dump_f, 1, mem + ((start + i) % ring) * 16, 1);
     }
+    return n;
+}
+
+static void kick_queue(const VUState *vu, size_t start);
+
+void vu_xgkick(VUState *vu, uint16_t addr)
+{
+    size_t start = addr & 0x3ffu;
+    if (threaded) {
+        kick_queue(vu, start);
+        return;
+    }
+    size_t n = kick_exec(vu->mem.b, 1024, start);
     rt_trace(RT_T_GS, "XGKICK %03x: %u qwords\n", (unsigned)start,
              (unsigned)n);
 }
 
-/* ---- threaded mode: the queue ----------------------------------------- */
+/* ---- threaded mode: the queues --------------------------------------- */
 
-/* records of 16-byte multiples: a header, then the data (qword aligned) */
-#define Q_SIZE   (4u << 20)
+/*
+ * Two single-producer single-consumer rings of records (16-byte multiples:
+ * a header, then the data, qword aligned):
+ *   q1, EE thread -> VU thread: VIF1 data, VU1 starts, and what goes on
+ *       to the GS (GIF data, privileged writes, vsyncs, platform calls);
+ *   q2, VU thread -> the GS stage: XGKICK packets (copied out of VU1
+ *       memory), DIRECT data and the records passed on from q1, in order.
+ * The GS stage (the GIF, the GS model, the platform's GS back end) runs on
+ * the EE thread, inside its waits: the EE waits for the GS side at least
+ * once a frame (the GS interrupt handler's CSR read), and spends most of a
+ * frame there. So all GS and citro3d work stays on the main thread.
+ */
+#define Q1_SIZE  (4u << 20)
+#define Q2_SIZE  (2u << 20)
 #define Q_CHUNK  (64u << 10)        /* the most data in one record */
+#define Q2_BATCH (8u << 10)         /* q2 data published at least this often */
 
-enum { R_PAD, R_VIF1, R_GIF, R_PRIV, R_VSYNC, R_VU1, R_CALL, R_QUIT };
+enum { R_PAD, R_VIF1, R_GIF, R_PRIV, R_VSYNC, R_VU1, R_CALL, R_QUIT,
+       R_KICK };
 
 typedef struct QHdr {
     uint32_t type, size;            /* size: the whole record */
     uint32_t a, b;
 } QHdr;
 
+typedef struct Queue {
+    void    *mem;
+    uint8_t *buf;
+    uint32_t size;
+    /* positions, counted in bytes and wrapping at 2^32: head is written
+     * by the producer only, tail by the consumer only */
+    uint32_t head, tail;
+} Queue;
+
 typedef void (*gs_call_fn)(void *data);
 
-static void *q_mem;
-static uint8_t *q_buf;
-static void *ev_work, *ev_done;
-/* positions, counted in bytes and wrapping at 2^32: head is written by
- * the EE thread only, tail by the GS thread only */
-static uint32_t q_head, q_tail;
-static uint32_t gs_sleeping;        /* the GS thread waits for ev_work */
-static uint32_t ee_waiting, ee_target;  /* the EE waits for tail >= target */
+static Queue q1, q2;
+static uint32_t q2_head;            /* q2's head as the VU thread fills it
+                                     * (q2.head: what it has published) */
+static void *ev_work, *ev_done, *ev_space;
+static uint32_t vu_sleeping;        /* the VU thread waits for q1 work */
+static uint32_t vu_space, vu_space_target;  /* ... for q2 tail >= target */
+static uint32_t ee_waiting, ee_target;  /* the EE waits for q1 tail >= target
+                                         * or for q2 data */
+/* the GIF PATH1 state as the GS will have it, for the length of each
+ * XGKICK packet (the VU thread's copy of gs_gif_kick's walk) */
+static struct { int active, flg, nreg, eop, reg; uint32_t nloop; } p1s;
 
 static void vu_run(int unit, uint32_t addr);
 static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee);
 
-static int q_reached(uint32_t target)
+static int reached(const Queue *q, uint32_t target)
 {
-    return (int32_t)(__atomic_load_n(&q_tail, __ATOMIC_SEQ_CST) - target) >= 0;
+    return (int32_t)(__atomic_load_n(&q->tail, __ATOMIC_SEQ_CST) - target)
+           >= 0;
 }
 
-/* the EE thread waits until the GS side has consumed up to target */
-static void q_wait_tail(uint32_t target)
+static int q2_ready(void)
 {
-    if (q_reached(target))
+    return __atomic_load_n(&q2.head, __ATOMIC_SEQ_CST) != q2.tail;
+}
+
+/* ---- the GS stage (EE thread) ---- */
+
+/* one record of q2; 0 if there is none */
+static int q2_run(void)
+{
+    uint32_t tail = q2.tail;
+    if (__atomic_load_n(&q2.head, __ATOMIC_ACQUIRE) == tail)
+        return 0;
+    const QHdr *h = (const QHdr *)(const void *)(q2.buf + (tail & (q2.size - 1)));
+    const uint8_t *d = (const uint8_t *)(h + 1);
+    switch (h->type) {
+    case R_KICK: {
+        size_t n = kick_exec(d, h->b, 0);
+        if (n != h->b)
+            rt_unimpl(0x7c000000u, "XGKICK: the GS took %u of %u qwords\n",
+                      (unsigned)n, (unsigned)h->b);
+        break;
+    }
+    case R_GIF: gif_exec((int)h->a, d, h->b); break;
+    case R_PRIV: {
+        uint64_t v;
+        memcpy(&v, d, 8);
+        priv_exec(h->a, v);
+        break;
+    }
+    case R_VSYNC: vsync_exec(); break;
+    case R_CALL: {
+        gs_call_fn fn;
+        memcpy(&fn, d, sizeof fn);
+        fn((void *)(uintptr_t)(d + 16));
+        break;
+    }
+    default: break;
+    }
+    tail += h->size;
+    __atomic_store_n(&q2.tail, tail, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&vu_space, __ATOMIC_SEQ_CST) &&
+        (int32_t)(tail - __atomic_load_n(&vu_space_target, __ATOMIC_SEQ_CST))
+            >= 0)
+        rt.gs_thread->event_signal(ev_space);
+    return 1;
+}
+
+/* the EE thread waits until the VU thread has consumed q1 up to target,
+ * running the GS stage meanwhile; full: and until the GS stage has done
+ * everything that came of it */
+static void ee_wait(uint32_t target, int full)
+{
+    if (!full && reached(&q1, target))
         return;
     uint64_t t0 = rt.clock ? rt.clock() : 0;
-    for (int spin = 0; spin < 256 && !q_reached(target); spin++)
-        ;
-    if (!q_reached(target)) {
+    int spin = 0;
+    for (;;) {
+        if (q2_run()) {
+            spin = 0;
+            continue;
+        }
+        if (reached(&q1, target)) {
+            /* the VU thread publishes q2 before it moves q1's tail */
+            if (full && q2_ready())
+                continue;
+            break;
+        }
+        if (spin++ < 256)
+            continue;
+        spin = 0;
         __atomic_store_n(&ee_target, target, __ATOMIC_SEQ_CST);
         __atomic_store_n(&ee_waiting, 1, __ATOMIC_SEQ_CST);
-        while (!q_reached(target))
+        if (!reached(&q1, target) && !q2_ready()) {
+            uint64_t t1 = rt.clock ? rt.clock() : 0;
             rt.gs_thread->event_wait(ev_done);
+            if (rt.clock)
+                rt.prof_ee_idle += rt.clock() - t1;
+        }
         __atomic_store_n(&ee_waiting, 0, __ATOMIC_SEQ_CST);
     }
     if (rt.clock)
         rt.prof_wait += rt.clock() - t0;
 }
 
-static void q_publish(uint32_t head)
+/* ---- q1 (EE thread -> VU thread) ---- */
+
+static void q1_publish(uint32_t head)
 {
-    __atomic_store_n(&q_head, head, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&gs_sleeping, __ATOMIC_SEQ_CST))
+    __atomic_store_n(&q1.head, head, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&vu_sleeping, __ATOMIC_SEQ_CST))
         rt.gs_thread->event_signal(ev_work);
 }
 
-/* room for a record of n bytes, contiguous: the pointer to fill */
-static uint8_t *q_reserve(uint32_t n)
-{
-    uint32_t off = q_head & (Q_SIZE - 1);
-    if (off + n > Q_SIZE) {
-        uint32_t pad = Q_SIZE - off;
-        QHdr *h = (QHdr *)(void *)(q_buf + off);
-        q_wait_tail(q_head + pad - Q_SIZE);
-        h->type = R_PAD;
-        h->size = pad;
-        q_publish(q_head + pad);
-    }
-    q_wait_tail(q_head + n - Q_SIZE);
-    return q_buf + (q_head & (Q_SIZE - 1));
-}
-
-static void q_put(uint32_t type, uint32_t a, uint32_t b, const void *d,
-                  uint32_t n)
+static void q1_put(uint32_t type, uint32_t a, uint32_t b, const void *d,
+                   uint32_t n)
 {
     uint32_t size = (16u + n + 15u) & ~15u;
-    uint8_t *p = q_reserve(size);
+    uint32_t off = q1.head & (q1.size - 1);
+    if (off + size > q1.size) {
+        uint32_t pad = q1.size - off;
+        QHdr *h = (QHdr *)(void *)(q1.buf + off);
+        ee_wait(q1.head + pad - q1.size, 0);
+        h->type = R_PAD;
+        h->size = pad;
+        q1_publish(q1.head + pad);
+    }
+    ee_wait(q1.head + size - q1.size, 0);
+    uint8_t *p = q1.buf + (q1.head & (q1.size - 1));
     QHdr *h = (QHdr *)(void *)p;
     h->type = type;
     h->size = size;
@@ -250,52 +354,195 @@ static void q_put(uint32_t type, uint32_t a, uint32_t b, const void *d,
     h->b = b;
     if (n)
         memcpy(p + 16, d, n);
-    q_publish(q_head + size);
+    q1_publish(q1.head + size);
 }
+
+/* ---- q2 (VU thread -> GS stage) ---- */
+
+static void q2_publish(void)
+{
+    if (q2.head == q2_head)
+        return;
+    __atomic_store_n(&q2.head, q2_head, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&ee_waiting, __ATOMIC_SEQ_CST))
+        rt.gs_thread->event_signal(ev_done);
+}
+
+/* the VU thread waits for q2's tail to reach target */
+static void q2_wait_space(uint32_t target)
+{
+    if (reached(&q2, target))
+        return;
+    q2_publish();               /* the GS stage can only free what it sees */
+    uint64_t t0 = rt.clock ? rt.clock() : 0;
+    while (!reached(&q2, target)) {
+        __atomic_store_n(&vu_space_target, target, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&vu_space, 1, __ATOMIC_SEQ_CST);
+        if (!reached(&q2, target))
+            rt.gs_thread->event_wait(ev_space);
+        __atomic_store_n(&vu_space, 0, __ATOMIC_SEQ_CST);
+    }
+    if (rt.clock)
+        rt.prof_gs_idle += rt.clock() - t0;
+}
+
+/* room for a record of size bytes in q2: where to write it */
+static uint8_t *q2_reserve(uint32_t size)
+{
+    uint32_t off = q2_head & (q2.size - 1);
+    if (off + size > q2.size) {
+        uint32_t pad = q2.size - off;
+        QHdr *h = (QHdr *)(void *)(q2.buf + off);
+        q2_wait_space(q2_head + pad - q2.size);
+        h->type = R_PAD;
+        h->size = pad;
+        q2_head += pad;
+    }
+    q2_wait_space(q2_head + size - q2.size);
+    return q2.buf + (q2_head & (q2.size - 1));
+}
+
+static void q2_commit(uint32_t size)
+{
+    q2_head += size;
+    if (q2_head - q2.head >= Q2_BATCH)
+        q2_publish();
+}
+
+static void q2_put(uint32_t type, uint32_t a, uint32_t b, const void *d,
+                   uint32_t n)
+{
+    uint32_t size = (16u + n + 15u) & ~15u;
+    uint8_t *p = q2_reserve(size);
+    QHdr *h = (QHdr *)(void *)p;
+    h->type = type;
+    h->size = size;
+    h->a = a;
+    h->b = b;
+    if (n)
+        memcpy(p + 16, d, n);
+    q2_commit(size);
+}
+
+/* GIF data on the VU thread (VIF1 DIRECT): to the GS stage */
+static void gif_queue(int path, const uint8_t *p, uint32_t nqw)
+{
+    while (nqw) {
+        uint32_t k = nqw < Q_CHUNK / 16 ? nqw : Q_CHUNK / 16;
+        q2_put(R_GIF, (uint32_t)path, k, p, k * 16);
+        p += k * 16;
+        nqw -= k;
+    }
+}
+
+/* the length of the PATH1 packet at start, as gs_gif_kick will take it
+ * (its loop, without the registers) */
+static size_t kick_len(const uint8_t *mem, size_t start)
+{
+    for (size_t i = 0; i < 1024; i++) {
+        const uint8_t *q = mem + ((start + i) & 0x3ffu) * 16;
+        if (!p1s.active) {
+            uint64_t lo;
+            int nreg;
+            memcpy(&lo, q, 8);
+            p1s.nloop = (uint32_t)(lo & 0x7fff);
+            p1s.eop = (int)(lo >> 15) & 1;
+            p1s.flg = (int)(lo >> 58) & 3;
+            nreg = (int)(lo >> 60) & 15;
+            p1s.nreg = nreg ? nreg : 16;
+            p1s.reg = 0;
+            p1s.active = p1s.nloop > 0;
+        } else {
+            switch (p1s.flg) {
+            case 0:
+                if (++p1s.reg == p1s.nreg) { p1s.reg = 0; p1s.nloop--; }
+                break;
+            case 1:
+                for (int h = 0; h < 2 && p1s.nloop; h++)
+                    if (++p1s.reg == p1s.nreg) { p1s.reg = 0; p1s.nloop--; }
+                break;
+            default:
+                p1s.nloop--;
+                break;
+            }
+            if (p1s.nloop == 0)
+                p1s.active = 0;
+        }
+        if (!p1s.active && p1s.eop)
+            return i + 1;
+    }
+    return 1024;
+}
+
+/* XGKICK on the VU thread: the packet, copied out of VU1 memory */
+static void kick_queue(const VUState *vu, size_t start)
+{
+    uint32_t n = (uint32_t)kick_len(vu->mem.b, start);
+    uint32_t size = 16u + n * 16u, first = 1024u - (uint32_t)start;
+    uint8_t *p = q2_reserve(size);
+    QHdr *h = (QHdr *)(void *)p;
+    h->type = R_KICK;
+    h->size = size;
+    h->a = (uint32_t)start;
+    h->b = n;
+    if (first >= n) {
+        memcpy(p + 16, vu->mem.b + start * 16, n * 16u);
+    } else {
+        memcpy(p + 16, vu->mem.b + start * 16, first * 16u);
+        memcpy(p + 16 + first * 16u, vu->mem.b, (n - first) * 16u);
+    }
+    q2_commit(size);
+    rt_trace(RT_T_GS, "XGKICK %03x: %u qwords\n", (unsigned)start,
+             (unsigned)n);
+}
+
+/* ---- the VU thread ---- */
 
 static void gs_thread_main(void *arg)
 {
-    uint32_t tail = q_tail;
+    uint32_t tail = q1.tail;
     (void)arg;
     for (;;) {
-        if (__atomic_load_n(&q_head, __ATOMIC_ACQUIRE) == tail) {
-            __atomic_store_n(&gs_sleeping, 1, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&q_head, __ATOMIC_SEQ_CST) == tail) {
-                /* the GS thread's idle time: the clock only when it sleeps */
+        if (__atomic_load_n(&q1.head, __ATOMIC_ACQUIRE) == tail) {
+            q2_publish();
+            __atomic_store_n(&vu_sleeping, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&q1.head, __ATOMIC_SEQ_CST) == tail) {
+                /* the VU thread's idle time: the clock only when it sleeps */
                 uint64_t t0 = rt.clock ? rt.clock() : 0;
                 rt.gs_thread->event_wait(ev_work);
                 if (rt.clock)
                     rt.prof_gs_idle += rt.clock() - t0;
             }
-            __atomic_store_n(&gs_sleeping, 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&vu_sleeping, 0, __ATOMIC_SEQ_CST);
             continue;
         }
         const QHdr *h = (const QHdr *)(const void *)
-                        (q_buf + (tail & (Q_SIZE - 1)));
+                        (q1.buf + (tail & (q1.size - 1)));
         const uint8_t *d = (const uint8_t *)(h + 1);
         int quit = 0;
         switch (h->type) {
         case R_VIF1: vif_exec(&vif[1], d, h->b, h->a); break;
-        case R_GIF: gif_exec((int)h->a, d, h->b); break;
+        case R_VU1: vu_run(1, h->a); break;
         case R_PRIV: {
             uint64_t v;
             memcpy(&v, d, 8);
-            priv_exec(h->a, v);
-            break;
+            if (h->a == GS_CSR && (v & GS_CSR_RESET))
+                memset(&p1s, 0, sizeof p1s);    /* as the GS's paths */
         }
-        case R_VSYNC: vsync_exec(); break;
-        case R_VU1: vu_run(1, h->a); break;
-        case R_CALL: {
-            gs_call_fn fn;
-            memcpy(&fn, d, sizeof fn);
-            fn((void *)(uintptr_t)(d + 16));
+        /* fall through */
+        case R_GIF: case R_VSYNC: case R_CALL: {
+            /* on to the GS stage, as it is */
+            uint8_t *p = q2_reserve(h->size);
+            memcpy(p, h, h->size);
+            q2_commit(h->size);
             break;
         }
         case R_QUIT: quit = 1; break;
         default: break;
         }
+        q2_publish();
         tail += h->size;
-        __atomic_store_n(&q_tail, tail, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&q1.tail, tail, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&ee_waiting, __ATOMIC_SEQ_CST) &&
             (int32_t)(tail - __atomic_load_n(&ee_target, __ATOMIC_SEQ_CST))
                 >= 0)
@@ -310,7 +557,7 @@ void rt_gsvu_sync(void)
     if (!threaded)
         return;
     rt.gs_syncs++;
-    q_wait_tail(q_head);
+    ee_wait(q1.head, 1);
     uint32_t bits = __atomic_exchange_n(&pend_irq, 0, __ATOMIC_SEQ_CST);
     if (bits) {
         rt_trace(RT_T_GS, "GS irq %x\n", bits);
@@ -336,7 +583,7 @@ void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len)
     memcpy(buf, &fn, sizeof fn);
     if (len)
         memcpy(buf + 16, data, len);
-    q_put(R_CALL, 0, 0, buf, 16 + len);
+    q1_put(R_CALL, 0, 0, buf, 16 + len);
 }
 
 /* after queueing work that can raise SIGNAL or FINISH: with either
@@ -390,7 +637,7 @@ void rt_gif(int path, const uint8_t *p, uint32_t nqw)
     }
     while (nqw) {
         uint32_t k = nqw < Q_CHUNK / 16 ? nqw : Q_CHUNK / 16;
-        q_put(R_GIF, (uint32_t)path, k, p, k * 16);
+        q1_put(R_GIF, (uint32_t)path, k, p, k * 16);
         p += k * 16;
         nqw -= k;
     }
@@ -408,7 +655,7 @@ void rt_gs_priv_write(uint32_t off, uint64_t v)
         sh_priv[GS_IMR >> 4] = v & 0x7f00;
     else if (off != GS_CSR && off <= GS_SIGLBLID)
         sh_priv[off >> 4] = v;
-    q_put(R_PRIV, off, 0, &v, 8);
+    q1_put(R_PRIV, off, 0, &v, 8);
 }
 
 uint64_t rt_gs_priv_read(uint32_t off)
@@ -436,7 +683,7 @@ void rt_gs_vsync(void)
         vsync_exec();
         return;
     }
-    q_put(R_VSYNC, 0, 0, NULL, 0);
+    q1_put(R_VSYNC, 0, 0, NULL, 0);
     if (!(sh_priv[GS_IMR >> 4] & (1u << 11))) {
         rt_trace(RT_T_GS, "GS irq %x\n", GS_CSR_VSINT);
         rt_intc_raise(0);
@@ -945,10 +1192,12 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
                 mpg_data(v, d, k * 4, ee + i * 4);
             } else if (cmd == 0x50 || cmd == 0x51) {
                 /* whole qwords to PATH2 (DIRECT data is qword aligned) */
-                if (unit == 1)
-                    gif_exec(2, d, k / 4);
-                else
+                if (unit != 1)
                     rt_gif(2, d, k / 4);
+                else if (threaded)
+                    gif_queue(2, d, k / 4);     /* on the VU thread */
+                else
+                    gif_exec(2, d, k / 4);
             } else if ((cmd & 0x60) == 0x60) {
                 unpack_data(v, d, k * 4);
             } else if (cmd == 0x20) {
@@ -1030,7 +1279,7 @@ void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee)
     vif1_scan(p, nbytes);
     while (nbytes) {
         uint32_t k = nbytes < Q_CHUNK ? nbytes : Q_CHUNK;
-        q_put(R_VIF1, ee, k, p, k);
+        q1_put(R_VIF1, ee, k, p, k);
         p += k;
         ee += k;
         nbytes -= k;
@@ -1046,26 +1295,40 @@ void rt_vu1_start(uint32_t addr)
         vu_run(1, addr);
         return;
     }
-    q_put(R_VU1, addr, 0, NULL, 0);
+    q1_put(R_VU1, addr, 0, NULL, 0);
     irq_check();
 }
 
-/* threaded mode: the queue, the events, the GS thread; 0 if not possible */
+static int q_init(Queue *q, uint32_t size)
+{
+    if (!q->mem)
+        q->mem = malloc(size + 16);
+    if (!q->mem)
+        return 0;
+    q->buf = (uint8_t *)(((uintptr_t)q->mem + 15) & ~(uintptr_t)15);
+    q->size = size;
+    q->head = q->tail = 0;
+    return 1;
+}
+
+/* threaded mode: the queues, the events, the VU thread; 0 if not
+ * possible */
 static int gs_thread_start(void)
 {
     const Ps2rtThreadOps *th = rt.gs_thread;
-    if (!q_mem)
-        q_mem = malloc(Q_SIZE + 16);
-    if (!q_mem)
+    if (!q_init(&q1, Q1_SIZE) || !q_init(&q2, Q2_SIZE))
         return 0;
-    q_buf = (uint8_t *)(((uintptr_t)q_mem + 15) & ~(uintptr_t)15);
-    q_head = q_tail = 0;
-    gs_sleeping = ee_waiting = ee_target = pend_irq = 0;
+    q2_head = 0;
+    memset(&p1s, 0, sizeof p1s);
+    vu_sleeping = vu_space = vu_space_target = 0;
+    ee_waiting = ee_target = pend_irq = 0;
     if (!ev_work)
         ev_work = th->event_new();
     if (!ev_done)
         ev_done = th->event_new();
-    if (!ev_work || !ev_done)
+    if (!ev_space)
+        ev_space = th->event_new();
+    if (!ev_work || !ev_done || !ev_space)
         return 0;
     memset(sh_priv, 0, sizeof sh_priv);
     for (uint32_t off = 0; off <= GS_SIGLBLID; off += 0x10)
@@ -1118,8 +1381,8 @@ void rt_gsvu_init(void)
 void rt_gsvu_close(void)
 {
     if (threaded) {
-        q_put(R_QUIT, 0, 0, NULL, 0);
-        q_wait_tail(q_head);
+        q1_put(R_QUIT, 0, 0, NULL, 0);
+        ee_wait(q1.head, 1);
         rt.gs_thread->join();
         threaded = 0;
         vif[1].scanned = 0;

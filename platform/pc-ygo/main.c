@@ -161,7 +161,8 @@ static const Ps2rtThreadOps pc_threads = {
 /* ---- --profile ----------------------------------------------------------- */
 
 static uint32_t prof_every;
-static struct { uint64_t t, vu, gs, gsvu, snd, wait, idle; uint32_t vsync, steps; }
+static struct { uint64_t t, vu, gs, gsvu, snd, wait, idle, ee_idle;
+                uint32_t vsync, steps; }
     prof_last;
 
 static uint64_t clock_ns(void)
@@ -184,18 +185,20 @@ static void prof_report(void)
     double snd = (double)(rt.prof_snd - prof_last.snd);
     double k = 1e-6 / n;
     if (rt.gs_thread) {
-        /* EE thread: EE code and runtime, sound, waits for the GS side;
-         * GS thread: VU1 and GS work, idle otherwise */
+        /* main thread: EE code and runtime, sound, and in its waits the
+         * GS stage (GS work) or idle; VU thread: VU1 and the VIF1 parser,
+         * idle otherwise */
         double wait = (double)(rt.prof_wait - prof_last.wait);
+        double ee_idle = (double)(rt.prof_ee_idle - prof_last.ee_idle);
         double busy = wall - (double)(rt.prof_gs_idle - prof_last.idle);
         double ee = wall - wait - snd;
-        printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync; EE "
-               "thread: EE %.3f + SND %.3f + wait %.3f; GS thread: VU %.3f + "
-               "GS %.3f + VIF+other %.3f + idle %.3f\n", (unsigned)prof_last.vsync,
-               (unsigned)rt.vsync_count,
+        printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync; main "
+               "thread: EE %.3f + SND %.3f + GS %.3f + other wait %.3f + idle "
+               "%.3f; VU thread: VU %.3f + VIF+other %.3f + idle %.3f\n",
+               (unsigned)prof_last.vsync, (unsigned)rt.vsync_count,
                (unsigned)(rt.frame_steps - prof_last.steps), wall * k,
-               ee * k, snd * k, wait * k, vu * k, gs * k,
-               (busy - vu - gs) * k, (wall - busy) * k);
+               ee * k, snd * k, gs * k, (wait - ee_idle - gs) * k,
+               ee_idle * k, vu * k, (busy - vu) * k, (wall - busy) * k);
     } else {
         double ee = wall - vu - gs - snd;
         printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync = EE "
@@ -211,6 +214,7 @@ static void prof_report(void)
     prof_last.snd = rt.prof_snd;
     prof_last.wait = rt.prof_wait;
     prof_last.idle = rt.prof_gs_idle;
+    prof_last.ee_idle = rt.prof_ee_idle;
     prof_last.vsync = rt.vsync_count;
     prof_last.steps = rt.frame_steps;
 }
