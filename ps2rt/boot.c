@@ -215,6 +215,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.pad_read = cfg->pad_read;
     rt.pad_user = cfg->pad_user;
     rt.clock = cfg->clock;
+    rt.prof_detail = cfg->clock && cfg->prof_detail;
     rt.gs_thread = cfg->gs_thread;
     if (!rt.ram || !rt.spr || !rt.iop_ram) {
         rt_log("out of memory\n");

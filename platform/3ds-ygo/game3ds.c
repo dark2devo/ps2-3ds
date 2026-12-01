@@ -156,7 +156,7 @@ static const Ps2rtThreadOps s_threads = {
 /* the once-a-second report */
 typedef struct Snap {
     uint64_t tick, vu, gs, gs_in_vu, readback, present, snd, gpu_wait, draws;
-    uint64_t wait, busy;
+    uint64_t wait, idle;
     uint32_t vsync, steps, flips;
     unsigned presents;
 } Snap;
@@ -405,7 +405,7 @@ static void snap(Snap *s)
     s->present = s_t_present;
     s->snd = rt.prof_snd + s_t_sink;
     s->wait = rt.prof_wait;
-    s->busy = rt.prof_gs_busy;
+    s->idle = rt.prof_gs_idle;
     s->vsync = rt.vsync_count;
     s->steps = rt.frame_steps;
     s->flips = rt.flips;
@@ -439,7 +439,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
          * for the GS thread) and the GS thread (VU1, GS, present, the VIF1
          * parser and the rest of its work, idle) */
         double wait = (double)(b->wait - a->wait);
-        double busy = (double)(b->busy - a->busy);
+        double busy = wall - (double)(b->idle - a->idle);
         ee = wall - wait - snd;
         printf("speed %s: %.2f s wall, vsyncs %u (%.2f/s, %.1f%% of 59.94), "
                "frame steps %u, flips %u, presents %u; EE thread: EE+runtime "
@@ -581,7 +581,9 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         printf("input script: %s\n", INPUT_SCRIPT);
     }
     /* sdmc:/ygocmc_config.txt: "gs=sw" (software GS), "vsyncs=N" (stop
-     * after N vsyncs), "shots=V1,V2,..." (screenshots at those vsyncs) */
+     * after N vsyncs), "shots=V1,V2,..." (screenshots at those vsyncs),
+     * "prof=1" (the VU/GS split in the speed lines: two clock reads per VU
+     * program, GIF transfer and XGKICK, which cost a few per cent) */
     int want_hw = 1, want_threads = 1;
     FILE *cf = fopen(CONFIG_FILE, "r");
     if (cf) {
@@ -591,6 +593,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_hw = 0;
             else if (!strncmp(line, "threads=", 8))
                 want_threads = atoi(line + 8) == 2 ? 2 : 1;
+            else if (!strncmp(line, "prof=1", 6))
+                cfg.prof_detail = 1;
             else if (!strncmp(line, "vsyncs=", 7))
                 cfg.max_vsyncs = strtoull(line + 7, NULL, 10);
             else if (!strncmp(line, "shots=", 6)) {
@@ -606,9 +610,9 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
             }
         }
         fclose(cf);
-        printf("config: %s: GS %s, threads %d, vsyncs %llu, %d shots\n",
-               CONFIG_FILE, want_hw ? "hw" : "sw", want_threads,
-               (unsigned long long)cfg.max_vsyncs, s_nshots);
+        printf("config: %s: GS %s, threads %d, vsyncs %llu, %d shots, "
+               "prof %d\n", CONFIG_FILE, want_hw ? "hw" : "sw", want_threads,
+               (unsigned long long)cfg.max_vsyncs, s_nshots, cfg.prof_detail);
     }
     hidScanInput();
     if (hidKeysHeld() & KEY_R)

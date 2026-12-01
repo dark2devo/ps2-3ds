@@ -163,10 +163,12 @@ typedef struct Rt {
     void   (*pad_read)(uint16_t *buttons, uint8_t sticks[4], void *user);
     void    *pad_user;
 
-    /* host time split, with Ps2rtConfig.clock (else all zero): VU programs
+    /* host time split, with Ps2rtConfig.clock (else all zero). Only with
+     * prof_detail (Ps2rtConfig.prof_detail and a clock): VU programs
      * (including the GS work of their XGKICKs), all GS work (GIF paths,
      * XGKICK), and the part of the GS work done inside VU programs */
     uint64_t (*clock)(void);
+    int      prof_detail;
     uint64_t prof_vu, prof_gs, prof_gs_in_vu;
     uint64_t prof_snd;              /* the SPU2 mixer (sound.c) */
     int      prof_in_vu;
@@ -174,10 +176,11 @@ typedef struct Rt {
     /* threaded GS side (Ps2rtConfig.gs_thread, NULL: serial). prof_vu,
      * prof_gs and prof_gs_in_vu are then the GS thread's (VU0 programs
      * count as EE time); prof_wait is the EE thread's time blocked on it,
-     * gs_syncs the waits for it to finish everything queued */
+     * prof_gs_idle the GS thread's time waiting for work, gs_syncs the
+     * waits for it to finish everything queued */
     const struct Ps2rtThreadOps *gs_thread;
     uint64_t prof_wait;
-    uint64_t prof_gs_busy;          /* the GS thread's time on records */
+    uint64_t prof_gs_idle;
     uint32_t gs_syncs;
 } Rt;
 

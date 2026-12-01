@@ -219,6 +219,54 @@ campaign script (the `gs.gsdump` differs only in where long GIF records
 are split, 64 KB). Its timing says nothing about the 3DS: the software GS
 is 97 % of the PC's time, so the GS thread is the whole frame.
 
+## Making the GS thread cheaper
+
+Same SD card, input and Azahar settings as above (START at vsync 1500,
+100 % clock), vsync/s from the speed lines (`run` lines interpolated at
+the window's ends). The speed runs have no `prof=1` (see below); the
+per-core split comes from a second run with `prof=1`, which costs about
+1 %.
+
+| step | commit | serial: title / menu | threads=2: title / menu |
+|---|---|---|---|
+| before (13d1ee1) | | 16.18 / 16.19 | 18.10 / 18.12 |
+| 1. VIF1 UNPACK streamed and specialised, no busy-time clock per record | (this) | 19.41 / 19.45 | 22.52 / 22.60 |
+
+Where the time goes with `threads=2` (% of emulated wall time per core,
+title; the menu is within 1 point):
+
+| step | EE thread: EE + runtime | sound | wait | GS thread: VU1 | GS front end + citro3d | VIF1 parser, queue, rest | present | idle |
+|---|---|---|---|---|---|---|---|---|
+| before | 12.4 | 3.8 | 83.8 | 36.6 | 35.7 | 22.5 | 0.4 | 4.8 |
+| 1 | 16.7 | 4.9 | 78.4 | 47.6 | 39.4 | 7.1 | 0.5 | 5.4 |
+
+**Step 1.** At the title the game UNPACKs ~13 000 vectors a vsync, almost
+all V3-32 (unmasked, or masked `0x40404040`: w from the row register),
+V2-32 masked `0xf0f0f0f0` (z, w kept), V4-8 and V4-32, STMOD 0, WL = CL.
+The old `do_unpack` copied each command's data into a staging buffer and
+then, per vector, divided by WL (twice: no divide instruction on the
+ARM11), switched on the element size per lane and on the mask per lane:
+~270 ARM11 cycles a vector. Now the data is decoded straight from the
+chunk as it arrives (only a vector split between two chunks is carried),
+by one loop per format (32/16/8-bit, signed/unsigned, V4-5), with plain
+stores or, under a mask, per-row select masks computed once per command;
+STMOD 1/2 and filling writes (WL > CL) keep the per-lane rules. The VIF1
+share of the GS thread fell from 22.5 % to 7.1 %.
+
+The time split no longer reads `svcGetSystemTick` (an SVC) twice per
+queue record, GIF transfer, XGKICK and VU program: the GS thread's busy
+time is now the wall time minus the time it sleeps for work (read only
+when it sleeps), and the VU/GS split is behind `prof=1` in
+`sdmc:/ygocmc_config.txt` (`Ps2rtConfig.prof_detail`; `ygo_pc --profile`
+turns it on). Without it the speed line shows VU and GS as 0 and their
+time under "EE+runtime" (serial) or "VIF+other" (GS thread).
+
+Exactness: the PC runner's frames and `index.txt` over 2000 vsyncs of the
+title/menu script and 3000 of `campaign.txt` are byte-identical to the
+previous build, serial and `--threads 2`; the Azahar screenshots at
+vsyncs 1400 and 1900 are byte-identical to the previous build's, in both
+thread modes.
+
 ## What is left, and the next steps
 
 At the title and menu, serial, the ARM11 time is split three ways: VU1

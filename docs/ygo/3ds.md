@@ -78,7 +78,10 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   results (the screenshots are byte-identical). GPU GS only. Default:
   `threads=1`, serial, until it has been tried on hardware. The speed line
   then shows both cores: EE thread (EE+runtime, sound, wait) and GS thread
-  (VU, GS, present, VIF+other, idle).
+  (VU, GS, present, VIF+other, idle). The VU and GS columns need `prof=1`
+  in the config file (two `svcGetSystemTick` per VU program, GIF transfer
+  and XGKICK, ~1 % slower); without it they read 0 and their time is in
+  EE+runtime (serial) or VIF+other (GS thread).
 * **Display (software GS)**: once per game frame (the first DISPFB flip after a frame
   step) `gs_readback_display_scaled` samples the displayed picture at
   320x240 (4:3, pillarboxed) and the host writes it into the top screen's

@@ -38,8 +38,11 @@ typedef struct Ps2rtConfig {
     void      (*pad_read)(uint16_t *buttons, uint8_t sticks[4], void *user);
     void       *pad_user;
     /* a monotonic host clock (any unit), or NULL: with it the runtime adds
-     * up the host time of VU programs and GS work (rt.prof_*) */
+     * up the time of the SPU2 mixer and, threaded, of the waits on either
+     * side (rt.prof_*); with prof_detail also of VU programs and GS work
+     * (two clock reads per VU program, GIF transfer and XGKICK) */
     uint64_t  (*clock)(void);
+    int         prof_detail;
     /* NULL: everything on the calling thread (serial, the default). Else
      * VIF1, VU1, the GIF and the GS model run on a second thread fed
      * through a queue; the EE waits for it only where it could see the
