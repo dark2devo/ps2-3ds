@@ -75,13 +75,19 @@ def set_vi(r, expr):
 # upper: (compute, commit)
 # ---------------------------------------------------------------------------
 
-def emit_upper(u):
+def emit_upper(u, fast=False, live=True):
+    """fast: host float32 for the arithmetic whose flags no read can see
+    (live = False), and nothing at all for such ops writing only vf00."""
     op = u.op
     if op == "nop":
         return [], []
     if op == "clip":
+        if not live:
+            return [], []
         return ["vu_clpush(vu, cyc, vu_clipbits(%s, %s, %s, %s));" % (
             vf(u.fs, 0), vf(u.fs, 1), vf(u.fs, 2), vf(u.ft, 3))], []
+    if fast and not (u.sets_mac() and live):
+        return emit_upper_fast(u)
     comp, commit = [], []
     if op in ("itof", "ftoi", "abs"):
         for k in lanes(u.dest):
@@ -145,6 +151,143 @@ def emit_upper(u):
     return comp, commit
 
 
+def emit_upper_fast(u):
+    """An upper op without flags: float32 helpers; a result nothing can
+    read (vf00) is not computed."""
+    op = u.op
+    comp, commit = [], []
+    if op in ("opmula", "opmsub"):
+        if op == "opmsub" and not u.fd:
+            return [], []
+        for k, (a, b) in zip((0, 1, 2), ((1, 2), (2, 0), (0, 1))):
+            if op == "opmula":
+                e = "vu_xmul(%s, %s)" % (vf(u.fs, a), vf(u.ft, b))
+                commit.append("vu->acc.u[%d] = r%d;" % (k, k))
+            else:
+                e = "vu_xmsub(vu->acc.u[%d], %s, %s)" % (
+                    k, vf(u.fs, a), vf(u.ft, b))
+                commit.append("%s = r%d;" % (vf(u.fd, k), k))
+            comp.append("uint32_t r%d = %s;" % (k, e))
+        return comp, commit
+    ls = lanes(u.dest)
+    if op in ("itof", "ftoi", "abs"):
+        tgt = u.ft
+    elif u.acc:
+        tgt = "acc"
+    else:
+        tgt = u.fd
+    if not ls or not tgt:
+        return [], []
+    if u.src == "q":
+        comp.append("vu_syncq(vu, cyc);")
+    for k in ls:
+        a = vf(u.fs, k)
+        if op in ("itof", "ftoi", "abs"):
+            e = ("%s & 0x7fffffffu" % a if op == "abs" else
+                 "vu_%s(%s, %d)" % (op, a, u.n))
+        else:
+            b = {"bc": lambda: vf(u.ft, u.bc), "ft": lambda: vf(u.ft, k),
+                 "i": lambda: "vu->i", "q": lambda: "vu->q"}[u.src]()
+            if op in ("madd", "msub"):
+                e = "vu_x%s(vu->acc.u[%d], %s, %s)" % (op, k, a, b)
+            elif op in ("max", "mini"):
+                e = "%s(%s, %s)" % ({"max": "vu_fmax",
+                                     "mini": "vu_fmin"}[op], a, b)
+            else:
+                e = "vu_x%s(%s, %s)" % (op, a, b)
+        comp.append("uint32_t r%d = %s;" % (k, e))
+        commit.append("%s = r%d;" % ("vu->acc.u[%d]" % k if tgt == "acc"
+                                     else vf(tgt, k), k))
+    return comp, commit
+
+
+# ---------------------------------------------------------------------------
+# flag liveness (fast mode)
+# ---------------------------------------------------------------------------
+#
+# A MAC/status or clip result lands 4 cycles after its op; a flag read sees
+# the newest landed one (MAC/status) or the newest few (clip: a 24-bit
+# shift register of 6-bit results, a read of mask m needs the newest
+# depth(m)). A write is dead on a path once enough later writes have
+# landed before every read on it: a later write at least 4 *pairs* before
+# the read has landed whatever the stalls (cycles >= pairs); one closer may
+# not have, and counts as pending. Leaving the block (jr, E-bit, falling
+# off) reads nothing: no module entry reads a MAC/status flag before
+# writing it, which generate() checks. The clip flag is: TRANS_MVPN's
+# `fcget` of a strip's first vertex reads the previous program's last clip
+# result, so every CLIP is kept (one per vertex, cheap integer work).
+
+FL_READ = ("fmeq", "fmand", "fmor", "fsset", "fseq", "fsand", "fsor")
+CL_READ = ("fcset", "fceq", "fcand", "fcor", "fcget")
+
+
+def flag_writer(ins, kind):
+    u = ins.upper
+    if kind == "fl":
+        return u.sets_mac() and (bool(lanes(u.dest)) or
+                                 u.op in ("opmula", "opmsub"))
+    return u.op == "clip"
+
+
+def flag_depth(ins, kind):
+    """How many of the newest results a read uses (0: not a read)."""
+    if ins.ibit:
+        return 0
+    l = ins.lower
+    if kind == "fl":
+        if l.op not in FL_READ:
+            return 0
+        if l.op == "fsand" and not l.imm & 0x3cf:
+            return 0                # D/I bits only: Q's, not the FMAC's
+        return 1
+    if l.op not in CL_READ:
+        return 0
+    if l.op in ("fcset", "fceq"):
+        return 4
+    m = (~l.imm & 0xffffff) if l.op == "fcor" else \
+        (0xfff if l.op == "fcget" else l.imm)
+    return (m.bit_length() + 5) // 6
+
+
+def flag_reach(code, lo, hi, starts, kind):
+    """From the (pair, landed, pending) states in starts: can a flag read
+    see a result from before them?"""
+    stack, seen = list(starts), set()
+    while stack:
+        st = stack.pop()
+        if st in seen:
+            continue
+        seen.add(st)
+        q, done, pend = st
+        ins = code[q]
+        d = flag_depth(ins, kind)
+        if d and done < d:
+            return True
+        if flag_writer(ins, kind):
+            pend = pend + (0,)
+        pend = tuple(x + 1 for x in pend)
+        done += sum(1 for x in pend if x >= 4)
+        pend = tuple(x for x in pend if x < 4)
+        if done >= (1 if kind == "fl" else 4):
+            continue
+        stack += [(s, done, pend) for s in V.successors(code, lo, hi, q)]
+    return False
+
+
+def live_writes(code, lo, hi):
+    """{pc: can a read see its flags} for every flag-writing pair."""
+    out = {}
+    for pc in range(lo, hi, 8):
+        ins = code[pc]
+        for kind in ("fl",):
+            if flag_writer(ins, kind):
+                out[pc] = flag_reach(
+                    code, lo, hi,
+                    [(s, 0, ()) for s in V.successors(code, lo, hi, pc)],
+                    kind)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # lower: code (branches return their decision in bt / jt)
 # ---------------------------------------------------------------------------
@@ -157,7 +300,7 @@ def emit_stall(l):
     return []
 
 
-def emit_lower(l, rel):
+def emit_lower(l, rel, fast=False):
     """rel: the pair's offset inside the block (for bal/jalr links)."""
     op = l.op
     out = []
@@ -244,12 +387,15 @@ def emit_lower(l, rel):
             out += ["%s = vu->p;" % vf(l.ft, k) for k in lanes(l.dest)]
         return out
     if op in Q_LAT:
+        x = "x" if fast else ""
         if op == "div":
-            e = "vu_div(%s, %s, &st)" % (vf(l.fs, l.fsf), vf(l.ft, l.ftf))
+            e = "vu_%sdiv(%s, %s, &st)" % (x, vf(l.fs, l.fsf),
+                                           vf(l.ft, l.ftf))
         elif op == "sqrt":
-            e = "vu_sqrt(%s, &st)" % vf(l.ft, l.ftf)
+            e = "vu_%ssqrt(%s, &st)" % (x, vf(l.ft, l.ftf))
         else:
-            e = "vu_rsqrt(%s, %s, &st)" % (vf(l.fs, l.fsf), vf(l.ft, l.ftf))
+            e = "vu_%srsqrt(%s, %s, &st)" % (x, vf(l.fs, l.fsf),
+                                             vf(l.ft, l.ftf))
         return ["uint32_t st, v = %s;" % e,
                 "vu_setq(vu, cyc, %d, v, st);" % Q_LAT[op]]
     if op in P_LAT:
@@ -310,12 +456,12 @@ def emit_lower(l, rel):
     raise NotImplementedError(op)
 
 
-def emit_pair(ins, rel, ind="    "):
+def emit_pair(ins, rel, ind="    ", fast=False, live=True):
     """C for one pair: stall, upper compute, lower, upper commit, cyc++."""
     lines = ["/* %s */" % ins.text().replace("*/", "* /")]
     body = emit_stall(ins.lower)
-    comp, commit = emit_upper(ins.upper)
-    low = [] if ins.ibit else emit_lower(ins.lower, rel)
+    comp, commit = emit_upper(ins.upper, fast, live)
+    low = [] if ins.ibit else emit_lower(ins.lower, rel, fast)
     if ins.ibit:
         low = ["vu->i = 0x%08xu;" % ins.lo]
     inner = comp + (["{"] + ["    " + x for x in low] + ["}"] if low else [])
@@ -333,8 +479,13 @@ def cname(s):
     return "".join(c if c.isalnum() else "_" for c in s)
 
 
-def emit_block(lib, code, lo, hi, names):
+def emit_block(lib, code, lo, hi, names, fast=False):
     ents = sorted(V.block_entries(lib, code, lo, hi))
+    lw = live_writes(code, lo, hi) if fast else {}
+
+    def pair(i, rel):
+        return emit_pair(i, rel, fast=fast, live=lw.get(i.pc, True))
+
     labels = set(ents)
     for pc in range(lo, hi, 8):
         t = code[pc].lower.target
@@ -371,7 +522,7 @@ def emit_block(lib, code, lo, hi, names):
         ins = code[pc]
         if pc in labels:
             o.append("L_%05x:" % pc)
-        o += emit_pair(ins, pc - lo)
+        o += pair(ins, pc - lo)
         l = ins.lower
         if ins.ebit or (not ins.ibit and l.op in V.BRANCHES):
             if pc + 8 >= hi:
@@ -379,7 +530,7 @@ def emit_block(lib, code, lo, hi, names):
             ds = code[pc + 8]
             if ds.ebit or (not ds.ibit and ds.lower.op in V.BRANCHES):
                 raise SystemExit("branch/E-bit in a delay slot at %05x" % pc)
-            o += emit_pair(ds, pc + 8 - lo)
+            o += pair(ds, pc + 8 - lo)
             if ins.ebit:
                 if l.op in V.BRANCHES and not ins.ibit:
                     raise SystemExit("E-bit on a branch at %05x" % pc)
@@ -411,7 +562,7 @@ def emit_block(lib, code, lo, hi, names):
                              % (pc + 16 - lo, exit_))
                     o.append("    return VU_RET_JUMP;")
                 o.append("L_%05x:" % (pc + 8))
-                o += emit_pair(ds, pc + 8 - lo)
+                o += pair(ds, pc + 8 - lo)
                 if pc + 16 >= hi:
                     o.append("    vu->tpc = (base + %du) & vu->micro_mask; %s"
                              % (pc + 16 - lo, exit_))
@@ -434,13 +585,20 @@ PROLOGUE = ["/* Generated by ps2recomp/vu/vurecomp.py from SLUS_209.40's VU",
             ""]
 
 
-def generate(lib, code):
+def generate(lib, code, fast=False):
     """{file name: source}: one file per block (so they compile in
     parallel) and vu_modules.c with the tables and the module wrappers."""
     files = {}
     fns = []
+    if fast:
+        for lo, hi, _names in lib.blocks:
+            for e in V.block_entries(lib, code, lo, hi):
+                for kind in ("fl",):
+                    if flag_reach(code, lo, hi, [(e, 0, ())], kind):
+                        raise SystemExit("--fast: entry %05x reads a %s "
+                                         "flag set before it" % (e, kind))
     for lo, hi, names in lib.blocks:
-        fn, body = emit_block(lib, code, lo, hi, names)
+        fn, body = emit_block(lib, code, lo, hi, names, fast)
         fns.append((lo, hi, fn, names[0]))
         files["%s.c" % fn] = "\n".join(PROLOGUE + body)
     o = list(PROLOGUE)
@@ -497,11 +655,14 @@ def header(lib):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", "--outdir", default=OUTDIR)
+    ap.add_argument("--fast", action="store_true",
+                    help="float32 arithmetic, flags only where a read can "
+                    "see them (default: the exact PS2 float model)")
     a = ap.parse_args()
     lib = V.Library()
     code = V.decode_all(lib)
     os.makedirs(a.outdir, exist_ok=True)
-    files = generate(lib, code)
+    files = generate(lib, code, a.fast)
     n = 0
     for name, src in files.items():
         path = os.path.join(a.outdir, name)

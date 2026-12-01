@@ -2,14 +2,27 @@
 #
 #   make -C platform/pc-ygo -j16          # regenerate the C if needed, build
 #   make -C platform/pc-ygo recomp        # force the ps2recomp run
+#   make -C platform/pc-ygo -j16 VU_EXACT=1   # -> ygo_pc_exact, exact VU floats
 #
 # Generated C (derived from the game: never commit it): the EE code in
-# build-ygo/recomp, the VU microcode in build-ygo/vu. Objects and the binary
+# build-ygo/recomp, the VU microcode in build-ygo/vu-fast (vu with
+# VU_EXACT=1). Objects and the binary
 # go to build-ygo/pc.
 
 ROOT    := $(abspath ../..)
 GEN     := $(ROOT)/build-ygo/recomp
-VUGEN   := $(ROOT)/build-ygo/vu
+# VU microcode: the fast mode by default (host float32, MAC/status flags
+# only where a read can see them; docs/ygo/vu-microcode.md); VU_EXACT=1
+# for the exact PS2 float model, the reference
+VU_EXACT ?= 0
+ifeq ($(VU_EXACT),1)
+VUDIR   := vu
+VUARGS  :=
+else
+VUDIR   := vu-fast
+VUARGS  := --fast
+endif
+VUGEN   := $(ROOT)/build-ygo/$(VUDIR)
 OUT     := $(ROOT)/build-ygo/pc
 CC      ?= gcc
 OPT     ?= -O1
@@ -19,7 +32,8 @@ CFLAGS  := $(OPT) -g -std=gnu99 -Wall -Wextra -Wno-unused-parameter -DVU_PROFILE
            -Wno-format-truncation $(INC)
 GENFLAGS := $(OPT) -std=gnu99 -w -fno-strict-aliasing \
            -I$(ROOT)/ps2recomp/include -I$(GEN) -include $(ROOT)/ps2rt/rt_hook.h
-VUFLAGS := $(OPT) -std=gnu99 -w -I$(ROOT)/ps2recomp/vu -I$(VUGEN)
+VUFLAGS := $(OPT) -std=gnu99 -w -fno-math-errno -ffp-contract=off \
+           -I$(ROOT)/ps2recomp/vu -I$(VUGEN)
 HLE     := $(ROOT)/ps2rt/hle_funcs.txt
 ENTRIES := $(ROOT)/ps2rt/entries.txt
 ARGS    := $(ROOT)/ps2rt/recomp.args
@@ -35,23 +49,25 @@ GEN_SRC  = $(addprefix $(GEN)/,$(shell cat $(GEN_STAMP) 2>/dev/null))
 GEN_OBJ  = $(patsubst $(GEN)/%.c,$(OUT)/gen/%.o,$(GEN_SRC))
 VU_STAMP := $(VUGEN)/vu_modules.c
 VU_SRC   = $(wildcard $(VUGEN)/vu_blk_*.c) $(VU_STAMP)
-VU_OBJ   = $(patsubst $(VUGEN)/%.c,$(OUT)/vu/%.o,$(VU_SRC))
+VU_OBJ   = $(patsubst $(VUGEN)/%.c,$(OUT)/$(VUDIR)/%.o,$(VU_SRC))
 
-all: $(OUT)/ygo_pc
+BIN     := $(OUT)/ygo_pc$(if $(filter 1,$(VU_EXACT)),_exact)
+
+all: $(BIN)
 
 $(GEN_STAMP): $(HLE) $(ENTRIES) $(ARGS) $(wildcard $(ROOT)/ps2recomp/*.py)
 	python3 -I $(ROOT)/ps2recomp/ps2recomp.py --hle $(HLE) \
 	    --entries $(ENTRIES) $(shell grep -v '^#' $(ARGS)) -o $(GEN)
 
 $(VU_STAMP): $(ROOT)/ps2recomp/vu/vurecomp.py
-	python3 -I $(ROOT)/ps2recomp/vu/vurecomp.py -o $(VUGEN)
+	python3 -I $(ROOT)/ps2recomp/vu/vurecomp.py $(VUARGS) -o $(VUGEN)
 
 recomp:
 	rm -f $(GEN_STAMP)
 	$(MAKE) $(GEN_STAMP)
 
 # the generated sources are known only after the generators ran
-$(OUT)/ygo_pc: $(GEN_STAMP) $(VU_STAMP) $(RT_OBJ)
+$(BIN): $(GEN_STAMP) $(VU_STAMP) $(RT_OBJ)
 	$(MAKE) gen-objs
 	$(CC) -o $@ $(RT_OBJ) $(GEN_OBJ) $(VU_OBJ) -lm
 
@@ -62,7 +78,7 @@ $(OUT)/gen/%.o: $(GEN)/%.c $(ROOT)/ps2recomp/include/ee_ops.h \
 	@mkdir -p $(dir $@)
 	$(CC) $(GENFLAGS) -c $< -o $@
 
-$(OUT)/vu/%.o: $(VUGEN)/%.c $(ROOT)/ps2recomp/vu/vu_state.h \
+$(OUT)/$(VUDIR)/%.o: $(VUGEN)/%.c $(ROOT)/ps2recomp/vu/vu_state.h \
                $(ROOT)/ps2recomp/vu/vu_float.h
 	@mkdir -p $(dir $@)
 	$(CC) $(VUFLAGS) -c $< -o $@

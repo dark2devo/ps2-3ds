@@ -369,6 +369,110 @@ VU_INLINE void vu_setp(VUState *vu, uint32_t t, int lat, uint32_t v)
     vu->p_busy = 1;
 }
 
+/* ---- fast mode (vurecomp.py --fast): host float32 ------------------------
+ *
+ * The host's single-precision unit, run in round-toward-zero (the PC
+ * runner and the 3DS set it for the EE FPU), computes the model's add, mul,
+ * div and sqrt for operands and results of exponent 1..254: the exact
+ * result rounded toward zero to 24 bits. What is left to fix up is the
+ * PS2's lack of Inf/NaN/denormals: a result of exponent 255 (an exponent-255
+ * operand -- a PS2 number, a host Inf or NaN -- or an overflow) is recomputed
+ * by the exact model, a result of exponent 0 becomes a signed zero.
+ * Differences from the exact mode: denormal operands (the PS2 reads them as
+ * zero; the host as tiny numbers, unless it flushes them as the 3DS does),
+ * and products of 2^128 or more without an exponent-255 operand (the host
+ * stops at FLT_MAX). No MAC/status flags: the recompiler uses the exact
+ * functions where a flag read can see the result.
+ */
+VU_INLINE float vu_bf(uint32_t b)
+{
+    float f;
+    memcpy(&f, &b, 4);
+    return f;
+}
+VU_INLINE uint32_t vu_fb(float f)
+{
+    uint32_t b;
+    memcpy(&b, &f, 4);
+    return b;
+}
+
+#if defined(__GNUC__)
+#  define VU_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#  define VU_UNLIKELY(x) (x)
+#endif
+
+/* exponent 0 -> signed zero */
+VU_INLINE uint32_t vu_xz(uint32_t r)
+{
+    return (r & 0x7f800000u) ? r : (r & 0x80000000u);
+}
+
+VU_INLINE uint32_t vu_xadd(uint32_t a, uint32_t b)
+{
+    uint32_t r = vu_fb(vu_bf(a) + vu_bf(b));
+    if (VU_UNLIKELY((r & 0x7f800000u) == 0x7f800000u)) {
+        unsigned f;
+        return vu_fadd(a, b, &f);
+    }
+    return vu_xz(r);
+}
+VU_INLINE uint32_t vu_xsub(uint32_t a, uint32_t b)
+{
+    return vu_xadd(a, b ^ 0x80000000u);
+}
+VU_INLINE uint32_t vu_xmul(uint32_t a, uint32_t b)
+{
+    uint32_t r = vu_fb(vu_bf(a) * vu_bf(b));
+    if (VU_UNLIKELY((r & 0x7f800000u) == 0x7f800000u)) {
+        unsigned f;
+        return vu_fmul(a, b, &f);
+    }
+    return vu_xz(r);
+}
+VU_INLINE uint32_t vu_xmadd(uint32_t acc, uint32_t a, uint32_t b)
+{
+    return vu_xadd(acc, vu_xmul(a, b));
+}
+VU_INLINE uint32_t vu_xmsub(uint32_t acc, uint32_t a, uint32_t b)
+{
+    return vu_xsub(acc, vu_xmul(a, b));
+}
+
+/* exponent 1..254 */
+#define VU_XNORMAL(b) ((uint32_t)(((b) >> 23 & 0xffu) - 1u) < 254u)
+
+VU_INLINE uint32_t vu_xdiv(uint32_t a, uint32_t b, uint32_t *st)
+{
+    uint32_t r;
+    if (VU_UNLIKELY(!VU_XNORMAL(a) || !VU_XNORMAL(b)))
+        return vu_div(a, b, st);
+    r = vu_fb(vu_bf(a) / vu_bf(b));
+    if (VU_UNLIKELY((r & 0x7f800000u) == 0x7f800000u))
+        return vu_div(a, b, st);
+    *st = 0;
+    return vu_xz(r);
+}
+VU_INLINE uint32_t vu_xsqrt(uint32_t b, uint32_t *st)
+{
+    if (VU_UNLIKELY(!VU_XNORMAL(b)))
+        return vu_sqrt(b, st);
+    *st = (b >> 31) ? 0x10u : 0u;
+    return vu_fb(sqrtf(vu_bf(b & 0x7fffffffu)));
+}
+VU_INLINE uint32_t vu_xrsqrt(uint32_t a, uint32_t b, uint32_t *st)
+{
+    uint32_t r;
+    if (VU_UNLIKELY(!VU_XNORMAL(a) || !VU_XNORMAL(b)))
+        return vu_rsqrt(a, b, st);
+    r = vu_fb(vu_bf(a) / sqrtf(vu_bf(b & 0x7fffffffu)));
+    if (VU_UNLIKELY((r & 0x7f800000u) == 0x7f800000u))
+        return vu_rsqrt(a, b, st);
+    *st = (b >> 31) ? 0x10u : 0u;
+    return vu_xz(r);
+}
+
 /* data memory: word index of lane x of qword a */
 #define VU_QW(vu, a) (((((uint32_t)(a)) << 4) & (vu)->data_mask) >> 2)
 

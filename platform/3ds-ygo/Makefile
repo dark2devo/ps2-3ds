@@ -20,7 +20,18 @@ endif
 
 ROOT    := $(abspath ../..)
 GEN     := $(ROOT)/build-ygo/recomp
-VUGEN   := $(ROOT)/build-ygo/vu
+# VU microcode: the fast mode by default (host float32, MAC/status flags
+# only where a read can see them; docs/ygo/vu-microcode.md); VU_EXACT=1
+# for the exact PS2 float model, the reference
+VU_EXACT ?= 0
+ifeq ($(VU_EXACT),1)
+VUDIR   := vu
+VUARGS  :=
+else
+VUDIR   := vu-fast
+VUARGS  := --fast
+endif
+VUGEN   := $(ROOT)/build-ygo/$(VUDIR)
 OUT     := $(ROOT)/build-ygo/3ds
 LIB     := $(OUT)/libygo.a
 
@@ -39,7 +50,8 @@ CFLAGS  := $(ARCH) $(OPT) -g -std=gnu99 -Wall -Wno-unused-parameter \
            -Wno-format-truncation -ffunction-sections -D__3DS__ $(INC)
 GENFLAGS := $(ARCH) $(GENOPT) -std=gnu99 -w -fno-strict-aliasing \
            -I$(ROOT)/ps2recomp/include -I$(GEN) -include $(ROOT)/ps2rt/rt_hook.h
-VUFLAGS := $(ARCH) $(VUOPT) -std=gnu99 -w -I$(ROOT)/ps2recomp/vu -I$(VUGEN)
+VUFLAGS := $(ARCH) $(VUOPT) -std=gnu99 -w -fno-math-errno -ffp-contract=off \
+           -I$(ROOT)/ps2recomp/vu -I$(VUGEN)
 HLE     := $(ROOT)/ps2rt/hle_funcs.txt
 ENTRIES := $(ROOT)/ps2rt/entries.txt
 ARGS    := $(ROOT)/ps2rt/recomp.args
@@ -57,7 +69,7 @@ GEN_SRC  = $(addprefix $(GEN)/,$(shell cat $(GEN_STAMP) 2>/dev/null))
 GEN_OBJ  = $(patsubst $(GEN)/%.c,$(OUT)/gen/%.o,$(GEN_SRC))
 VU_STAMP := $(VUGEN)/vu_modules.c
 VU_SRC   = $(wildcard $(VUGEN)/vu_blk_*.c) $(VU_STAMP)
-VU_OBJ   = $(patsubst $(VUGEN)/%.c,$(OUT)/vu/%.o,$(VU_SRC))
+VU_OBJ   = $(patsubst $(VUGEN)/%.c,$(OUT)/$(VUDIR)/%.o,$(VU_SRC))
 
 all: $(LIB)
 
@@ -66,10 +78,14 @@ $(GEN_STAMP): $(HLE) $(ENTRIES) $(ARGS) $(wildcard $(ROOT)/ps2recomp/*.py)
 	    --entries $(ENTRIES) $(shell grep -v '^#' $(ARGS)) -o $(GEN)
 
 $(VU_STAMP): $(ROOT)/ps2recomp/vu/vurecomp.py
-	python3 -I $(ROOT)/ps2recomp/vu/vurecomp.py -o $(VUGEN)
+	python3 -I $(ROOT)/ps2recomp/vu/vurecomp.py $(VUARGS) -o $(VUGEN)
 
 # the generated sources are known only after the generators ran
-$(LIB): $(GEN_STAMP) $(VU_STAMP) $(RT_OBJ)
+# a switch of VU mode relinks the library
+VU_MODE := $(OUT)/$(VUDIR).mode
+$(shell mkdir -p $(OUT); [ -f $(VU_MODE) ] || { rm -f $(OUT)/vu*.mode; touch $(VU_MODE); })
+
+$(LIB): $(GEN_STAMP) $(VU_STAMP) $(RT_OBJ) $(VU_MODE)
 	$(MAKE) gen-objs
 	rm -f $@
 	@$(AR) rcs $@ $(RT_OBJ) $(GEN_OBJ) $(VU_OBJ)
@@ -89,7 +105,7 @@ $(OUT)/gen/%.o: $(GEN)/%.c $(ROOT)/ps2recomp/include/ee_ops.h \
 	@echo $(notdir $<)
 	@$(CC) $(GENFLAGS) -c $< -o $@
 
-$(OUT)/vu/%.o: $(VUGEN)/%.c $(ROOT)/ps2recomp/vu/vu_state.h \
+$(OUT)/$(VUDIR)/%.o: $(VUGEN)/%.c $(ROOT)/ps2recomp/vu/vu_state.h \
                $(ROOT)/ps2recomp/vu/vu_float.h
 	@mkdir -p $(dir $@)
 	@echo $(notdir $<)
