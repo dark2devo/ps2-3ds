@@ -148,6 +148,11 @@ class FuncEmitter(object):
             out.append("    int c_;")
         if need_t:
             out.append("    uint32_t t_;")
+        if emitted[0] != f.addr:
+            # the body reaches below its entry (a j back to code before it):
+            # the C is in address order, so start with a jump to the entry
+            labels.add(f.addr)
+            out.append("    goto L_%08x;" % f.addr)
         for pc, lines in chunks:
             if pc in labels:
                 out.append("L_%08x:;" % pc)
