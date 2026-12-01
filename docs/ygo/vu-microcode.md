@@ -231,9 +231,63 @@ warnings with host gcc (`-Wall -Wextra`, 18 s with `-j16`) and with
 devkitARM's arm-none-eabi-gcc (`-march=armv6k -mfloat-abi=hard`): 3.86 MB
 of ARM code at `-O2`, 1.48 MB at `-Os` (the float helpers are inlined at
 every lane; making them out-of-line calls is the size/speed knob).
-Flags are computed everywhere for exactness; a liveness pass that drops
-MAC computation where no flag read can see it (most of the library) is
-the first optimisation to make.
+The exact mode computes every flag; the fast mode below drops the ones no
+read can see.
+
+### Fast mode
+
+`vurecomp.py --fast` (into `build-ygo/vu-fast/`) is what the PC runner and
+the 3DS build use by default; `make VU_EXACT=1` builds the exact model
+from `build-ygo/vu/` (the PC runner then becomes `ygo_pc_exact`), which
+stays the reference that `ygo_vu_check.py` tests against vuemu.
+
+* **Arithmetic in float32.** add/sub/mul/madd/msub, div/sqrt/rsqrt, ftoi
+  and itof run on the host's single-precision unit, in round toward zero
+  (the PC runner and the 3DS already set it for the EE FPU): for operands
+  and results of exponent 1..254 that is the model's exact result. A
+  result of exponent 255 (an exponent-255 operand -- a PS2 number, a NaN
+  or Inf to the host -- or an overflow) is recomputed by the exact
+  function, out of line; a result of exponent 0 becomes a signed zero.
+  `madd`/`msub` test once, after the sum (a product below 2^-126 is not
+  flushed before it); ftoi falls back to the exact function only when the
+  scaled value reaches 2^31. Known differences: denormal operands (zero to
+  the PS2, tiny numbers to the PC; the 3DS's RunFast mode flushes them
+  too) and products >= 2^128 of normal operands (FLT_MAX instead of an
+  exponent-255 number). MULTIPASS_GOTO's `0xfffffffe` GIF tag goes through
+  the exact path and stays bit-exact.
+* **Flag liveness.** A MAC/status push is emitted only if a flag read
+  (`fm*`, `fsset`, `fseq`/`fsor`, `fsand` with a Z/S/U/O bit) can see it:
+  following every path from the op inside the block, the op is dead once
+  a later flag-setting op lies at least 4 pairs before the read (it has
+  landed whatever the stalls, cycles >= pairs). Leaving the block reads
+  nothing: the generator checks that no entry point reads a MAC/status
+  flag before setting one. 89 of 4 377 pushes stay. CLIP is kept
+  everywhere: TRANS_MVPN's `fcget` for a strip's first vertex reads the
+  previous program's last clip result, so clip results are live across
+  programs.
+* **Dead results.** An upper op without live flags that writes only vf00
+  (the library's `add.xyzw vf00,vf00,vfNN` padding) generates nothing.
+
+The pipeline bookkeeping (cycle count, Q/P latencies, the clip queue)
+stays as in the exact mode, so stalls, Q/P timing and branches on flags
+are unchanged.
+
+`vu_exec` also caches its check that a block is uploaded whole (per
+block: the base and the upload-map generation it was checked at), in both
+modes.
+
+**Checking it.** The PC runner (built with `-DVU_PROFILE`) records the VU
+programs of a window of vsyncs, `YGO_VU_REC=FILE,V0,V1[,MAX]`;
+`python3 -I tools/ygo_vu_fastcheck.py FILE...` runs them through both
+builds' `vu_check` and compares stop reasons, TPC, VI registers, the
+XGKICKed GIF packets word by word and the final state. On the title
+(vsyncs 1400..1410), the menu (1800..1810) and the campaign island
+(2700..2710): 3 510 programs, control flow identical, all 887 372 GIF
+packet words bit-identical; what differs is the MAC/status flags and
+the flag queue (1 758 state words) and 671 VF / 10 data-memory words
+(intermediate values, e.g. a product left unflushed). The PC runner's
+frames over vsyncs 0..2718 (738 PNGs: title, menu, island) are
+byte-identical between `ygo_pc` and `ygo_pc_exact`.
 
 ## 4. What the library relies on
 
