@@ -230,7 +230,8 @@ per-core split comes from a second run with `prof=1`, which costs about
 | step | commit | serial: title / menu | threads=2: title / menu |
 |---|---|---|---|
 | before (13d1ee1) | | 16.18 / 16.19 | 18.10 / 18.12 |
-| 1. VIF1 UNPACK streamed and specialised, no busy-time clock per record | (this) | 19.41 / 19.45 | 22.52 / 22.60 |
+| 1. VIF1 UNPACK streamed and specialised, no busy-time clock per record | 4e8e1e0 | 19.41 / 19.45 | 22.52 / 22.60 |
+| 2. VU fast mode: VF/VI/ACC/I in C locals | (this) | 21.47 / 21.44 | 25.19 / 25.28 |
 
 Where the time goes with `threads=2` (% of emulated wall time per core,
 title; the menu is within 1 point):
@@ -239,6 +240,7 @@ title; the menu is within 1 point):
 |---|---|---|---|---|---|---|---|---|
 | before | 12.4 | 3.8 | 83.8 | 36.6 | 35.7 | 22.5 | 0.4 | 4.8 |
 | 1 | 16.7 | 4.9 | 78.4 | 47.6 | 39.4 | 7.1 | 0.5 | 5.4 |
+| 2 | 18.6 | 5.5 | 75.9 | 41.0 | 44.0 | 7.9 | 0.5 | 6.6 |
 
 **Step 1.** At the title the game UNPACKs ~13 000 vectors a vsync, almost
 all V3-32 (unmasked, or masked `0x40404040`: w from the row register),
@@ -265,7 +267,26 @@ Exactness: the PC runner's frames and `index.txt` over 2000 vsyncs of the
 title/menu script and 3000 of `campaign.txt` are byte-identical to the
 previous build, serial and `--threads 2`; the Azahar screenshots at
 vsyncs 1400 and 1900 are byte-identical to the previous build's, in both
-thread modes.
+thread modes. The same holds after each step below.
+
+**Step 2.** The generated fast-mode code kept every VF lane, VI register,
+ACC and I in `VUState`: each op loaded its operands from it and stored its
+result, and since the exact fall-backs (out-of-line calls) and the stores
+to VU data memory may alias the state, GCC could keep nothing in registers
+across them. Now each block function keeps them in C locals (`cfR_K`,
+`ciR`, `caK`, `cI`; vf00 and vi00 are constants, nothing writes them).
+`vurecomp.py` (`cache_block`) works out, over a flow graph of the block's
+pairs that covers every path the generated code can take, which registers
+may have been written at each exit (stored back there: E-bit, jr/jalr, the
+budget, falling off the block) and which are live at each entry (loaded
+there, an exit's stores counting as reads). EFU ops get their operand as a
+compound literal. VU1 time per vsync at the title: 21.3 -> 16.6 ms of
+emulated time (-22 %); the 3DS library's code shrank from 23.0 to 21.0 MB.
+On the PC's recorded programs (6 010 programs of the title, menu and
+island) the new fast build's final states and XGKICKed packets are
+bit-identical to the previous fast build's; `ygo_vu_fastcheck.py` (all
+962 228 GIF words equal to the exact mode's) and `ygo_vu_check.py`
+(180/180) pass.
 
 ## What is left, and the next steps
 

@@ -33,6 +33,7 @@ vu_modules.c (tables, module wrappers) and vu_modules.h.
 """
 import argparse
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,18 +58,39 @@ def lanes(mask):
     return [k for k in range(4) if mask >> k & 1]
 
 
+# Fast mode keeps the registers in C locals (CACHE, set by emit_block):
+# VF lanes cfR_K, VI cR, ACC caK, I cI; vf00 and vi00 are constants
+# (nothing writes them). See cache_block() for where they are loaded from
+# and stored back to the VUState.
+CACHE = False
+
+
 def vf(r, k):
+    if CACHE:
+        if r == 0:
+            return "0x3f800000u" if k == 3 else "0u"
+        return "cf%d_%d" % (r, k)
     return "vu->vf[%d].u[%d]" % (r, k)
 
 
 def vi(r):
+    if CACHE:
+        return "((uint16_t)0)" if r == 0 else "ci%d" % r
     return "vu->vi[%d]" % r
+
+
+def acc(k):
+    return "ca%d" % k if CACHE else "vu->acc.u[%d]" % k
+
+
+def ireg():
+    return "cI" if CACHE else "vu->i"
 
 
 def set_vi(r, expr):
     if r == 0:
         return "(void)(%s);" % expr
-    return "vu->vi[%d] = (uint16_t)(%s);" % (r, expr)
+    return "%s = (uint16_t)(%s);" % (vi(r), expr)
 
 
 # ---------------------------------------------------------------------------
@@ -106,15 +128,16 @@ def emit_upper(u, fast=False, live=True):
                 comp.append("uint32_t r%d = vu_fmul(%s, %s, &f%d);" % (
                     k, vf(u.fs, a), vf(u.ft, b), k))
             else:
-                comp.append("uint32_t r%d = vu_fmsub(vu->acc.u[%d], %s, %s, "
-                            "&f%d);" % (k, k, vf(u.fs, a), vf(u.ft, b), k))
+                comp.append("uint32_t r%d = vu_fmsub(%s, %s, %s, "
+                            "&f%d);" % (k, acc(k), vf(u.fs, a), vf(u.ft, b),
+                                        k))
         comp.insert(0, "unsigned f0, f1, f2;")
         comp.append("vu_flpush(vu, cyc, VU_MACL(0, f0) | VU_MACL(1, f1) | "
                     "VU_MACL(2, f2));")
-        tgt = "vu->acc.u[%d]" if op == "opmula" else \
-            ("vu->vf[%d].u[%%d]" % u.fd if u.fd else None)
         for k in ks:
-            commit.append("%s = r%d;" % (tgt % k, k) if tgt else
+            tgt = acc(k) if op == "opmula" else \
+                (vf(u.fd, k) if u.fd else None)
+            commit.append("%s = r%d;" % (tgt, k) if tgt else
                           "(void)r%d;" % k)
         return comp, commit
     ls = lanes(u.dest)
@@ -130,10 +153,10 @@ def emit_upper(u, fast=False, live=True):
         comp.append("unsigned %s;" % ", ".join("f%d" % k for k in ls))
     for k in ls:
         b = {"bc": lambda: vf(u.ft, u.bc), "ft": lambda: vf(u.ft, k),
-             "i": lambda: "vu->i", "q": lambda: "vu->q"}[u.src]()
+             "i": ireg, "q": lambda: "vu->q"}[u.src]()
         a = vf(u.fs, k)
         if op in ("madd", "msub"):
-            e = "%s(vu->acc.u[%d], %s, %s, &f%d)" % (fn, k, a, b, k)
+            e = "%s(%s, %s, %s, &f%d)" % (fn, acc(k), a, b, k)
         elif op in ("max", "mini"):
             e = "%s(%s, %s)" % (fn, a, b)
         else:
@@ -143,7 +166,7 @@ def emit_upper(u, fast=False, live=True):
         comp.append("vu_flpush(vu, cyc, %s);" % " | ".join(
             "VU_MACL(%d, f%d)" % (k, k) for k in ls))
     if u.acc:
-        commit += ["vu->acc.u[%d] = r%d;" % (k, k) for k in ls]
+        commit += ["%s = r%d;" % (acc(k), k) for k in ls]
     elif u.fd:
         commit += ["%s = r%d;" % (vf(u.fd, k), k) for k in ls]
     else:
@@ -162,10 +185,10 @@ def emit_upper_fast(u):
         for k, (a, b) in zip((0, 1, 2), ((1, 2), (2, 0), (0, 1))):
             if op == "opmula":
                 e = "vu_xmul(%s, %s)" % (vf(u.fs, a), vf(u.ft, b))
-                commit.append("vu->acc.u[%d] = r%d;" % (k, k))
+                commit.append("%s = r%d;" % (acc(k), k))
             else:
-                e = "vu_xmsub(vu->acc.u[%d], %s, %s)" % (
-                    k, vf(u.fs, a), vf(u.ft, b))
+                e = "vu_xmsub(%s, %s, %s)" % (
+                    acc(k), vf(u.fs, a), vf(u.ft, b))
                 commit.append("%s = r%d;" % (vf(u.fd, k), k))
             comp.append("uint32_t r%d = %s;" % (k, e))
         return comp, commit
@@ -187,16 +210,16 @@ def emit_upper_fast(u):
                  "vu_x%s(%s, %d)" % (op, a, u.n))
         else:
             b = {"bc": lambda: vf(u.ft, u.bc), "ft": lambda: vf(u.ft, k),
-                 "i": lambda: "vu->i", "q": lambda: "vu->q"}[u.src]()
+                 "i": ireg, "q": lambda: "vu->q"}[u.src]()
             if op in ("madd", "msub"):
-                e = "vu_x%s(vu->acc.u[%d], %s, %s)" % (op, k, a, b)
+                e = "vu_x%s(%s, %s, %s)" % (op, acc(k), a, b)
             elif op in ("max", "mini"):
                 e = "%s(%s, %s)" % ({"max": "vu_fmax",
                                      "mini": "vu_fmin"}[op], a, b)
             else:
                 e = "vu_x%s(%s, %s)" % (op, a, b)
         comp.append("uint32_t r%d = %s;" % (k, e))
-        commit.append("%s = r%d;" % ("vu->acc.u[%d]" % k if tgt == "acc"
+        commit.append("%s = r%d;" % (acc(k) if tgt == "acc"
                                      else vf(tgt, k), k))
     return comp, commit
 
@@ -307,7 +330,7 @@ def emit_lower(l, rel, fast=False):
     if op in ("nop", "waitq", "waitp"):
         return out
     if op == "loi":
-        return ["vu->i = 0x%08xu;" % l.imm]
+        return ["%s = 0x%08xu;" % (ireg(), l.imm)]
     if op in ("iadd", "isub", "iand", "ior"):
         o = {"iadd": "+", "isub": "-", "iand": "&", "ior": "|"}[op]
         return [set_vi(l.id, "%s %s %s" % (vi(l.is_), o, vi(l.it)))]
@@ -399,8 +422,13 @@ def emit_lower(l, rel, fast=False):
         return ["uint32_t st, v = %s;" % e,
                 "vu_setq(vu, cyc, %d, v, st);" % Q_LAT[op]]
     if op in P_LAT:
-        return ["vu_setp(vu, cyc, %d, vu_efu(%s, vu->vf[%d].u, %d));" % (
-            P_LAT[op], EFU_ENUM[op], l.fs, l.fsf)]
+        if CACHE:
+            src = "(const uint32_t[4]){%s}" % ", ".join(
+                vf(l.fs, k) for k in range(4))
+        else:
+            src = "vu->vf[%d].u" % l.fs
+        return ["vu_setp(vu, cyc, %d, vu_efu(%s, %s, %d));" % (
+            P_LAT[op], EFU_ENUM[op], src, l.fsf)]
     if op == "xtop":
         return [set_vi(l.it, "vu->top")]
     if op == "xitop":
@@ -463,7 +491,7 @@ def emit_pair(ins, rel, ind="    ", fast=False, live=True):
     comp, commit = emit_upper(ins.upper, fast, live)
     low = [] if ins.ibit else emit_lower(ins.lower, rel, fast)
     if ins.ibit:
-        low = ["vu->i = 0x%08xu;" % ins.lo]
+        low = ["%s = 0x%08xu;" % (ireg(), ins.lo)]
     inner = comp + (["{"] + ["    " + x for x in low] + ["}"] if low else [])
     inner += commit
     body += ["{"] + ["    " + x for x in inner] + ["}"] if inner else []
@@ -479,9 +507,127 @@ def cname(s):
     return "".join(c if c.isalnum() else "_" for c in s)
 
 
+CACHED = re.compile(r"\b(cf\d+_[0-3]|ci\d+|ca[0-3]|cI)\b")
+CACHED_SET = re.compile(r"^\s*(cf\d+_[0-3]|ci\d+|ca[0-3]|cI)\s*=(?!=)")
+
+
+def cache_home(name):
+    """The VUState field a cached register lives in."""
+    if name == "cI":
+        return "vu->i"
+    if name.startswith("ca"):
+        return "vu->acc.u[%s]" % name[2]
+    if name.startswith("ci"):
+        return "vu->vi[%s]" % name[2:]
+    r, k = name[2:].split("_")
+    return "vu->vf[%s].u[%s]" % (r, k)
+
+
+def cache_block(code, lo, hi, labels, pairs):
+    """Fast mode: where the cached registers are loaded and stored.
+
+    The flow graph over the block's pairs is a superset of the generated
+    code's (a delay slot leads wherever its branch can go and, if entered
+    on its own, to the next pair). A register is stored back at an exit if
+    some path from an entry to it may have written it; it is loaded at an
+    entry if it is live there, an exit's stores counting as reads. So every
+    stored local holds the register's value on every real path.
+
+    pairs: {pc: the pair's C}. Returns (loads {entry pc: names},
+    stores {pc: names stored on leaving the block after that pair},
+    all names)."""
+    pcs = list(range(lo, hi, 8))
+    rd, wr = {}, {}
+    names = set()
+    for pc in pcs:
+        r, w = set(), set()
+        for line in pairs[pc]:
+            if line.lstrip().startswith("/*"):
+                continue
+            m = CACHED_SET.match(line)
+            toks = CACHED.findall(line)
+            if m:
+                if "?" in line or line.lstrip().startswith("if"):
+                    raise SystemExit("conditional register write at %05x"
+                                     % pc)
+                w.add(m.group(1))
+                toks = CACHED.findall(line[m.end():])
+            r.update(toks)
+        rd[pc], wr[pc] = r, w
+        names |= r | w
+    succ = {pc: set() for pc in pcs}
+    exits = set()
+    for pc in pcs:
+        ins = code[pc]
+        l = ins.lower
+        if ins.ebit or (not ins.ibit and l.op in V.BRANCHES):
+            ds = pc + 8
+            succ[pc].add(ds)
+            nxt = pc + 16
+            if ins.ebit or l.op in ("jr", "jalr"):
+                exits.add(ds)
+            else:
+                succ[ds].add(l.target)
+                if l.target <= pc:
+                    exits.add(ds)           # the budget
+                if l.op not in ("b", "bal"):
+                    if nxt < hi:
+                        succ[ds].add(nxt)
+                    else:
+                        exits.add(ds)
+            if ds in labels:
+                if nxt < hi:
+                    succ[ds].add(nxt)
+                else:
+                    exits.add(ds)
+        elif pc + 8 < hi and not (pc - 8 >= lo and is_branch(code[pc - 8])):
+            succ[pc].add(pc + 8)
+        elif pc + 8 >= hi and not (pc - 8 >= lo and is_branch(code[pc - 8])):
+            exits.add(pc)
+    exits.add(hi - 8)                   # falling off the end
+    preds = {pc: set() for pc in pcs}
+    for pc in pcs:
+        for t in succ[pc]:
+            preds[t].add(pc)
+    # forward: may have been written (from any entry)
+    mw_out = {pc: frozenset() for pc in pcs}
+    changed = True
+    while changed:
+        changed = False
+        for pc in pcs:
+            inn = set()
+            for q in preds[pc]:
+                inn |= mw_out[q]
+            out = frozenset(inn | wr[pc])
+            if out != mw_out[pc]:
+                mw_out[pc] = out
+                changed = True
+    stores = {pc: sorted(mw_out[pc]) for pc in exits}
+    # backward: live (an exit reads what it stores)
+    live_in = {pc: frozenset() for pc in pcs}
+    changed = True
+    while changed:
+        changed = False
+        for pc in reversed(pcs):
+            out = set(mw_out[pc]) if pc in exits else set()
+            for t in succ[pc]:
+                out |= live_in[t]
+            inn = frozenset((out - wr[pc]) | rd[pc])
+            if inn != live_in[pc]:
+                live_in[pc] = inn
+                changed = True
+    return live_in, stores, names
+
+
+def is_branch(ins):
+    return ins.ebit or (not ins.ibit and ins.lower.op in V.BRANCHES)
+
+
 def emit_block(lib, code, lo, hi, names, fast=False):
+    global CACHE
     ents = sorted(V.block_entries(lib, code, lo, hi))
     lw = live_writes(code, lo, hi) if fast else {}
+    CACHE = fast
 
     def pair(i, rel):
         return emit_pair(i, rel, fast=fast, live=lw.get(i.pc, True))
@@ -499,6 +645,17 @@ def emit_block(lib, code, lo, hi, names, fast=False):
                 pc + 8 in labels and pc + 16 < hi:
             labels.add(pc + 16)
     fn = "vu_blk_%05x" % lo
+    live_in, stores = {}, {}
+    if CACHE:
+        live_in, stores, cnames = cache_block(
+            code, lo, hi, labels,
+            {pc: pair(code[pc], pc - lo) for pc in range(lo, hi, 8)})
+
+    def save(pc):
+        """the stores on leaving the block after the pair at pc"""
+        return "".join("%s = %s; " % (cache_home(n), n)
+                       for n in stores.get(pc, ()))
+
     o = []
     o.append("/* %s */" % " ".join(names))
     o.append("int %s(VUState *vu, uint32_t entry, uint32_t base);" % fn)
@@ -509,9 +666,15 @@ def emit_block(lib, code, lo, hi, names, fast=False):
     o.append("    uint32_t jt = 0;")
     o.append("    int bt = 0;")
     o.append("    (void)jt; (void)bt;")
+    if CACHE:
+        for n in sorted(cnames):
+            t = "uint16_t" if n.startswith("ci") else "uint32_t"
+            o.append("    %s %s = 0;" % (t, n))
     o.append("    switch (entry) {")
     for e in ents:
-        o.append("    case 0x%x: goto L_%05x;" % (e - lo, e))
+        ld = "".join("%s = %s; " % (n, cache_home(n))
+                     for n in sorted(live_in.get(e, ())))
+        o.append("    case 0x%x: %sgoto L_%05x;" % (e - lo, ld, e))
     o.append("    default:")
     o.append("        vu->tpc = (base + entry) & vu->micro_mask;")
     o.append("        return VU_STOP_BADPC;")
@@ -534,12 +697,12 @@ def emit_block(lib, code, lo, hi, names, fast=False):
             if ins.ebit:
                 if l.op in V.BRANCHES and not ins.ibit:
                     raise SystemExit("E-bit on a branch at %05x" % pc)
-                o.append("    vu->tpc = (base + %du) & vu->micro_mask;" %
-                         (pc + 16 - lo))
+                o.append("    %svu->tpc = (base + %du) & vu->micro_mask;" %
+                         (save(pc + 8), pc + 16 - lo))
                 o.append("    vu->cycle = cyc; vu_drain(vu);")
                 o.append("    return VU_STOP_END;")
             elif l.op in ("jr", "jalr"):
-                o.append("    vu->tpc = jt; %s" % exit_)
+                o.append("    %svu->tpc = jt; %s" % (save(pc + 8), exit_))
                 o.append("    return VU_RET_JUMP;")
             else:
                 t = l.target
@@ -547,8 +710,9 @@ def emit_block(lib, code, lo, hi, names, fast=False):
                 o.append("    %s{" % cond)
                 if t <= pc:
                     o.append("        if (--vu->budget < 0) {")
-                    o.append("            vu->tpc = (base + %du) & "
-                             "vu->micro_mask; %s" % (t - lo, exit_))
+                    o.append("            %svu->tpc = (base + %du) & "
+                             "vu->micro_mask; %s" % (save(pc + 8), t - lo,
+                                                     exit_))
                     o.append("            return VU_STOP_BUDGET;")
                     o.append("        }")
                 o.append("        goto L_%05x;" % t)
@@ -558,22 +722,25 @@ def emit_block(lib, code, lo, hi, names, fast=False):
                 if pc + 16 < hi:
                     o.append("    goto L_%05x;" % (pc + 16))
                 else:
-                    o.append("    vu->tpc = (base + %du) & vu->micro_mask; %s"
-                             % (pc + 16 - lo, exit_))
+                    o.append("    %svu->tpc = (base + %du) & "
+                             "vu->micro_mask; %s"
+                             % (save(pc + 8), pc + 16 - lo, exit_))
                     o.append("    return VU_RET_JUMP;")
                 o.append("L_%05x:" % (pc + 8))
                 o += pair(ds, pc + 8 - lo)
                 if pc + 16 >= hi:
-                    o.append("    vu->tpc = (base + %du) & vu->micro_mask; %s"
-                             % (pc + 16 - lo, exit_))
+                    o.append("    %svu->tpc = (base + %du) & "
+                             "vu->micro_mask; %s"
+                             % (save(pc + 8), pc + 16 - lo, exit_))
                     o.append("    return VU_RET_JUMP;")
             pc += 16
             continue
         pc += 8
-    o.append("    vu->tpc = (base + %du) & vu->micro_mask; %s" % (hi - lo,
-                                                                 exit_))
+    o.append("    %svu->tpc = (base + %du) & vu->micro_mask; %s" % (
+        save(hi - 8), hi - lo, exit_))
     o.append("    return VU_RET_JUMP;")
     o.append("}")
+    CACHE = False
     o.append("")
     return fn, o
 
@@ -663,7 +830,7 @@ def main():
     code = V.decode_all(lib)
     os.makedirs(a.outdir, exist_ok=True)
     files = generate(lib, code, a.fast)
-    n = 0
+    n = changed = 0
     for name, src in files.items():
         path = os.path.join(a.outdir, name)
         old = None
@@ -673,7 +840,12 @@ def main():
         if old != src:                  # keep mtimes for make
             with open(path, "w") as f:
                 f.write(src)
+            changed += 1
         n += src.count("\n")
+    if changed:
+        # the makefiles rebuild from vu_modules.c's time: newer than any
+        # block file just written
+        os.utime(os.path.join(a.outdir, "vu_modules.c"))
     print("%s: %d blocks, %d modules, %d files, %d lines" % (
         a.outdir, len(lib.blocks), len(lib.modules), len(files), n))
     return 0
