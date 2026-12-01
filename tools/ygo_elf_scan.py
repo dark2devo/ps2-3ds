@@ -378,14 +378,16 @@ def sec_syscalls(img):
     for va, n, f in sites:
         cs = img.callers(f)
         fs = sorted(set(img.func_of(c) for c in cs))
-        if cs:
+        if cs and f == va - 4:
             used += 1
         stub = "stub" if f == va - 4 else "inline"
         print("%08x   %08x   %5d  %-28s %6d %6d  %s %s" % (
             va, f, n, SYSCALLS.get(n, "?"), len(cs), len(fs),
             " ".join("%08x" % x for x in fs[:4]), "" if stub == "stub"
             else "(inline in %08x)" % f))
-    print("%d of %d stubs are called" % (used, len(sites)))
+    print("%d of the %d one-function stubs have direct callers; %d sites "
+          "are inline" % (used, sum(1 for v, _n, f in sites if f == v - 4),
+                          sum(1 for v, _n, f in sites if f != v - 4)))
     # libkernl's kernel patch: syscall 0x5a copies it into kernel RAM and
     # 0x74 (SetSyscall) installs these numbers -> kernel addresses
     print("kernel patch syscall table at 0x003ffaf0 (number -> kernel addr):")

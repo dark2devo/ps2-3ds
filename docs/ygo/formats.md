@@ -10,6 +10,7 @@ SLUS-20940 (NTSC-U, Konami 2004). The disc is extracted locally to
 | `tools/ygo_tex.py` | Q_/q_ sprite sheets and PS2 memory-card .ico textures to PNG |
 | `tools/ygo_audio.py` | D_AUDIO.BIN music to WAV (and `--stats`) |
 | `tools/ygo_c_check.py` | builds the 3DS app's C ports of the three above (`ygo3ds/source/ygo_disc.c`, `ygo_tex.c`, `ygo_adpcm.c`) on the PC and checks them against the Python, byte for byte |
+| `tools/ygo_elf_scan.py` | the EE survey for the recompiler's HLE runtime: syscalls, libraries, SIF RPC servers, hardware registers, VU microcode, threads and interrupts -- written up in `ee-runtime.md` |
 
 Run them with `python3 -I`. They find the disc at `$YGO_DISC`, or at the
 first `PS2 Files/YGO-CMC` above `tools/` (so a git worktree finds the main

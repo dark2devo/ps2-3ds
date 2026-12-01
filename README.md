@@ -355,6 +355,9 @@ runs yet. What exists:
   gets plain placeholders.
 - `tools/ygo_make_card.py` -- copies the disc's files to `<card>/YGOCMC/`.
 - `tools/build_ygo_cia.sh` -- builds the .3dsx and the CIA.
+- `tools/ygo_elf_scan.py` -- surveys the ELF for the HLE runtime a static
+  recompilation needs (syscalls, SIF RPC servers, DMA/GS registers, the VU
+  microcode library, threads); the findings are in `docs/ygo/ee-runtime.md`.
 
 To build (WSL or Linux with devkitPro; `makerom` and `bannertool` are the
 Windows binaries in `tools/3ds-bin`, run through WSL interop):
