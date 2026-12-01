@@ -1,0 +1,329 @@
+/*
+ * game3ds.c -- the recompiled Yu-Gi-Oh! CMC on the New 3DS: ps2rt's host.
+ *
+ * Display: the GS model renders in software (gs/); whenever the game flips
+ * (DISPFB changes), gs_readback_display's 640x448 picture is scaled
+ * (nearest) to 320x240 -- 4:3, pillarboxed -- into the top screen's BGR8
+ * framebuffer. No host vsync wait: the game runs on virtual time and as
+ * fast as the CPU allows.
+ *
+ * Input: 3DS buttons -> PS2 pad bits each vblank (A CROSS, B CIRCLE,
+ * X TRIANGLE, Y SQUARE, L/R L1/R1, ZL/ZR L2/R2, D-pad, START, SELECT,
+ * Circle Pad left stick, C-Stick right stick). START+SELECT together quit.
+ * An input script (ps2rt/pad.c format) in sdmc:/ygocmc_input.txt is
+ * played on top, for unattended runs.
+ *
+ * Speed: once a real second, the game's vsyncs per second and the host
+ * time split (EE code and the rest of the runtime / VU programs / GS
+ * raster / display readback / scale+present) go to the bottom screen and
+ * to the log (stdout, sdmc:/ygocmc_log.txt).
+ */
+#include <3ds.h>
+#include <malloc.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "gs.h"
+#include "ps2rt.h"
+#include "rt.h"
+#include "ygo_game.h"
+
+#define INPUT_SCRIPT "sdmc:/ygocmc_input.txt"
+
+#define TOP_W 400
+#define TOP_H 240
+#define PIC_W 320                       /* 4:3 */
+#define PIC_X ((TOP_W - PIC_W) / 2)
+
+#define TICKS_PER_SEC ((u64)SYSCLOCK_ARM11)
+
+static PrintConsole *s_bottom;
+static uint8_t *s_rgba;                 /* GS_OUT_W x GS_OUT_H RGBA8 */
+static int s_running;
+
+/* pad state, refreshed each vblank */
+static uint16_t s_buttons;
+static uint8_t s_sticks[4] = { 0x80, 0x80, 0x80, 0x80 };
+
+/* presentation */
+static uint32_t s_last_flips = ~0u, s_last_present_vsync;
+static uint64_t s_t_readback, s_t_present;
+static unsigned s_presents;
+
+/* the once-a-second report */
+typedef struct Snap {
+    uint64_t tick, vu, gs, gs_in_vu, readback, present;
+    uint32_t vsync, steps, flips;
+    unsigned presents;
+} Snap;
+static Snap s_prev, s_first;
+
+static uint64_t clock_ticks(void)
+{
+    return svcGetSystemTick();
+}
+
+/* ---- memory ------------------------------------------------------------- */
+
+extern char __start__[], __end__[];
+extern char *fake_heap_start, *fake_heap_end;
+
+void ygo_game_report_memory(const char *when)
+{
+    struct mallinfo mi = mallinfo();
+    char *brk = (char *)sbrk(0);
+    unsigned heap_total = (unsigned)(fake_heap_end - fake_heap_start);
+    unsigned heap_free = (unsigned)(fake_heap_end - brk) +
+                         (unsigned)mi.fordblks;
+    printf("memory (%s): image %u KB (code+data+bss), APPLICATION region "
+           "%u KB, %u KB unallocated; heap %u KB, %u KB free; linear "
+           "%u KB free\n", when,
+           (unsigned)((__end__ - __start__) >> 10),
+           (unsigned)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 10),
+           (unsigned)(osGetMemRegionFree(MEMREGION_APPLICATION) >> 10),
+           heap_total >> 10, heap_free >> 10,
+           (unsigned)(linearSpaceFree() >> 10));
+    fflush(stdout);
+    fprintf(stderr, "\x1b[4;1H\x1b[2Kimage %u KB, heap free %u KB",
+            (unsigned)((__end__ - __start__) >> 10), heap_free >> 10);
+}
+
+/* ---- input -------------------------------------------------------------- */
+
+static uint8_t axis(int v, int range)
+{
+    int a = 128 + v * 127 / range;
+    return (uint8_t)(a < 0 ? 0 : a > 255 ? 255 : a);
+}
+
+static void read_input(void)
+{
+    static const struct { u32 key; uint16_t bit; } map[] = {
+        { KEY_SELECT, 0x0001 }, { KEY_START, 0x0008 },
+        { KEY_DUP, 0x0010 },    { KEY_DRIGHT, 0x0020 },
+        { KEY_DDOWN, 0x0040 },  { KEY_DLEFT, 0x0080 },
+        { KEY_ZL, 0x0100 },     { KEY_ZR, 0x0200 },
+        { KEY_L, 0x0400 },      { KEY_R, 0x0800 },
+        { KEY_X, 0x1000 },      { KEY_B, 0x2000 },
+        { KEY_A, 0x4000 },      { KEY_Y, 0x8000 },
+    };
+    circlePosition cp, cs;
+    hidScanInput();
+    u32 held = hidKeysHeld();
+    uint16_t b = 0;
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (held & map[i].key)
+            b |= map[i].bit;
+    s_buttons = b;
+    hidCircleRead(&cp);
+    hidCstickRead(&cs);
+    s_sticks[0] = axis(cs.dx, 156);
+    s_sticks[1] = axis(-cs.dy, 156);
+    s_sticks[2] = axis(cp.dx, 156);
+    s_sticks[3] = axis(-cp.dy, 156);
+    if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) {
+        printf("user exit (START+SELECT) at vsync %u\n", (unsigned)rt.vsync_count);
+        rt.quit = 1;
+    }
+}
+
+static void pad_read(uint16_t *buttons, uint8_t sticks[4], void *user)
+{
+    (void)user;
+    *buttons = s_buttons;
+    memcpy(sticks, s_sticks, 4);
+}
+
+/* ---- display ------------------------------------------------------------ */
+
+static void present(void)
+{
+    static int xtab[PIC_W], ytab[TOP_H], tab_w, tab_h;
+    int w = 0, h = 0;
+    uint64_t t0 = svcGetSystemTick();
+    int on = gs_readback_display(s_rgba, &w, &h);
+    uint64_t t1 = svcGetSystemTick();
+    s_t_readback += t1 - t0;
+    if (w <= 0 || h <= 0)
+        return;
+    if (w != tab_w || h != tab_h) {
+        for (int x = 0; x < PIC_W; x++)
+            xtab[x] = (x * w + w / (2 * PIC_W)) / PIC_W;
+        for (int y = 0; y < TOP_H; y++)
+            ytab[y] = (y * h + h / (2 * TOP_H)) / TOP_H;
+        tab_w = w;
+        tab_h = h;
+    }
+    (void)on;
+    u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+    /* columns of 240 pixels, bottom to top, BGR */
+    memset(fb, 0, PIC_X * TOP_H * 3);
+    memset(fb + (PIC_X + PIC_W) * TOP_H * 3, 0,
+           (TOP_W - PIC_X - PIC_W) * TOP_H * 3);
+    for (int x = 0; x < PIC_W; x++) {
+        u8 *col = fb + (PIC_X + x) * TOP_H * 3;
+        const uint8_t *src = s_rgba + (size_t)xtab[x] * 4;
+        for (int y = 0; y < TOP_H; y++) {
+            const uint8_t *p = src + (size_t)ytab[y] * (size_t)w * 4;
+            u8 *d = col + (TOP_H - 1 - y) * 3;
+            d[0] = p[2];
+            d[1] = p[1];
+            d[2] = p[0];
+        }
+    }
+    gfxFlushBuffers();
+    gfxSwapBuffers();
+    s_t_present += svcGetSystemTick() - t1;
+    s_presents++;
+}
+
+/* ---- the once-a-second report ------------------------------------------- */
+
+static void snap(Snap *s)
+{
+    s->tick = svcGetSystemTick();
+    s->vu = rt.prof_vu;
+    s->gs = rt.prof_gs;
+    s->gs_in_vu = rt.prof_gs_in_vu;
+    s->readback = s_t_readback;
+    s->present = s_t_present;
+    s->vsync = rt.vsync_count;
+    s->steps = rt.frame_steps;
+    s->flips = rt.flips;
+    s->presents = s_presents;
+}
+
+/* the split of a stretch of wall time a..b, to the log and (row) bottom */
+static void report(const Snap *a, const Snap *b, const char *what, int row)
+{
+    double wall = (double)(b->tick - a->tick);
+    if (wall <= 0)
+        return;
+    double sec = wall / (double)TICKS_PER_SEC;
+    double gs_in_vu = (double)(b->gs_in_vu - a->gs_in_vu);
+    double vu = (double)(b->vu - a->vu) - gs_in_vu;
+    double gs = (double)(b->gs - a->gs);
+    double rb = (double)(b->readback - a->readback);
+    double pr = (double)(b->present - a->present);
+    double ee = wall - vu - gs - rb - pr;
+    double vps = (double)(b->vsync - a->vsync) / sec;
+    printf("speed %s: %.2f s wall, vsyncs %u (%.2f/s, %.1f%% of 59.94), "
+           "frame steps %u, flips %u, presents %u; time EE+runtime %.1f%% "
+           "VU %.1f%% GS %.1f%% readback %.1f%% present %.1f%%\n", what,
+           sec, (unsigned)(b->vsync - a->vsync), vps, vps * 100.0 / 59.94,
+           (unsigned)(b->steps - a->steps), (unsigned)(b->flips - a->flips),
+           b->presents - a->presents, ee * 100 / wall, vu * 100 / wall,
+           gs * 100 / wall, rb * 100 / wall, pr * 100 / wall);
+    fflush(stdout);
+    fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row, what,
+            vps, vps * 100.0 / 59.94);
+    fprintf(stderr, "\x1b[%d;1H\x1b[2K EE %2.0f VU %2.0f GS %2.0f RB %2.0f "
+            "PR %2.0f %%", row + 1, ee * 100 / wall, vu * 100 / wall,
+            gs * 100 / wall, rb * 100 / wall, pr * 100 / wall);
+}
+
+/* ---- each vblank ------------------------------------------------------- */
+
+static void on_frame(uint32_t vsync, void *user)
+{
+    (void)user;
+    read_input();
+    if (!aptMainLoop()) {
+        printf("APT: exit requested at vsync %u\n", (unsigned)vsync);
+        rt.quit = 1;
+        return;
+    }
+    if (rt.flips != s_last_flips || vsync - s_last_present_vsync >= 60) {
+        s_last_flips = rt.flips;
+        s_last_present_vsync = vsync;
+        present();
+    }
+    uint64_t now = svcGetSystemTick();
+    if (now - s_prev.tick >= TICKS_PER_SEC) {
+        Snap cur;
+        snap(&cur);
+        report(&s_prev, &cur, "last s", 7);
+        report(&s_first, &cur, "run", 10);
+        fprintf(stderr, "\x1b[13;1H\x1b[2Kvsync %u  steps %u  flips %u",
+                (unsigned)cur.vsync, (unsigned)cur.steps, (unsigned)cur.flips);
+        s_prev = cur;
+    }
+}
+
+/* rt_fatal() and the like end in exit(): keep the message on screen */
+static void at_exit(void)
+{
+    if (!s_running)
+        return;
+    s_running = 0;
+    fflush(stdout);
+    fprintf(stderr, "\x1b[16;1H\x1b[31mThe game stopped (fatal error).\n"
+            "See sdmc:/ygocmc_log.txt.\nPress START to exit.\x1b[0m");
+    while (aptMainLoop()) {
+        hidScanInput();
+        if (hidKeysDown() & KEY_START)
+            break;
+        gspWaitForVBlank();
+    }
+}
+
+/* the EE FPU chops and flushes denormals: VFP round toward zero (RMode 3),
+ * flush-to-zero and default NaN -- the VFP11's "RunFast" mode, in which no
+ * operation traps to support code (Horizon has none) */
+static void set_fpscr(void)
+{
+    uint32_t f;
+    __asm__ volatile("vmrs %0, fpscr" : "=r"(f));
+    f = (f & ~(3u << 22)) | (3u << 22) | (1u << 24) | (1u << 25);
+    f &= ~0x9f00u;                      /* no exception traps */
+    __asm__ volatile("vmsr fpscr, %0" : : "r"(f));
+}
+
+int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
+{
+    Ps2rtConfig cfg;
+    struct stat st;
+
+    s_bottom = bottom;
+    consoleSelect(bottom);
+    consoleClear();
+    fprintf(stderr, "\x1b[1;1H\x1b[33mYu-Gi-Oh! CMC\x1b[0m recompiled, "
+            "ps2rt");
+    fprintf(stderr, "\x1b[2;1HSTART+SELECT quits. Log:");
+    fprintf(stderr, "\x1b[3;1H sdmc:/ygocmc_log.txt");
+
+    s_rgba = (uint8_t *)malloc(GS_OUT_W * GS_OUT_H * 4);
+    if (!s_rgba) {
+        printf("out of memory (display buffer)\n");
+        return 1;
+    }
+    gfxSetDoubleBuffering(GFX_TOP, true);
+    memset(&cfg, 0, sizeof cfg);
+    cfg.disc_dir = disc_dir;
+    cfg.on_frame = on_frame;
+    cfg.pad_read = pad_read;
+    cfg.clock = clock_ticks;
+    if (stat(INPUT_SCRIPT, &st) == 0) {
+        cfg.input_script = INPUT_SCRIPT;
+        printf("input script: %s\n", INPUT_SCRIPT);
+    }
+    set_fpscr();
+    ygo_game_report_memory("before boot");
+    printf("clock: %u ticks/s\n", (unsigned)TICKS_PER_SEC);
+    snap(&s_prev);
+    s_first = s_prev;
+    s_running = 1;
+    atexit(at_exit);
+    int rc = ps2rt_run(&cfg);
+    s_running = 0;
+    Snap end;
+    snap(&end);
+    report(&s_first, &end, "run", 10);
+    ygo_game_report_memory("after the run");
+    printf("ps2rt stopped: exit code %d\n", rc);
+    fflush(stdout);
+    return rt.quit && rc == 0 ? 0 : rc;
+}

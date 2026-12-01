@@ -2,11 +2,15 @@
 //
 // The app checks that the disc's files are on the SD card in sdmc:/YGOCMC/
 // (copied from the disc's root by tools/ygo_make_card.py) and logs each one
-// with its size to sdmc:/ygocmc_log.txt. With every file there it shows the
-// game's own title screen and main menu, decoded at run time from
-// D_SYS.BIN (ygo_ui.c), with the title music, D_AUDIO.BIN track 24
-// (music.c). None of the menu's items runs yet. With files missing it
-// lists them and waits for START.
+// with its size to sdmc:/ygocmc_log.txt. With files missing it lists them
+// and waits for START.
+//
+// Built with the recompiled game (YGO_HAVE_GAME: build-ygo/3ds/libygo.a
+// from platform/3ds-ygo, docs/ygo/3ds.md) it then boots SLUS_209.40 on
+// ps2rt, logging to the same file. Without it -- or with SELECT held at
+// boot -- it shows the title-screen viewer: the game's own title screen
+// and main menu, decoded at run time from D_SYS.BIN (ygo_ui.c), with the
+// title music, D_AUDIO.BIN track 24 (music.c).
 
 #include <3ds.h>
 #include <stdarg.h>
@@ -18,6 +22,16 @@
 #include "music.h"
 #include "ygo_disc.h"
 #include "ygo_ui.h"
+
+#ifdef YGO_HAVE_GAME
+#include "ygo_game.h"
+
+// The linear (GPU-visible) heap: framebuffers now, the PICA200 back end's
+// textures and command buffers later. Everything else -- the 32 MB of EE
+// RAM among it -- is the normal heap, which gets the rest of the 178 MB
+// mode (libctru's default split would cap it at 24 MB).
+u32 __ctru_linear_heap_size = 16u << 20;
+#endif
 
 #define DATA_ROOT "sdmc:/YGOCMC/"
 #define LOG_PATH  "sdmc:/ygocmc_log.txt"
@@ -271,6 +285,40 @@ int main(void)
         gfxExit();
         return 1;
     }
+
+#ifdef YGO_HAVE_GAME
+    hidScanInput();
+    if (!(hidKeysHeld() & KEY_SELECT)) {
+        // stdout becomes the log (ps2rt logs there); the bottom console
+        // keeps stderr
+        logPrintf("game: booting the recompiled SLUS_209.40\n");
+        fclose(s_log);
+        s_log = NULL;
+        if (!freopen(LOG_PATH, "a", stdout)) {
+            topConsole();
+            printf("\n Cannot write %s\n", LOG_PATH);
+            waitForExit();
+            gfxExit();
+            return 1;
+        }
+        rc = ygo_game_run("sdmc:/YGOCMC", &s_bottom);
+        printf("exit (%d)\n", rc);
+        fflush(stdout);
+        if (rc) {
+            fprintf(stderr, "\x1b[16;1H\x1b[31mThe game stopped (code %d)."
+                    "\nSee %s.\nPress START to exit.\x1b[0m", rc, LOG_PATH);
+            while (aptMainLoop()) {
+                hidScanInput();
+                if (hidKeysDown() & KEY_START) break;
+                gspWaitForVBlank();
+            }
+        }
+        fclose(stdout);
+        gfxExit();
+        return rc;
+    }
+    logPrintf("game: SELECT held, the title-screen viewer instead\n");
+#endif
 
     printf("\nLoading the title screen...\n");
     gfxFlushBuffers();

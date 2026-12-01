@@ -1,0 +1,107 @@
+# libygo.a -- the recompiled game for the New 3DS (devkitARM): the
+# generated EE code (build-ygo/recomp) and VU microcode (build-ygo/vu), the
+# HLE runtime (ps2rt/), the GS model (gs/), the VU runtime and this
+# directory's platform layer. ygo3ds/Makefile links it into the app when it
+# exists (tools/build_ygo_cia.sh builds both).
+#
+#   make -C platform/3ds-ygo -j16
+#
+# Generated C (derived from the game: never commit it) comes from the same
+# generators as platform/pc-ygo; objects and the library go to build-ygo/3ds.
+#
+# Flags per group (docs/ygo/3ds.md, "Build"): -O2 everywhere. For the EE
+# code -O2 is as small as -O1 (323 KB vs 320 KB of .text for recomp_010.c;
+# -Os 283 KB) and is the hot path; the VU code is 3.9 MB at -O2 vs 1.5 MB
+# at -Os, but it is per-vertex work and the 178 MB memory mode has room.
+
+ifeq ($(strip $(DEVKITARM)),)
+$(error "Please set DEVKITARM in your environment (source /etc/profile.d/devkit-env.sh)")
+endif
+
+ROOT    := $(abspath ../..)
+GEN     := $(ROOT)/build-ygo/recomp
+VUGEN   := $(ROOT)/build-ygo/vu
+OUT     := $(ROOT)/build-ygo/3ds
+LIB     := $(OUT)/libygo.a
+
+PREFIX  := $(DEVKITARM)/bin/arm-none-eabi-
+CC      := $(PREFIX)gcc
+AR      := $(PREFIX)gcc-ar
+CTRULIB ?= $(DEVKITPRO)/libctru
+
+ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+OPT     ?= -O2
+GENOPT  ?= -O2
+VUOPT   ?= -O2
+INC     := -I$(ROOT)/ps2recomp/include -I$(ROOT)/ps2rt -I$(ROOT)/ps2recomp/vu \
+           -I$(ROOT)/gs -I$(CTRULIB)/include
+CFLAGS  := $(ARCH) $(OPT) -g -std=gnu99 -Wall -Wno-unused-parameter \
+           -Wno-format-truncation -ffunction-sections -D__3DS__ $(INC)
+GENFLAGS := $(ARCH) $(GENOPT) -std=gnu99 -w -fno-strict-aliasing \
+           -I$(ROOT)/ps2recomp/include -I$(GEN) -include $(ROOT)/ps2rt/rt_hook.h
+VUFLAGS := $(ARCH) $(VUOPT) -std=gnu99 -w -I$(ROOT)/ps2recomp/vu -I$(VUGEN)
+HLE     := $(ROOT)/ps2rt/hle_funcs.txt
+ENTRIES := $(ROOT)/ps2rt/entries.txt
+ARGS    := $(ROOT)/ps2rt/recomp.args
+
+RT_SRC  := $(wildcard $(ROOT)/ps2rt/*.c) $(wildcard $(ROOT)/platform/3ds-ygo/*.c) \
+           $(ROOT)/ps2recomp/vu/vu_runtime.c \
+           $(addprefix $(ROOT)/gs/,gs_mem.c gs_gif.c gs_draw.c gs_display.c)
+RT_OBJ  := $(patsubst $(ROOT)/%.c,$(OUT)/%.o,$(RT_SRC)) \
+           $(OUT)/platform/3ds-ygo/coro_arm.o
+RT_HDR  := $(wildcard $(ROOT)/ps2rt/*.h $(ROOT)/gs/*.h $(ROOT)/ps2recomp/vu/*.h \
+           $(ROOT)/platform/3ds-ygo/*.h)
+
+GEN_STAMP := $(GEN)/sources.txt
+GEN_SRC  = $(addprefix $(GEN)/,$(shell cat $(GEN_STAMP) 2>/dev/null))
+GEN_OBJ  = $(patsubst $(GEN)/%.c,$(OUT)/gen/%.o,$(GEN_SRC))
+VU_STAMP := $(VUGEN)/vu_modules.c
+VU_SRC   = $(wildcard $(VUGEN)/vu_blk_*.c) $(VU_STAMP)
+VU_OBJ   = $(patsubst $(VUGEN)/%.c,$(OUT)/vu/%.o,$(VU_SRC))
+
+all: $(LIB)
+
+$(GEN_STAMP): $(HLE) $(ENTRIES) $(ARGS) $(wildcard $(ROOT)/ps2recomp/*.py)
+	python3 -I $(ROOT)/ps2recomp/ps2recomp.py --hle $(HLE) \
+	    --entries $(ENTRIES) $(shell grep -v '^#' $(ARGS)) -o $(GEN)
+
+$(VU_STAMP): $(ROOT)/ps2recomp/vu/vurecomp.py
+	python3 -I $(ROOT)/ps2recomp/vu/vurecomp.py -o $(VUGEN)
+
+# the generated sources are known only after the generators ran
+$(LIB): $(GEN_STAMP) $(VU_STAMP) $(RT_OBJ)
+	$(MAKE) gen-objs
+	rm -f $@
+	@$(AR) rcs $@ $(RT_OBJ) $(GEN_OBJ) $(VU_OBJ)
+	@$(PREFIX)size -t $(RT_OBJ) $(GEN_OBJ) $(VU_OBJ) | tail -1 | \
+	    awk '{ printf "libygo.a: text %.1f MB, data %.1f MB, bss %.1f MB\n", \
+	           $$1 / 1048576, $$2 / 1048576, $$3 / 1048576 }'
+
+gen-objs: $(GEN_OBJ) $(VU_OBJ)
+
+$(OUT)/gen/%.o: $(GEN)/%.c $(ROOT)/ps2recomp/include/ee_ops.h \
+                $(ROOT)/ps2recomp/include/ee_ctx.h $(ROOT)/ps2rt/rt_hook.h
+	@mkdir -p $(dir $@)
+	@echo $(notdir $<)
+	@$(CC) $(GENFLAGS) -c $< -o $@
+
+$(OUT)/vu/%.o: $(VUGEN)/%.c $(ROOT)/ps2recomp/vu/vu_state.h \
+               $(ROOT)/ps2recomp/vu/vu_float.h
+	@mkdir -p $(dir $@)
+	@echo $(notdir $<)
+	@$(CC) $(VUFLAGS) -c $< -o $@
+
+$(OUT)/%.o: $(ROOT)/%.c $(RT_HDR)
+	@mkdir -p $(dir $@)
+	@echo $(notdir $<)
+	@$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUT)/%.o: $(ROOT)/%.s
+	@mkdir -p $(dir $@)
+	@echo $(notdir $<)
+	@$(CC) $(ARCH) -c $< -o $@
+
+clean:
+	rm -rf $(OUT)
+
+.PHONY: all gen-objs clean

@@ -28,6 +28,15 @@ chmod +x "$BIN/makerom.exe" "$BIN/bannertool.exe"
 python3 -I "$REPO/tools/ygo_make_banner.py" ||
     echo "warning: ygo_make_banner.py failed; the CIA gets the placeholder banner" >&2
 
+# The recompiled game (platform/3ds-ygo -> build-ygo/3ds/libygo.a, about
+# 3 minutes with 16 jobs): needs the disc's SLUS_209.40, which the
+# generators read. Without it the app is built as the title-screen viewer.
+if [ -f "$REPO/PS2 Files/YGO-CMC/SLUS_209.40" ]; then
+    make -C "$REPO/platform/3ds-ygo" -j"$(nproc)"
+else
+    echo "warning: no PS2 Files/YGO-CMC/SLUS_209.40; building the viewer without the game" >&2
+fi
+
 make -C "$REPO/ygo3ds" -j"$(nproc)"
 make -C "$REPO/ygo3ds" cia MAKEROM="$BIN/makerom.exe" BANNERTOOL="$BIN/bannertool.exe"
 python3 "$REPO/tools/check_3dsx.py" "$REPO/ygo3ds/YGO-CMC-3DS.3dsx"

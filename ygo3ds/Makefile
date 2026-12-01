@@ -71,6 +71,14 @@ LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
 LIBS	:= -lctru -lm
 
+# The recompiled game (platform/3ds-ygo -> build-ygo/3ds/libygo.a): linked
+# when it has been built; without it the app is the title-screen viewer.
+YGO_LIB	:= $(abspath $(TOPDIR)/../build-ygo/3ds/libygo.a)
+ifneq ($(wildcard $(YGO_LIB)),)
+CFLAGS	+=	-DYGO_HAVE_GAME -I$(TOPDIR)/../platform/3ds-ygo
+LIBS	:= $(YGO_LIB) -lctru -lm
+endif
+
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
 # include and lib
@@ -187,7 +195,7 @@ $(OUTPUT).3dsx	:	$(ELFFILE) $(_3DSXDEPS)
 
 $(OFILES_SOURCES) : $(HFILES)
 
-$(ELFFILE)	:	$(OFILES)
+$(ELFFILE)	:	$(OFILES) $(wildcard $(YGO_LIB))
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data
