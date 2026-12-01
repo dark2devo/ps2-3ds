@@ -42,6 +42,8 @@
 #include "rt.h"
 #include "sound_out.h"
 #include "ygo_game.h"
+#include "gs_hw.h"
+#include "gs_pica.h"
 
 #define INPUT_SCRIPT "sdmc:/ygocmc_input.txt"
 /* the memory card in slot 1 (ps2rt/memcard.c, created when missing):
@@ -69,9 +71,17 @@ static uint32_t s_last_flips = ~0u, s_last_steps = ~0u, s_last_present_vsync;
 static uint64_t s_t_readback, s_t_present;
 static unsigned s_presents;
 
+/* the GS on the GPU (gs_pica.c) unless R is held at boot or
+ * sdmc:/ygocmc_config.txt says "gs=sw" */
+static int s_hw;
+#define CONFIG_FILE "sdmc:/ygocmc_config.txt"
+#define MAX_SHOTS 32
+static uint32_t s_shots[MAX_SHOTS];
+static int s_nshots, s_shot_next;
+
 /* the once-a-second report */
 typedef struct Snap {
-    uint64_t tick, vu, gs, gs_in_vu, readback, present, snd;
+    uint64_t tick, vu, gs, gs_in_vu, readback, present, snd, gpu_wait, draws;
     uint32_t vsync, steps, flips;
     unsigned presents;
 } Snap;
@@ -231,13 +241,53 @@ static void pad_read(uint16_t *buttons, uint8_t sticks[4], void *user)
 
 /* ---- display ------------------------------------------------------------ */
 
+static void write_ppm(const char *path, const uint8_t *rgba, int w, int h)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return;
+    fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; i++)
+        fwrite(rgba + (size_t)i * 4, 1, 3, f);
+    fclose(f);
+    printf("shot: %s\n", path);
+}
+
+/* a screenshot due at this present (sdmc:/ygocmc_config.txt "shots=") */
+static const char *shot_due(void)
+{
+    static char path[64];
+    if (s_nshots == 0 || s_shot_next >= s_nshots ||
+        rt.vsync_count < s_shots[s_shot_next])
+        return NULL;
+    snprintf(path, sizeof path, "sdmc:/ygocmc_shot_%05u.ppm",
+             (unsigned)s_shots[s_shot_next]);
+    while (s_shot_next < s_nshots && rt.vsync_count >= s_shots[s_shot_next])
+        s_shot_next++;
+    return path;
+}
+
 static void present(void)
 {
     uint64_t t0 = svcGetSystemTick();
+    const char *shot = shot_due();
+    if (s_hw) {
+        /* the GPU composes the circuits onto the top screen */
+        if (shot)
+            gs_pica_shot(shot);
+        gs_pica_present();
+        gfxFlushBuffers();
+        s_t_present += svcGetSystemTick() - t0;
+        s_presents++;
+        return;
+    }
     /* the display sampled at 320x240 directly (gs_display.c) */
     gs_readback_display_scaled(s_rgba, PIC_W, TOP_H);
     uint64_t t1 = svcGetSystemTick();
     s_t_readback += t1 - t0;
+    if (shot)
+        write_ppm(shot, s_rgba, PIC_W, TOP_H);
+    t1 = svcGetSystemTick();
     u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     /* columns of 240 pixels, bottom to top, BGR */
     memset(fb, 0, PIC_X * TOP_H * 3);
@@ -275,6 +325,13 @@ static void snap(Snap *s)
     s->steps = rt.frame_steps;
     s->flips = rt.flips;
     s->presents = s_presents;
+    s->gpu_wait = 0;
+    if (s_hw) {
+        GSPicaStats ps;
+        gs_pica_stats(&ps);
+        s->gpu_wait = ps.wait_ticks;
+        s->draws = ps.draws;
+    }
 }
 
 /* the split of a stretch of wall time a..b, to the log and (row) bottom */
@@ -301,6 +358,10 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
            b->presents - a->presents, ee * 100 / wall, vu * 100 / wall,
            gs * 100 / wall, rb * 100 / wall, pr * 100 / wall,
            snd * 100 / wall);
+    if (s_hw)
+        printf("  gpu %s: %u draw calls, GPU wait %.1f%% (in GS/present)\n", what,
+               (unsigned)(b->draws - a->draws),
+               (double)(b->gpu_wait - a->gpu_wait) * 100 / wall);
     fflush(stdout);
     fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row, what,
             vps, vps * 100.0 / 59.94);
@@ -401,6 +462,39 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         cfg.input_script = INPUT_SCRIPT;
         printf("input script: %s\n", INPUT_SCRIPT);
     }
+    /* sdmc:/ygocmc_config.txt: "gs=sw" (software GS), "vsyncs=N" (stop
+     * after N vsyncs), "shots=V1,V2,..." (screenshots at those vsyncs) */
+    int want_hw = 1;
+    FILE *cf = fopen(CONFIG_FILE, "r");
+    if (cf) {
+        char line[256];
+        while (fgets(line, sizeof line, cf)) {
+            if (!strncmp(line, "gs=sw", 5))
+                want_hw = 0;
+            else if (!strncmp(line, "vsyncs=", 7))
+                cfg.max_vsyncs = strtoull(line + 7, NULL, 10);
+            else if (!strncmp(line, "shots=", 6)) {
+                char *p = line + 6;
+                while (*p && s_nshots < MAX_SHOTS) {
+                    char *e;
+                    unsigned long v = strtoul(p, &e, 10);
+                    if (e == p)
+                        break;
+                    s_shots[s_nshots++] = (uint32_t)v;
+                    p = *e == ',' ? e + 1 : e;
+                }
+            }
+        }
+        fclose(cf);
+        printf("config: %s: GS %s, vsyncs %llu, %d shots\n", CONFIG_FILE,
+               want_hw ? "hw" : "sw", (unsigned long long)cfg.max_vsyncs, s_nshots);
+    }
+    hidScanInput();
+    if (hidKeysHeld() & KEY_R)
+        want_hw = 0;
+    s_hw = want_hw && gs_pica_init();
+    printf("GS: %s\n", s_hw ? "PICA200 (gs_pica.c)" : "software (gs/)");
+    fprintf(stderr, "\x1b[5;1H\x1b[2KGS: %s", s_hw ? "GPU" : "software (R held)");
     set_fpscr();
     snd_init();
     ygo_game_report_memory("before boot");
@@ -415,6 +509,26 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     Snap end;
     snap(&end);
     report(&s_first, &end, "run", 10);
+    if (s_hw) {
+        const GSHwStats *h = gs_hw_stats();
+        printf("gshw: %llu prims, %llu triangles, %llu state builds; textures %llu hits "
+               "%llu misses (%llu KB decoded) %llu evictions; downloads %llu uploads %llu; "
+               "reads of targets: texture %llu CLUT %llu local->host %llu local->local %llu; "
+               "writes into targets: host->local %llu local->local %llu\n",
+               (unsigned long long)h->prims, (unsigned long long)h->tris,
+               (unsigned long long)h->state_builds, (unsigned long long)h->tex_hits,
+               (unsigned long long)h->tex_misses, (unsigned long long)(h->tex_bytes >> 10),
+               (unsigned long long)h->tex_evictions, (unsigned long long)h->downloads,
+               (unsigned long long)h->uploads, (unsigned long long)h->rb_texture,
+               (unsigned long long)h->rb_clut, (unsigned long long)h->rb_local_host,
+               (unsigned long long)h->rb_local_local, (unsigned long long)h->wr_host_local,
+               (unsigned long long)h->wr_local_local);
+        for (int i = 0; i < GSHW_APPROX_COUNT; i++)
+            if (h->approx[i])
+                printf("gshw: approximation %d in %llu prims\n", i,
+                       (unsigned long long)h->approx[i]);
+        gs_pica_exit();
+    }
     ygo_game_report_memory("after the run");
     printf("ps2rt stopped: exit code %d\n", rc);
     fflush(stdout);

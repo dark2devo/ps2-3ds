@@ -1,0 +1,692 @@
+/*
+ * gs_pica.c -- the GS's hardware back end on the 3DS: citro3d draws on
+ * the PICA200 for gs/gs_hw.c's triangles (gs/gs_hw.h), into off-screen
+ * render targets that stand in for the GS frame buffers, composed onto
+ * the top screen by textured quads. docs/ygo/gs.md, "The PICA200 back
+ * end", has the design and what is approximated.
+ *
+ *  - Targets: one RGBA8 texture in VRAM per (FBP, FBW, PSM), 512x512: the
+ *    GS's 640 columns are drawn at 0.8 (sx), its rows at 1.0 (sy); one
+ *    D24S8 buffer per ZBP, attached to whichever target draws with it.
+ *    Window y = GS y; the target is sampled as a texture with t = y / H.
+ *  - Vertices: clip coordinates on the CPU (x, y from the window, z = -Z
+ *    in [-1, 0], w = 1/Q), RGBA bytes, texcoords; triangles batched per
+ *    GSHwState into a linear-memory arena, one C3D_DrawArrays per batch.
+ *  - Colour: the combiner doubles the alpha it outputs (GS 0x80 -> 0xff),
+ *    so the blender's SRC/DST_ALPHA and the alpha test see GS alpha/128.
+ *    MODULATE is tex*vtx x2 (alpha x4 with TCC), DECAL tex, HIGHLIGHT a
+ *    second stage tex*vtx*2 + a; fog two stages (c*f, + fogcol*(1-f));
+ *    Cs*(1+X) (A=Cs B=0/Cd D=Cs) a stage c + c*X before the blender.
+ *  - Frames: a citro3d frame begins at the first draw after a present
+ *    (waiting for the previous one: vertex arena, textures freed since
+ *    and readbacks are then safe) and ends at the present.
+ */
+#include <3ds.h>
+#include <citro3d.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "gs.h"
+#include "gs_hw.h"
+#include "gs_pica.h"
+
+extern const u8 gs_pica_shbin[];
+extern const u32 gs_pica_shbin_size;
+
+#define RT_W 512
+#define RT_H 512
+#define ARENA_BYTES (1536 * 1024)
+#define MAX_TEX_FREE 256
+
+#define DISPLAY_TRANSFER_FLAGS                                                    \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |                               \
+     GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+typedef struct PV { float x, y, z, w; u8 r, g, b, a; float s, t; } PV;
+
+typedef struct PDepth { void *buf; } PDepth;
+typedef struct PTarget {
+    C3D_Tex tex;
+    C3D_RenderTarget *rt;
+    float sx, sy;
+    PDepth *depth;
+} PTarget;
+typedef struct PTex { C3D_Tex tex; } PTex;
+
+static DVLB_s *s_dvlb;
+static shaderProgram_s s_prog;
+static C3D_AttrInfo s_attr;
+static C3D_BufInfo s_buf;
+static C3D_RenderTarget *s_top;
+static PV *s_arena;
+static int s_used, s_first;            /* vertices in the arena, batch start */
+static int s_in_frame;
+static GSHwState s_cur;
+static int s_cur_ok;
+static PTarget *s_cur_t;
+static PTex *s_free[MAX_TEX_FREE];
+static int s_nfree;
+static u64 s_wait_ticks, s_frames, s_draws;
+static int s_shot_pending;
+static char s_shot_path[96];
+static u32 s_combiner_key[8];
+static int s_combiner_ok;
+
+/* ---- tiling ---- */
+
+static u8 s_morton[64];
+
+static void morton_init(void)
+{
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++)
+            s_morton[y * 8 + x] = (u8)((x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 |
+                                       (x & 4) << 2 | (y & 4) << 3);
+}
+
+/* offset (in pixels) of window pixel (x, y) in a w x h tiled buffer:
+ * rows are stored bottom-up (memory row = h - 1 - y), 8x8 Morton tiles */
+static inline u32 tile_off(int x, int y, int w, int h)
+{
+    int ym = h - 1 - y;
+    return (u32)((((ym >> 3) * (w >> 3) + (x >> 3)) << 6) + s_morton[((ym & 7) << 3) | (x & 7)]);
+}
+
+/* 0xAABBGGRR (GS byte order) -> PICA RGBA8 word 0xRRGGBBAA */
+static inline u32 to_pica(u32 v) { return __builtin_bswap32(v); }
+
+/* ---- frames ---- */
+
+static void free_deferred(void)
+{
+    for (int i = 0; i < s_nfree; i++) {
+        C3D_TexDelete(&s_free[i]->tex);
+        free(s_free[i]);
+    }
+    s_nfree = 0;
+}
+
+static void write_shot(void);
+
+static void frame_begin(void)
+{
+    if (s_in_frame)
+        return;
+    u64 t0 = svcGetSystemTick();
+    C3D_FrameBegin(0);
+    s_wait_ticks += svcGetSystemTick() - t0;
+    s_in_frame = 1;
+    s_used = s_first = 0;
+    s_cur_ok = 0;
+    s_cur_t = NULL;
+    s_combiner_ok = 0;
+    free_deferred();
+    if (s_shot_pending == 2)
+        write_shot();
+    C3D_BindProgram(&s_prog);
+    C3D_SetAttrInfo(&s_attr);
+    C3D_SetBufInfo(&s_buf);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthMap(true, -1.0f, 0.0f);
+}
+
+static void flush(void)
+{
+    if (s_used > s_first) {
+        C3D_DrawArrays(GPU_TRIANGLES, s_first, s_used - s_first);
+        s_draws++;
+    }
+    s_first = s_used;
+}
+
+static void frame_end(void)
+{
+    if (!s_in_frame)
+        return;
+    flush();
+    C3D_FrameEnd(0);
+    s_in_frame = 0;
+    s_frames++;
+}
+
+/* room for n more vertices: when the arena is full the frame is
+ * submitted and the next one waits for it */
+static void need(int n)
+{
+    if (s_used + n <= ARENA_BYTES / (int)sizeof(PV))
+        return;
+    frame_end();
+    frame_begin();
+}
+
+/* ---- the back end ---- */
+
+static void *be_target_create(uint32_t fbp, uint32_t fbw, int psm)
+{
+    PTarget *t = calloc(1, sizeof *t);
+    if (!t)
+        return NULL;
+    if (!C3D_TexInitVRAM(&t->tex, RT_W, RT_H, GPU_RGBA8)) {
+        printf("gspica: no VRAM for a %dx%d target (FBP %#x)\n", RT_W, RT_H, (unsigned)fbp);
+        free(t);
+        return NULL;
+    }
+    t->rt = C3D_RenderTargetCreateFromTex(&t->tex, GPU_TEXFACE_2D, 0, -1);
+    if (!t->rt) {
+        C3D_TexDelete(&t->tex);
+        free(t);
+        return NULL;
+    }
+    int gw = (int)fbw * 64;
+    t->sx = gw > RT_W ? (float)RT_W / (float)gw : 1.0f;
+    t->sy = 1.0f;
+    C3D_TexSetFilter(&t->tex, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetWrap(&t->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    frame_begin();
+    C3D_RenderTargetClear(t->rt, C3D_CLEAR_COLOR, 0, 0);
+    printf("gspica: target FBP %#x FBW %u PSM %#x -> %dx%d RGBA8 (scale %.2f x %.2f)\n",
+           (unsigned)fbp, (unsigned)fbw, psm, RT_W, RT_H, t->sx, t->sy);
+    (void)psm;
+    return t;
+}
+
+static void *be_depth_create(uint32_t zbp, uint32_t fbw, int zpsm)
+{
+    PDepth *d = calloc(1, sizeof *d);
+    if (!d)
+        return NULL;
+    d->buf = vramAlloc(C3D_CalcDepthBufSize(RT_W, RT_H, GPU_RB_DEPTH24_STENCIL8));
+    if (!d->buf) {
+        printf("gspica: no VRAM for a depth buffer (ZBP %#x)\n", (unsigned)zbp);
+        free(d);
+        return NULL;
+    }
+    printf("gspica: depth ZBP %#x PSM %#x -> D24S8\n", (unsigned)zbp, zpsm);
+    (void)fbw;
+    return d;
+}
+
+static GPU_TESTFUNC test_func(int f)
+{
+    static const GPU_TESTFUNC m[8] = { GPU_NEVER, GPU_ALWAYS, GPU_LESS, GPU_LEQUAL,
+                                       GPU_EQUAL, GPU_GEQUAL, GPU_GREATER, GPU_NOTEQUAL };
+    return m[f & 7];
+}
+
+static GPU_BLENDFACTOR blend_factor(int f)
+{
+    static const GPU_BLENDFACTOR m[8] = { GPU_ZERO, GPU_ONE, GPU_SRC_ALPHA,
+                                          GPU_ONE_MINUS_SRC_ALPHA, GPU_DST_ALPHA,
+                                          GPU_ONE_MINUS_DST_ALPHA, GPU_CONSTANT_ALPHA,
+                                          GPU_ONE_MINUS_CONSTANT_ALPHA };
+    return m[f & 7];
+}
+
+static inline u32 dbl(u32 a) { return a * 2 > 255 ? 255 : a * 2; }
+
+static void env_reset(int from)
+{
+    for (int i = from; i < 6; i++) {
+        C3D_TexEnv *e = C3D_GetTexEnv(i);
+        C3D_TexEnvInit(e);
+    }
+}
+
+/* the combiner for s: texture function, fog, the Cs*(1+X) stage */
+static void set_combiner(const GSHwState *s)
+{
+    u32 key[8] = { s->tme, s->tfx, s->tcc, s->fog, s->fog ? s->fogf : 0,
+                   s->fog ? s->fogcol : 0, s->src_scale, s->src_scale ? s->bfix : 0 };
+    if (s_combiner_ok && !memcmp(key, s_combiner_key, sizeof key))
+        return;
+    memcpy(s_combiner_key, key, sizeof key);
+    s_combiner_ok = 1;
+    int n = 0;
+    C3D_TexEnv *e = C3D_GetTexEnv(n++);
+    C3D_TexEnvInit(e);
+    if (!s->tme) {
+        C3D_TexEnvSrc(e, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
+        C3D_TexEnvFunc(e, C3D_Both, GPU_REPLACE);
+        C3D_TexEnvScale(e, C3D_Alpha, GPU_TEVSCALE_2);
+    } else {
+        C3D_TexEnvSrc(e, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+        switch (s->tfx) {
+        case 0: /* MODULATE */
+            C3D_TexEnvFunc(e, C3D_RGB, GPU_MODULATE);
+            C3D_TexEnvScale(e, C3D_RGB, GPU_TEVSCALE_2);
+            break;
+        case 1: /* DECAL */
+            C3D_TexEnvFunc(e, C3D_RGB, GPU_REPLACE);
+            break;
+        default: /* HIGHLIGHT(2): tex*vtx here, + a in the next stage */
+            C3D_TexEnvFunc(e, C3D_RGB, GPU_MODULATE);
+            break;
+        }
+        if (!s->tcc) {
+            C3D_TexEnvSrc(e, C3D_Alpha, GPU_PRIMARY_COLOR, 0, 0);
+            C3D_TexEnvFunc(e, C3D_Alpha, GPU_REPLACE);
+            C3D_TexEnvScale(e, C3D_Alpha, GPU_TEVSCALE_2);
+        } else if (s->tfx == 0) {
+            C3D_TexEnvFunc(e, C3D_Alpha, GPU_MODULATE);
+            C3D_TexEnvScale(e, C3D_Alpha, GPU_TEVSCALE_4);
+        } else if (s->tfx == 2) {
+            C3D_TexEnvFunc(e, C3D_Alpha, GPU_ADD);
+            C3D_TexEnvScale(e, C3D_Alpha, GPU_TEVSCALE_2);
+        } else {
+            C3D_TexEnvFunc(e, C3D_Alpha, GPU_REPLACE);
+            C3D_TexEnvScale(e, C3D_Alpha, GPU_TEVSCALE_2);
+        }
+        if (s->tfx >= 2) {
+            e = C3D_GetTexEnv(n++);
+            C3D_TexEnvInit(e);
+            C3D_TexEnvSrc(e, C3D_RGB, GPU_PRIMARY_COLOR, GPU_CONSTANT, GPU_PREVIOUS);
+            C3D_TexEnvOpRgb(e, GPU_TEVOP_RGB_SRC_ALPHA, GPU_TEVOP_RGB_SRC_COLOR,
+                            GPU_TEVOP_RGB_SRC_COLOR);
+            C3D_TexEnvFunc(e, C3D_RGB, GPU_MULTIPLY_ADD);
+            C3D_TexEnvScale(e, C3D_RGB, GPU_TEVSCALE_2);
+            C3D_TexEnvColor(e, 0x80808080);
+        }
+    }
+    if (s->fog) {
+        u32 f = s->fogf, nf = 255 - f;
+        u32 fc = s->fogcol;
+        u32 r = (fc & 255) * nf / 255, g = ((fc >> 8) & 255) * nf / 255,
+            b = ((fc >> 16) & 255) * nf / 255;
+        e = C3D_GetTexEnv(n++);
+        C3D_TexEnvInit(e);
+        C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+        C3D_TexEnvFunc(e, C3D_RGB, GPU_MODULATE);
+        C3D_TexEnvColor(e, f | f << 8 | f << 16 | 0xff000000u);
+        e = C3D_GetTexEnv(n++);
+        C3D_TexEnvInit(e);
+        C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+        C3D_TexEnvFunc(e, C3D_RGB, GPU_ADD);
+        C3D_TexEnvColor(e, r | g << 8 | b << 16 | 0xff000000u);
+    }
+    if (s->src_scale) {
+        /* c + c*X with X = As (the doubled output alpha) or FIX */
+        e = C3D_GetTexEnv(n++);
+        C3D_TexEnvInit(e);
+        if (s->src_scale == 2) {
+            u32 a = dbl(s->bfix);
+            C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, GPU_PREVIOUS);
+            C3D_TexEnvColor(e, a << 24);
+        } else {
+            C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+        }
+        C3D_TexEnvOpRgb(e, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA,
+                        GPU_TEVOP_RGB_SRC_COLOR);
+        C3D_TexEnvFunc(e, C3D_RGB, GPU_MULTIPLY_ADD);
+    }
+    env_reset(n);
+}
+
+static void bind_target(PTarget *t, PDepth *d)
+{
+    if (s_cur_t == t && (!d || t->depth == d))
+        return;
+    flush();
+    if (d && t->depth != d) {
+        t->rt->frameBuf.depthBuf = d->buf;
+        t->rt->frameBuf.depthFmt = GPU_RB_DEPTH24_STENCIL8;
+        t->depth = d;
+    }
+    C3D_FrameDrawOn(t->rt);
+    s_cur_t = t;
+}
+
+static void apply(const GSHwState *s)
+{
+    PTarget *t = s->target;
+    bind_target(t, s->depth);
+
+    /* scissor, in target pixels */
+    int x0 = (int)(s->sc_x0 * t->sx), y0 = (int)(s->sc_y0 * t->sy);
+    int x1 = (int)((s->sc_x1 + 1) * t->sx + 0.5f), y1 = (int)((s->sc_y1 + 1) * t->sy + 0.5f);
+    if (x1 > RT_W) x1 = RT_W;
+    if (y1 > RT_H) y1 = RT_H;
+    if (x0 <= 0 && y0 <= 0 && x1 >= RT_W && y1 >= RT_H)
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    else
+        C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)x0, (u32)y0, (u32)x1, (u32)y1);
+
+    GPU_WRITEMASK wm = (GPU_WRITEMASK)(s->color_mask & 15);
+    if (s->depth) {
+        if (s->zwrite)
+            wm = (GPU_WRITEMASK)(wm | GPU_WRITE_DEPTH);
+        C3D_DepthTest(true, test_func(s->ztest), wm);
+    } else {
+        C3D_DepthTest(false, GPU_ALWAYS, wm);
+    }
+    if (s->atest == GSHW_ALWAYS)
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    else
+        C3D_AlphaTest(true, test_func(s->atest), (int)dbl(s->aref));
+
+    static const GPU_BLENDEQUATION eq[3] = { GPU_BLEND_ADD, GPU_BLEND_SUBTRACT,
+                                             GPU_BLEND_REVERSE_SUBTRACT };
+    if (s->blend) {
+        C3D_AlphaBlend(eq[s->bop % 3], GPU_BLEND_ADD, blend_factor(s->bsrc),
+                       blend_factor(s->bdst), GPU_ONE, GPU_ZERO);
+        u32 a = dbl(s->bfix);
+        C3D_BlendingColor(a | a << 8 | a << 16 | a << 24);
+    } else {
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    }
+
+    set_combiner(s);
+    if (s->tme && s->tex) {
+        PTex *x = s->tex;
+        C3D_TexSetFilter(&x->tex, (s->linear & 1) ? GPU_LINEAR : GPU_NEAREST,
+                         (s->linear & 2) ? GPU_LINEAR : GPU_NEAREST);
+        C3D_TexSetWrap(&x->tex, s->clamp_s ? GPU_CLAMP_TO_EDGE : GPU_REPEAT,
+                       s->clamp_t ? GPU_CLAMP_TO_EDGE : GPU_REPEAT);
+        C3D_TexBind(0, &x->tex);
+    }
+}
+
+static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
+{
+    frame_begin();
+    need(n);
+    if (!s_cur_ok || memcmp(s, &s_cur, sizeof *s)) {
+        flush();
+        apply(s);
+        s_cur = *s;
+        s_cur_ok = 1;
+    }
+    PTarget *t = s->target;
+    float kx = 2.0f * t->sx / RT_W, ky = 2.0f * t->sy / RT_H;
+    float bx = (0.5f * t->sx) * (2.0f / RT_W) - 1.0f, by = (0.5f * t->sy) * (2.0f / RT_H) - 1.0f;
+    float iu = s->tme ? 1.0f / s->tex_w : 0.0f, iv = s->tme ? 1.0f / s->tex_h : 0.0f;
+    PV *o = s_arena + s_used;
+    for (int i = 0; i < n; i++, o++) {
+        float w = 1.0f / v[i].q;
+        o->x = (v[i].x * kx + bx) * w;
+        o->y = (v[i].y * ky + by) * w;
+        o->z = -v[i].z * w;
+        o->w = w;
+        o->r = v[i].r; o->g = v[i].g; o->b = v[i].b; o->a = v[i].a;
+        o->s = v[i].u * iu;
+        o->t = v[i].v * iv;
+    }
+    s_used += n;
+}
+
+static void *be_tex_create(const uint32_t *rgba, int w, int h)
+{
+    int pw = w < 8 ? 8 : w, ph = h < 8 ? 8 : h;
+    PTex *x = calloc(1, sizeof *x);
+    if (!x)
+        return NULL;
+    if (!C3D_TexInit(&x->tex, (u16)pw, (u16)ph, GPU_RGBA8)) {
+        free(x);
+        return NULL;
+    }
+    u32 *d = x->tex.data;
+    int fx = pw / w, fy = ph / h;   /* small textures: each texel repeated */
+    for (int y = 0; y < ph; y++) {
+        const uint32_t *row = rgba + (size_t)(y / fy) * w;
+        for (int xx = 0; xx < pw; xx++)
+            d[tile_off(xx, y, pw, ph)] = to_pica(row[xx / fx]);
+    }
+    GSPGPU_FlushDataCache(x->tex.data, (u32)pw * ph * 4);
+    return x;
+}
+
+static void be_tex_free(void *p)
+{
+    PTex *x = p;
+    if (s_nfree == MAX_TEX_FREE) {
+        /* rare: wait for the GPU so the list can be emptied */
+        frame_end();
+        frame_begin();
+    }
+    s_free[s_nfree++] = x;
+}
+
+/* read back w x h GS pixels: the GPU's work is finished first, then the
+ * target is read straight out of VRAM (nearest, scaled back to GS size) */
+static int be_download(void *p, int x, int y, int w, int h, uint32_t *rgba)
+{
+    PTarget *t = p;
+    frame_end();
+    frame_begin();
+    const u32 *src = t->tex.data;
+    for (int j = 0; j < h; j++) {
+        int ty = (int)((y + j) * t->sy);
+        if (ty >= RT_H) ty = RT_H - 1;
+        for (int i = 0; i < w; i++) {
+            int tx = (int)((x + i) * t->sx);
+            if (tx >= RT_W) tx = RT_W - 1;
+            rgba[j * w + i] = to_pica(src[tile_off(tx, ty, RT_W, RT_H)]);
+        }
+    }
+    return 1;
+}
+
+/* a quad in target window coordinates, with the current combiner */
+static void quad_pv(PV *o, float x0, float y0, float x1, float y1, float s0, float t0,
+                    float s1, float t1, float tw, float th)
+{
+    PV c[4];
+    for (int k = 0; k < 4; k++) {
+        float x = (k & 1) ? x1 : x0, y = (k & 2) ? y1 : y0;
+        c[k].x = x / tw * 2.0f - 1.0f;
+        c[k].y = y / th * 2.0f - 1.0f;
+        c[k].z = -0.5f;
+        c[k].w = 1.0f;
+        c[k].r = c[k].g = c[k].b = c[k].a = 255;
+        c[k].s = (k & 1) ? s1 : s0;
+        c[k].t = (k & 2) ? t1 : t0;
+    }
+    o[0] = c[0]; o[1] = c[1]; o[2] = c[2];
+    o[3] = c[1]; o[4] = c[3]; o[5] = c[2];
+}
+
+static void replace_combiner(int alpha_from_tex)
+{
+    C3D_TexEnv *e = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(e);
+    C3D_TexEnvSrc(e, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvFunc(e, C3D_Both, GPU_REPLACE);
+    (void)alpha_from_tex;
+    env_reset(1);
+    s_combiner_ok = 0;
+}
+
+static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
+{
+    PTarget *t = p;
+    int pw = 8, ph = 8;
+    while (pw < w) pw <<= 1;
+    while (ph < h) ph <<= 1;
+    if (pw > 1024 || ph > 1024)
+        return;
+    uint32_t *buf = calloc((size_t)pw * ph, 4);
+    if (!buf)
+        return;
+    for (int j = 0; j < h; j++)
+        memcpy(buf + (size_t)j * pw, rgba + (size_t)j * w, (size_t)w * 4);
+    PTex *x2 = be_tex_create(buf, pw, ph);
+    free(buf);
+    if (!x2)
+        return;
+    frame_begin();
+    need(6);
+    flush();
+    bind_target(t, NULL);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    replace_combiner(1);
+    C3D_TexSetFilter(&x2->tex, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexBind(0, &x2->tex);
+    quad_pv(s_arena + s_used, x * t->sx, y * t->sy, (x + w) * t->sx, (y + h) * t->sy, 0.0f, 0.0f,
+            (float)w / pw, (float)h / ph, RT_W, RT_H);
+    s_used += 6;
+    flush();
+    s_cur_ok = 0;
+    be_tex_free(x2);
+}
+
+/* the picture area on the top screen: 4:3, pillarboxed */
+#define PIC_X 40.0f
+#define PIC_W 320.0f
+#define PIC_H 240.0f
+
+static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
+{
+    frame_begin();
+    need(6 * 2);
+    flush();
+    u32 clr = ((bg & 255) << 24) | (((bg >> 8) & 255) << 16) | (((bg >> 16) & 255) << 8) | 0xff;
+    C3D_RenderTargetClear(s_top, C3D_CLEAR_ALL, clr, 0);
+    C3D_FrameDrawOn(s_top);
+    s_cur_t = NULL;
+    s_cur_ok = 0;
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    replace_combiner(1);
+    for (int i = 0; i < n; i++) {
+        PTarget *t = c[i].target;
+        if (c[i].alpha == 255) {
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+        } else if (c[i].alpha < 0) {
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                           GPU_ONE, GPU_ZERO);
+        } else {
+            u32 a = (u32)c[i].alpha;
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_CONSTANT_ALPHA,
+                           GPU_ONE_MINUS_CONSTANT_ALPHA, GPU_ONE, GPU_ZERO);
+            C3D_BlendingColor(a | a << 8 | a << 16 | a << 24);
+        }
+        C3D_TexSetFilter(&t->tex, GPU_LINEAR, GPU_LINEAR);
+        C3D_TexBind(0, &t->tex);
+        /* screen rectangle (x right, y down on the 400x240 top screen) */
+        float X0 = PIC_X + c[i].dx * PIC_W, X1 = X0 + c[i].dw * PIC_W;
+        float Y0 = c[i].dy * PIC_H, Y1 = Y0 + c[i].dh * PIC_H;
+        float s0 = c[i].x * t->sx / RT_W, s1 = (c[i].x + c[i].w) * t->sx / RT_W;
+        float t0 = c[i].y * t->sy / RT_H, t1 = (c[i].y + c[i].h) * t->sy / RT_H;
+        PV *o = s_arena + s_used;
+        PV q[4];
+        for (int k = 0; k < 4; k++) {
+            float X = (k & 1) ? X1 : X0, Y = (k & 2) ? Y1 : Y0;
+            /* Mtx_OrthoTilt(0, 400, 240, 0): the screen is rotated */
+            q[k].x = 1.0f - Y / 120.0f;
+            q[k].y = 1.0f - X / 200.0f;
+            q[k].z = -0.5f;
+            q[k].w = 1.0f;
+            q[k].r = q[k].g = q[k].b = q[k].a = 255;
+            q[k].s = (k & 1) ? s1 : s0;
+            q[k].t = (k & 2) ? t1 : t0;
+        }
+        o[0] = q[0]; o[1] = q[1]; o[2] = q[2];
+        o[3] = q[1]; o[4] = q[3]; o[5] = q[2];
+        s_used += 6;
+        flush();
+    }
+    frame_end();
+    if (s_shot_pending == 1)
+        s_shot_pending = 2;   /* written once the GPU is done (frame_begin) */
+}
+
+/* ---- screenshots: the top screen's target, read out of VRAM ---- */
+
+static void write_shot(void)
+{
+    s_shot_pending = 0;
+    FILE *f = fopen(s_shot_path, "wb");
+    if (!f)
+        return;
+    const u32 *fb = s_top->frameBuf.colorBuf;
+    static u8 row[400 * 3];
+    fprintf(f, "P6\n400 240\n255\n");
+    for (int sy = 0; sy < 240; sy++) {
+        for (int sx = 0; sx < 400; sx++) {
+            /* window x = 239 - sy, window y = 399 - sx (OrthoTilt) */
+            u32 v = fb[tile_off(239 - sy, 399 - sx, 240, 400)];
+            row[sx * 3] = (u8)(v >> 24);
+            row[sx * 3 + 1] = (u8)(v >> 16);
+            row[sx * 3 + 2] = (u8)(v >> 8);
+        }
+        fwrite(row, 1, sizeof row, f);
+    }
+    fclose(f);
+    printf("shot: %s\n", s_shot_path);
+}
+
+void gs_pica_shot(const char *path)
+{
+    snprintf(s_shot_path, sizeof s_shot_path, "%s", path);
+    s_shot_pending = 1;
+}
+
+static const GSHwBackend s_be = {
+    be_target_create, be_depth_create, be_draw, be_tex_create, be_tex_free,
+    be_download, be_upload, be_present,
+};
+
+static void hw_log(const char *line)
+{
+    printf("%s\n", line);
+}
+
+int gs_pica_init(void)
+{
+    morton_init();
+    if (!C3D_Init(0x100000)) {
+        printf("gspica: C3D_Init failed\n");
+        return 0;
+    }
+    s_top = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, -1);
+    if (!s_top) {
+        printf("gspica: no top-screen target\n");
+        return 0;
+    }
+    C3D_RenderTargetSetOutput(s_top, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+    s_dvlb = DVLB_ParseFile((u32 *)gs_pica_shbin, gs_pica_shbin_size);
+    shaderProgramInit(&s_prog);
+    shaderProgramSetVsh(&s_prog, &s_dvlb->DVLE[0]);
+    AttrInfo_Init(&s_attr);
+    AttrInfo_AddLoader(&s_attr, 0, GPU_FLOAT, 4);
+    AttrInfo_AddLoader(&s_attr, 1, GPU_UNSIGNED_BYTE, 4);
+    AttrInfo_AddLoader(&s_attr, 2, GPU_FLOAT, 2);
+    s_arena = linearAlloc(ARENA_BYTES);
+    if (!s_arena) {
+        printf("gspica: no linear memory for the vertex arena\n");
+        return 0;
+    }
+    BufInfo_Init(&s_buf);
+    BufInfo_Add(&s_buf, s_arena, sizeof(PV), 3, 0x210);
+    gs_hw_set_log(hw_log);
+    gs_hw_set_tex_budget(6u << 20);
+    gs_hw_set_backend(&s_be);
+    printf("gspica: GS on the GPU (targets %dx%d, arena %d KB, texture budget 6 MB), "
+           "linear %u KB free, VRAM %u KB free\n", RT_W, RT_H, ARENA_BYTES >> 10,
+           (unsigned)(linearSpaceFree() >> 10), (unsigned)(vramSpaceFree() >> 10));
+    return 1;
+}
+
+void gs_pica_present(void)
+{
+    gs_hw_present();
+}
+
+void gs_pica_stats(GSPicaStats *s)
+{
+    s->wait_ticks = s_wait_ticks;
+    s->frames = s_frames;
+    s->draws = s_draws;
+}
+
+void gs_pica_exit(void)
+{
+    frame_end();
+    gs_hw_set_backend(NULL);
+    C3D_Fini();
+}

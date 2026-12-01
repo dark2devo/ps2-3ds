@@ -87,7 +87,7 @@ typedef struct GSHwState {
     uint8_t blend;         /* 0: the source replaces the frame */
     uint8_t bop, bsrc, bdst;
     uint8_t bfix;          /* constant alpha for CONST_ALPHA, GS units */
-    uint8_t src_scale;     /* 1: the combiner outputs Cs*(1+X) (A=D=Cs) */
+    uint8_t src_scale;     /* the combiner outputs Cs*(1+X) (A=D=Cs): 1 X = As, 2 X = FIX */
     uint8_t tme, tfx, tcc; /* texture function (MODULATE, DECAL, ...) */
     uint8_t linear;        /* bilinear (MMAG; MMIN for minification) */
     uint8_t clamp_s, clamp_t;

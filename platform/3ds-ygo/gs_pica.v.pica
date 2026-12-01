@@ -1,0 +1,17 @@
+; gs_pica.v.pica -- the GS back end's vertex shader: the CPU has done the
+; transform (gs_pica.c writes clip coordinates with w = 1/Q, so the PICA's
+; perspective-correct interpolation gives the GS's S/Q, T/Q); colours
+; arrive as unsigned bytes and are scaled to 0..1.
+.constf k(0.00392156862745098, 0.0, 0.0, 1.0)
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.alias inpos v0
+.alias inclr v1
+.alias intc v2
+.proc main
+    mov outpos, inpos
+    mul outclr, k.xxxx, inclr
+    mov outtc0, intc
+    end
+.end

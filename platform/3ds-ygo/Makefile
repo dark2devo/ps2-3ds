@@ -48,7 +48,7 @@ RT_SRC  := $(wildcard $(ROOT)/ps2rt/*.c) $(wildcard $(ROOT)/platform/3ds-ygo/*.c
            $(ROOT)/ps2recomp/vu/vu_runtime.c \
            $(addprefix $(ROOT)/gs/,gs_mem.c gs_gif.c gs_draw.c gs_display.c gs_hw.c)
 RT_OBJ  := $(patsubst $(ROOT)/%.c,$(OUT)/%.o,$(RT_SRC)) \
-           $(OUT)/platform/3ds-ygo/coro_arm.o
+           $(OUT)/platform/3ds-ygo/coro_arm.o $(OUT)/platform/3ds-ygo/gs_pica.shbin.o
 RT_HDR  := $(wildcard $(ROOT)/ps2rt/*.h $(ROOT)/gs/*.h $(ROOT)/ps2recomp/vu/*.h \
            $(ROOT)/platform/3ds-ygo/*.h)
 
@@ -104,6 +104,14 @@ $(OUT)/%.o: $(ROOT)/%.s
 	@mkdir -p $(dir $@)
 	@echo $(notdir $<)
 	@$(CC) $(ARCH) -c $< -o $@
+
+# the GS back end's vertex shader (picasso, then bin2s: gs_pica_shbin[])
+$(OUT)/platform/3ds-ygo/gs_pica.shbin.o: $(ROOT)/platform/3ds-ygo/gs_pica.v.pica
+	@mkdir -p $(dir $@)
+	@echo $(notdir $<)
+	@$(DEVKITPRO)/tools/bin/picasso -o $(OUT)/platform/3ds-ygo/gs_pica.shbin $<
+	@cd $(OUT)/platform/3ds-ygo && $(DEVKITPRO)/tools/bin/bin2s gs_pica.shbin > gs_pica.shbin.s
+	@$(CC) $(ARCH) -c $(OUT)/platform/3ds-ygo/gs_pica.shbin.s -o $@
 
 clean:
 	rm -rf $(OUT)

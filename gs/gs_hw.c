@@ -416,7 +416,7 @@ static void map_blend(int a, int b, int c, int d)
     if (*e == '?') { S.approx |= GSHW_APPROX_BLEND; e++; }
     if (*e == 'S') {
         if (c == 1) S.approx |= GSHW_APPROX_BLEND;   /* Cs*(1+Ad) */
-        else S.src_scale = 1;
+        else S.src_scale = (u8)(c == 0 ? 1 : 2);
         e++;
     }
     S.bop = *e == 's' ? GSHW_BOP_SUB : *e == 'r' ? GSHW_BOP_REVSUB : GSHW_BOP_ADD;

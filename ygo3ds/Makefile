@@ -76,7 +76,7 @@ LIBS	:= -lctru -lm
 YGO_LIB	:= $(abspath $(TOPDIR)/../build-ygo/3ds/libygo.a)
 ifneq ($(wildcard $(YGO_LIB)),)
 CFLAGS	+=	-DYGO_HAVE_GAME -I$(TOPDIR)/../platform/3ds-ygo
-LIBS	:= $(YGO_LIB) -lctru -lm
+LIBS	:= $(YGO_LIB) -lcitro3d -lctru -lm
 endif
 
 #---------------------------------------------------------------------------------
