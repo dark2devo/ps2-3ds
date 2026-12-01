@@ -176,6 +176,11 @@ static u32 rect_pages(u32 bp, u32 bw, int psm, int x0, int x1, int y0, int y1, i
     return newest;
 }
 
+u32 gs_rect_newest(u32 bp, u32 bw, int psm, int x0, int x1, int y0, int y1)
+{
+    return rect_pages(bp, bw, psm, x0, x1, y0, y1, 0);
+}
+
 static u32 raw_texel(int psm, u32 bp, u32 bw, int u, int v)
 {
     switch (psm) {

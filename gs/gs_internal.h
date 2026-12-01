@@ -115,7 +115,8 @@ typedef struct GSState {
     u32 vid;           /* the last vertex's id */
     /* CLUT buffer: 512 halfwords (a CT32 entry is lo at i, hi at i+256) */
     u16 clut[512];
-    u64 clut_gen;      /* changes with every CLUT load (and gs_init) */
+    u64 clut_gen;      /* changes when a CLUT load changes the CLUT (and
+                          with gs_init) */
     u32 regs_gen;      /* changes with every register write but vertex
                           data, and with transfers (gs_hw.c's state) */
     u32 cbp0, cbp1;
@@ -135,6 +136,8 @@ extern GSState gs;
 void gs_trx_start(void);                    /* TRXDIR written */
 void gs_trx_write(const u8 *data, size_t n);/* HWREG / IMAGE bytes */
 void gs_clut_load(u64 tex0);                /* on TEX0/TEX2 with CLD */
+/* the newest write generation of the pages a rectangle of a buffer covers */
+u32 gs_rect_newest(u32 bp, u32 bw, int psm, int x0, int x1, int y0, int y1);
 
 /* gs_draw.c */
 void gs_vertex_kick(const GSVertex *v, int draw);

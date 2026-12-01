@@ -72,16 +72,20 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   and `shots=V1,V2,...` (`sdmc:/ygocmc_shot_VVVVV.ppm` of the presented
   picture, either GS), for unattended runs.
 * **Second core** (`threads.md`): `threads=2` in the config file runs
-  VIF1, VU1, the GIF, the GS front end, citro3d and the present on a
-  thread on core 2 (core 1 with `APT_SetAppCpuTimeLimit(80)` if core 2 is
-  refused), the EE on the main thread; the game sees exactly the serial
-  results (the screenshots are byte-identical). GPU GS only. Default:
-  `threads=1`, serial, until it has been tried on hardware. The speed line
-  then shows both cores: EE thread (EE+runtime, sound, wait) and GS thread
-  (VU, GS, present, VIF+other, idle). The VU and GS columns need `prof=1`
-  in the config file (two `svcGetSystemTick` per VU program, GIF transfer
-  and XGKICK, ~1 % slower); without it they read 0 and their time is in
-  EE+runtime (serial) or VIF+other (GS thread).
+  VIF1 and VU1 on a thread on core 2 (core 1 with
+  `APT_SetAppCpuTimeLimit(80)` if core 2 is refused); the GIF, the GS front
+  end, citro3d and the present run on the main thread while the EE waits
+  for the GS side. The game sees exactly the serial results (the
+  screenshots are byte-identical). GPU GS only. Default: `threads=1`,
+  serial, until it has been tried on hardware. The speed line then shows
+  both: main thread (EE+runtime, sound, GS, present, other wait, idle) and
+  VU thread (VU, VIF+other, idle). The serial line's VU and GS columns
+  and the VU thread's VU column need `prof=1` in the config file (two
+  `svcGetSystemTick` per VU program, GIF transfer and XGKICK, ~1 %
+  slower); without it they read 0 and their time is in EE+runtime
+  (serial) or VIF+other (VU thread). The main thread's GS column is its
+  time in the GS stage less the present either way (with `prof=1`,
+  measured; the rest is "other wait").
 * **Display (software GS)**: once per game frame (the first DISPFB flip after a frame
   step) `gs_readback_display_scaled` samples the displayed picture at
   320x240 (4:3, pillarboxed) and the host writes it into the top screen's
@@ -207,6 +211,11 @@ ARM11 time. In order of payoff:
    37-39 %, GS front end 31-36 %, VIF1 parser 23 %) while the EE waits
    ~83 %: next, split the GS thread (GS front end on the waiting main
    core) and a cheaper UNPACK.
+   **Done** (`perf.md`, "Making the GS thread cheaper"): streamed,
+   specialised UNPACK; VU registers in C locals; a cheaper GS front end;
+   threads=2 now runs VIF1/VU1 on core 2 and the GS front end with citro3d
+   on the main thread inside its waits. Title and menu: serial 23.7,
+   threads=2 41-42 vsync/s; the main thread is now the busy one.
 1. **GS -> PICA200** (the mapping table in `gs.md`): triangles, strips and
    sprites become citro3d draws into PICA render targets keyed by
    (FBP, FBW, PSM); the decoded-texture cache now in `gs_draw.c` (raw

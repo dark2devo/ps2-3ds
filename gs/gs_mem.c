@@ -385,15 +385,25 @@ static int psm_indexed(int psm)
            psm == GS_PSMT4HL || psm == GS_PSMT4HH;
 }
 
+/* the last CLUT load: if the next one reads the same entries from the
+ * same place and no page there was written since, the CLUT already holds
+ * what it would load */
+static struct {
+    int ok, cpsm, csm, eight, off;
+    u32 cbp, gen;
+    u64 texclut;
+} clut_last;
+
 void gs_clut_load(u64 tex0)
 {
     int psm = GS_BITS(tex0, 20, 6);
     u32 cbp = GS_BITS(tex0, 37, 14);
     int cpsm = GS_BITS(tex0, 51, 4), csm = GS_BITS(tex0, 55, 1);
     int csa = GS_BITS(tex0, 56, 5), cld = GS_BITS(tex0, 61, 3);
-    int eight, n, i, off;
+    int eight, n, i, off, changed = 0;
+    int rx0, rx1, ry0, ry1;
+    u32 rbw;
     if (!psm_indexed(psm)) return;
-    gs.clut_gen++;
     switch (cld) {
     case 1: break;
     case 2: gs.cbp0 = cbp; break;
@@ -412,9 +422,23 @@ void gs_clut_load(u64 tex0)
                             GS_BITS(gs.texclut, 6, 6) * 16, GS_BITS(gs.texclut, 12, 10),
                             GS_BITS(gs.texclut, 6, 6) * 16 + n - 1, GS_BITS(gs.texclut, 12, 10));
     }
+    /* the rectangle the entries come from (a download above has touched
+     * its pages if the GPU drew there) */
+    if (csm == 0) {
+        rbw = 1; rx0 = 0; ry0 = 0; rx1 = eight ? 15 : 7; ry1 = eight ? 15 : 1;
+    } else {
+        rbw = GS_BITS(gs.texclut, 0, 6);
+        rx0 = GS_BITS(gs.texclut, 6, 6) * 16; rx1 = rx0 + n - 1;
+        ry0 = ry1 = GS_BITS(gs.texclut, 12, 10);
+    }
     /* CT32: CSA picks one of 16 sets of 16 (the high halves live 256
      * halfwords up); CT16: one of 32 sets. 8-bit CLUTs ignore CSA. */
     off = eight ? 0 : (cpsm == GS_PSMCT32 ? (csa & 15) : csa) * 16;
+    if (clut_last.ok && clut_last.cbp == cbp && clut_last.cpsm == cpsm &&
+        clut_last.csm == csm && clut_last.eight == eight && clut_last.off == off &&
+        (csm == 0 || clut_last.texclut == (gs.texclut & 0x3fffff)) && rbw &&
+        gs_rect_newest(cbp, rbw, cpsm, rx0, rx1, ry0, ry1) <= clut_last.gen)
+        return;
     for (i = 0; i < n; i++) {
         int x, y;
         u32 bw = 1, v;
@@ -435,10 +459,22 @@ void gs_clut_load(u64 tex0)
         }
         v = gs_mem_read(cpsm == GS_PSMCT32 ? GS_PSMCT32 : cpsm, bp, bw, x, y);
         if (cpsm == GS_PSMCT32 || cpsm == GS_PSMCT24) {
-            gs.clut[(off + i) & 255] = (u16)v;
-            gs.clut[256 + ((off + i) & 255)] = (u16)(v >> 16);
+            u16 *lo = &gs.clut[(off + i) & 255], *hi = &gs.clut[256 + ((off + i) & 255)];
+            changed |= *lo != (u16)v || *hi != (u16)(v >> 16);
+            *lo = (u16)v;
+            *hi = (u16)(v >> 16);
         } else {
-            gs.clut[(off + i) & 511] = (u16)v;
+            u16 *e = &gs.clut[(off + i) & 511];
+            changed |= *e != (u16)v;
+            *e = (u16)v;
         }
     }
+    /* the palette caches (gs_draw.c, gs_hw.c) key on clut_gen */
+    if (changed) gs.clut_gen++;
+    clut_last.ok = 1;
+    clut_last.cbp = cbp; clut_last.cpsm = cpsm; clut_last.csm = csm;
+    clut_last.eight = eight; clut_last.off = off;
+    clut_last.texclut = gs.texclut & 0x3fffff;
+    /* later writes to these pages get a newer generation */
+    clut_last.gen = gs_gen++;
 }

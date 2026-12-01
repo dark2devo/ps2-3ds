@@ -234,7 +234,8 @@ per-core split comes from a second run with `prof=1`, which costs about
 | 2. VU fast mode: VF/VI/ACC/I in C locals | 3e46228 | 21.47 / 21.44 | 25.19 / 25.28 |
 | 3. GS front end: XGKICK in runs, strip vertices converted once, state compare by serial | 027cebd | 23.70 / 23.63 | 28.30 / 28.61 |
 | 4. threads=2: VU1 on core 2, the GS stage on the main thread in its waits | 180d348 | 23.58 / 23.76 | **40.78 / 42.41** |
-| GS interrupt check once per DMA kick (`threads.md`, the campaign's waits) | (this) | 23.58 / 23.76 | 40.91 / 42.13 |
+| GS interrupt check once per DMA kick (`threads.md`, the campaign's waits) | 9dbac9f | 23.58 / 23.76 | 40.91 / 42.13 |
+| CLUT loads skipped when nothing changed (no palette rebuild per state) | (this) | **23.87 / 23.96** | **40.98 / 43.08** |
 
 Where the time goes with `threads=2` (% of emulated wall time per core,
 title; the menu is within 1 point):
@@ -253,6 +254,8 @@ second core has only VU1 and the VIF1 parser:
 |---|---|---|---|---|---|---|---|---|---|
 | 4, title | 30.1 | 9.0 | 54.4 | 1.1 | 1.2 | 4.3 | 72.0 | 13.1 | 14.9 |
 | 4, menu | 32.0 | 9.2 | 56.0 | 1.1 | 1.1 | 0.4 | 74.3 | 13.6 | 12.1 |
+| CLUT, title | 30.7 | 9.2 | 55.5 | 1.1 | 1.2 | 2.2 | 74.2 | 13.7 | 12.2 |
+| CLUT, menu | 32.5 | 9.4 | 55.3 | 1.2 | 1.2 | 0.4 | 75.9 | 13.9 | 10.2 |
 
 **Step 1.** At the title the game UNPACKs ~13 000 vectors a vsync, almost
 all V3-32 (unmasked, or masked `0x40404040`: w from the row register),
@@ -330,30 +333,43 @@ sound 9 %, GS front end 54-56 %. The serial mode is unchanged (23.6 /
 23.8). Screenshots byte-identical in both modes; PC frames byte-identical,
 serial and `--threads 2`.
 
+**CLUT loads.** Every TEX0 write of an indexed texture bumped
+`gs.clut_gen`, even when it loaded nothing (CLD 0, or CLD 4/5 with CBP0/1
+unchanged) or reloaded the same entries, so `gs_hw.c` rebuilt and hashed
+the 256-entry palette at nearly every state build, and `gs_clut_load`
+swizzled 256 reads each time. Now a load is skipped when it would read
+the same entries from the same place and no page there was written since
+the last load (page write generations, as the decoded-texture cache; a
+render target over the CLUT is downloaded first, as before), and
+`clut_gen` moves only when the CLUT's contents change. On the PC replay of
+the title/menu GS dump through `gs_hw.c` with a mock `be_draw`: 0.40 ->
+0.38 ms a field. PC frames and Azahar screenshots byte-identical.
+
 ## What is left, and the next steps
 
-At the title and menu, serial, the ARM11 time is split three ways: VU1
-35 %, EE code and the runtime (with the VIF1 parser) 32 %, the GS front end
-and citro3d 28 % (~16.2 vsync/s at a 100 % clock). With the GS side on
-core 2 (18.1 vsync/s) the GS thread is the bottleneck. Next:
+After the steps above, Azahar at a 100 % clock, title and menu: serial
+23.6-23.8 vsync/s (16.2 before), threads=2 40.9-42.4 (18.1 before). With
+threads=2 the main thread is now the busy one (idle 0.4-4 %): EE code and
+runtime 30-32 %, the SPU2 mixer and ndsp 9 %, the GS front end and citro3d
+55-56 %, present 1 %; core 2 runs VU1 (72-74 %) and the VIF1 parser
+(13 %) and idles 12-15 %. Next, in order of payoff:
 
-* **Split the GS thread in two.** The EE core waits ~83 % of the time. A
-  second queue from the VU1 thread (XGKICK/DIRECT/PATH3 packets) to a GS
-  front-end stage that runs on the main core while the EE waits (or on
-  core 1) would take the GS front end's ~33 % off core 2; the CSR wait
-  then needs both stages done. Bound at the title: ~1.6x over serial.
-* **Cheaper VIF1 UNPACK** (~23 % of the GS thread): unpack straight into
-  VU memory without the staging copy, specialised per format (V4-32,
-  V3-32, V2-16, V4-8 without mask/mode), and copying less into the queue
-  (reference the EE's DMA data when the game provably does not reuse it
-  before the next wait).
-* **More VU work**: the remaining cost is mostly memory traffic (each VF
-  lane is loaded from and stored to `VUState`; stores to the data memory
-  stop the compiler from keeping VF lanes in registers). Caching VF lanes
-  in locals within a block (spilled at XGKICK and exits), and a cheaper
-  CLIP/Q pipeline, are the next steps; then HLE of the hottest chains
-  (TRANS_MV/MP/MT + VIEWPORT_KICK_END_ARRAY) as PICA200 vertex shaders
-  (`vu-microcode.md`, section 6).
-* **EE register caching** in the recompiler: only ~13 % at the title now,
-  but 70-86 % on the 2D memory-card screen, where the game spins in its
-  own loops.
+* **The GS front end on the main thread** (~56 %, ~6.7 ms of emulated
+  time a vsync for ~3 300 primitives): what is left is per primitive --
+  the GIF tag and register walk, `vertex()` and the vertex queue's struct
+  copies (a strip shifts two 44-byte vertices per vertex), `gs_hw_kick`
+  and the call into `be_draw` per triangle. Batching a whole strip into
+  one back-end call, a ring index instead of the queue shifts, and a
+  PACKED fast path for the game's fixed register lists (ST, RGBAQ, XYZ2)
+  are the next steps; on the PC replay of the title/menu dump (gs_hw with
+  a mock of `be_draw`) the front end costs ~0.4 ms a field.
+* **Sound off the main thread**: the SPU2 mixer and ndsp take 9 % of the
+  main thread and core 2 idles 12-15 %; the mixer could run there if what
+  it writes back (SPU2 status, IRQ) is kept on the EE side.
+* **VU1** (core 2, 72-74 %): the hot chains as PICA200 vertex shaders
+  (`vu-microcode.md`, section 6) would remove both VU1 and most of the GS
+  front end's per-vertex work; a cheaper CLIP/Q pipeline in the fast mode.
+* **EE register caching** in the recompiler: 30 % of the main thread at
+  the title now, 70-86 % on the 2D memory-card screen.
+* Measure on a New 3DS: Azahar models a second core as a full-speed
+  parallel core and charges nothing for the GPU (see "The second core").
