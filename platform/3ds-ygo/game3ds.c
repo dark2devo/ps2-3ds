@@ -1,8 +1,8 @@
 /*
  * game3ds.c -- the recompiled Yu-Gi-Oh! CMC on the New 3DS: ps2rt's host.
  *
- * Display: the GS model renders in software (gs/); whenever the game flips
- * (DISPFB changes), gs_readback_display's 640x448 picture is scaled
+ * Display: the GS model renders in software (gs/); once per game frame
+ * (the first DISPFB flip after a frame step), gs_readback_display's 640x448 picture is scaled
  * (nearest) to 320x240 -- 4:3, pillarboxed -- into the top screen's BGR8
  * framebuffer. No host vsync wait: the game runs on virtual time and as
  * fast as the CPU allows.
@@ -12,6 +12,10 @@
  * Circle Pad left stick, C-Stick right stick). START+SELECT together quit.
  * An input script (ps2rt/pad.c format) in sdmc:/ygocmc_input.txt is
  * played on top, for unattended runs.
+ *
+ * Memory card: slot 1 is the directory sdmc:/ygocmc_save/mc0 (ps2rt/
+ * memcard.c through rt_fs, created when missing; an empty card makes the
+ * game offer to create its system save data -- A answers yes).
  *
  * Speed: once a real second, the game's vsyncs per second and the host
  * time split (EE code and the rest of the runtime / VU programs / GS
@@ -32,6 +36,10 @@
 #include "ygo_game.h"
 
 #define INPUT_SCRIPT "sdmc:/ygocmc_input.txt"
+/* the memory card in slot 1 (ps2rt/memcard.c, created when missing):
+ * beside the disc folder, not in it -- cdvd.c maps every file under
+ * sdmc:/YGOCMC/ onto the virtual disc */
+#define MEMCARD_DIR  "sdmc:/ygocmc_save/mc0"
 
 #define TOP_W 400
 #define TOP_H 240
@@ -49,7 +57,7 @@ static uint16_t s_buttons;
 static uint8_t s_sticks[4] = { 0x80, 0x80, 0x80, 0x80 };
 
 /* presentation */
-static uint32_t s_last_flips = ~0u, s_last_present_vsync;
+static uint32_t s_last_flips = ~0u, s_last_steps = ~0u, s_last_present_vsync;
 static uint64_t s_t_readback, s_t_present;
 static unsigned s_presents;
 
@@ -236,8 +244,12 @@ static void on_frame(uint32_t vsync, void *user)
         rt.quit = 1;
         return;
     }
-    if (rt.flips != s_last_flips || vsync - s_last_present_vsync >= 60) {
+    /* a new picture: once per game frame (the game flips every field and
+     * steps every other one), or every 60 fields when nothing flips */
+    if ((rt.flips != s_last_flips && rt.frame_steps != s_last_steps) ||
+        vsync - s_last_present_vsync >= 60) {
         s_last_flips = rt.flips;
+        s_last_steps = rt.frame_steps;
         s_last_present_vsync = vsync;
         present();
     }
@@ -306,6 +318,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     cfg.on_frame = on_frame;
     cfg.pad_read = pad_read;
     cfg.clock = clock_ticks;
+    cfg.memcard_dir = MEMCARD_DIR;
+    printf("memory card (slot 1): %s\n", MEMCARD_DIR);
     if (stat(INPUT_SCRIPT, &st) == 0) {
         cfg.input_script = INPUT_SCRIPT;
         printf("input script: %s\n", INPUT_SCRIPT);
