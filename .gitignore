@@ -40,3 +40,7 @@ Thumbs.db
 
 # The retail disc, extracted a few files at a time by zdir_extract.py --retail
 extracted-retail/
+
+# Local disc mounts and generated SD card folders
+/iso/
+/sdcard/
