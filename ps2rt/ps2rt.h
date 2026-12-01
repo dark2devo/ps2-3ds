@@ -14,6 +14,9 @@ typedef struct Ps2rtConfig {
     unsigned    trace;          /* RT_T_* bits */
     uint32_t    max_frames;     /* stop after this many game frame steps */
     uint64_t    max_vsyncs;     /* and/or vsyncs (0 = no limit) */
+    void      (*on_frame)(uint32_t vsync, void *user);  /* each vblank */
+    void       *on_frame_user;
+    const char *probe;          /* "ADDR,ADDR..." or "all": log entries */
 } Ps2rtConfig;
 
 /* "syscalls,rpc,dma,gs,irq,thread,hw,file,all" -> trace bits */

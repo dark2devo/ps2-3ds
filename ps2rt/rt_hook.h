@@ -12,6 +12,11 @@
 extern uint64_t rt_cycles, rt_next_event;
 void rt_loop_event(EECtx *ctx);
 
+extern int rt_probe;
+void rt_func_entry(EECtx *ctx, uint32_t addr);
+#define EE_FUNC_ENTRY(ctx, addr) \
+    do { if (rt_probe) rt_func_entry(ctx, addr); } while (0)
+
 #define RT_LOOP_CYCLES 32u
 #define EE_LOOP_HOOK(ctx) \
     do { if ((rt_cycles += RT_LOOP_CYCLES) >= rt_next_event) \

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "rt.h"
+#include "gs.h"
 
 static const uint32_t dma_base[10] = {
     0x8000, 0x9000, 0xA000, 0xB000, 0xB400, 0xC000, 0xC400, 0xC800,
@@ -35,14 +36,6 @@ void rt_dmac_set_cis(int ch)
     rt.d_stat |= 1u << ch;
     if (rt.d_stat & (1u << (ch + 16)))
         kick_poll();
-}
-
-void rt_gs_raise(uint32_t bits)
-{
-    rt.gs_csr |= bits;
-    /* IMR bits 8..12 mask SIGNAL, FINISH, HSINT, VSINT, EDWINT */
-    if (bits & ~(uint32_t)(rt.gs_imr >> 8) & 0x1fu)
-        rt_intc_raise(0);
 }
 
 /* ---- timers -------------------------------------------------------------- */
@@ -151,11 +144,9 @@ void rt_hw_events(void)
 void rt_hw_vblank_start(void)
 {
     rt.vsync_count++;
-    rt_rec_flush_frame();
-    rt_rec(RT_REC_VSYNC, rt.vsync_count, 0, NULL, 0);
-    rt.gs_field ^= 1;
+    rt_frame_end();
     rt_intc_raise(2);
-    rt_gs_raise(1u << 3);           /* VSINT */
+    rt_gs_vsync();                  /* FIELD, VSINT -> INTC 0 if unmasked */
     rt_pad_vblank();
     if (rt.vsync_flag_ptr) {
         rt_wr32(rt.vsync_flag_ptr, 1);
@@ -203,57 +194,31 @@ static const char *gs_name(uint32_t off)
     return "?";
 }
 
+/* the GS model (gs/) owns the registers; CSR gets the FIFO-empty state and
+ * the revision/id the hardware reports */
 uint64_t rt_gs_read(uint32_t addr)
 {
     uint32_t off = addr & 0x1ff0;
-    if (off < 0x1000)
-        return rt.gs_priv[(off >> 4) & 15];
-    switch (off) {
-    case 0x1000:
-        return (rt.gs_csr & 0x1f) | ((uint64_t)rt.gs_field << 13) |
-               0x4000u | (0x1bu << 16) | (0x55u << 24);
-    case 0x1010:
-        return rt.gs_imr;
-    case 0x1080:
-        return rt.gs_siglblid;
-    }
-    rt_unimpl(0x12000000u | off, "GS read %08x\n", addr);
-    return 0;
+    uint64_t v = gs_read_priv(off);
+    if (off == 0x1000)
+        v = (v & 0x3fffu) | 0x4000u | (0x1bu << 16) | (0x55u << 24);
+    return v;
 }
 
 void rt_gs_write(uint32_t addr, uint64_t v)
 {
     uint32_t off = addr & 0x1ff0;
-    rt_rec(RT_REC_PRIV, 0x12000000u | off, 0, &v, 8);
     rt_trace(RT_T_GS, "GS %s = %016llx\n", gs_name(off),
              (unsigned long long)v);
     if (off < 0x1000) {
         int i = (off >> 4) & 15;
-        if ((i == 7 || i == 9) && rt.gs_priv[i] != v) {
+        if ((i == 7 || i == 9) && gs_read_priv(off) != v) {
             rt.flips++;
             rt_trace(RT_T_GS, "flip %u: %s = %016llx (vsync %u)\n", rt.flips,
                      gs_name(off), (unsigned long long)v, rt.vsync_count);
         }
-        rt.gs_priv[i] = v;
-        return;
     }
-    switch (off) {
-    case 0x1000:
-        if (v & 0x200)      /* RESET */
-            rt.gs_csr = 0;
-        rt.gs_csr &= ~(v & 0x1f);
-        return;
-    case 0x1010:
-        rt.gs_imr = v & 0x7f00;
-        return;
-    case 0x1040:
-        return;
-    case 0x1080:
-        rt.gs_siglblid = v;
-        return;
-    }
-    rt_unimpl(0x12100000u | off, "GS write %08x = %llx\n", addr,
-              (unsigned long long)v);
+    rt_gs_priv_write(off, v);
 }
 
 /* ---- the 0x1000xxxx block ----------------------------------------------- */
@@ -432,7 +397,6 @@ void rt_hw_write(EECtx *ctx, uint32_t addr, uint64_t v64, int size)
 
 void rt_hw_init(void)
 {
-    rt.gs_imr = 0x7f00;
     rt.d_ctrl = 0;
     for (int i = 0; i < 4; i++) {
         rt.tim[i].next = ~0ull;

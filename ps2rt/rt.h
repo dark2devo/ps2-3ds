@@ -98,9 +98,6 @@ typedef struct RtCallback {
     uint32_t func, arg, gp;
 } RtCallback;
 
-/* ---- the frame recorder (for the GS renderer) ----------------------- */
-enum { RT_REC_PRIV = 1, RT_REC_DMA = 2, RT_REC_GIF = 3, RT_REC_FIFO = 4,
-       RT_REC_VSYNC = 5, RT_REC_VU1 = 6 };
 
 /* ---- the runtime ------------------------------------------------------ */
 typedef struct Rt {
@@ -145,9 +142,6 @@ typedef struct Rt {
              uint64_t done_at; int busy; } dma[10];
     struct { uint32_t count, mode, comp, hold; uint64_t base;
              uint64_t next; } tim[4];
-    uint64_t gs_priv[0x10];        /* 0x12000000 + 0x10*i */
-    uint64_t gs_csr, gs_imr, gs_siglblid;
-    uint32_t gs_field;
     uint32_t vif_stat[2], vif_fbrst[2], vif_err[2], vif_mark[2];
     uint32_t gif_ctrl, gif_mode;
     uint32_t hw_misc[0x10000 / 4];  /* plain storage for 0x10000000..ffff */
@@ -160,10 +154,9 @@ typedef struct Rt {
     uint32_t frame_steps;           /* calls of the game's frame step */
     uint32_t flips;                 /* DISPFB changes */
 
-    /* recorder */
-    uint8_t *rec;
-    size_t   rec_len, rec_cap;
-    uint32_t rec_frame;
+    /* per-frame callback (the platform writes images) */
+    void   (*on_frame)(uint32_t vsync, void *user);
+    void    *on_frame_user;
 } Rt;
 
 extern Rt rt;
@@ -225,7 +218,6 @@ void     rt_hw_vblank_end(void);
 void     rt_hw_events(void);
 uint64_t rt_hw_next_event(void);
 void     rt_intc_raise(int cause);
-void     rt_gs_raise(uint32_t csr_bits);
 void     rt_dmac_set_cis(int ch);
 
 /* dma.c */
@@ -233,10 +225,18 @@ void rt_dma_kick(int ch);
 void rt_dma_fifo_write(int which, const uint8_t *qw);   /* 0 VIF0 1 VIF1 2 GIF */
 
 /* record.c */
-void rt_rec(uint32_t kind, uint32_t a, uint32_t b, const void *data,
-            uint32_t len);
-void rt_rec_flush_frame(void);
+void rt_frame_end(void);         /* at each vblank: index, frame callback */
 void rt_rec_close(void);
+
+/* gsvu.c */
+void rt_gsvu_init(void);
+void rt_gsvu_close(void);
+void rt_gif(int path, const uint8_t *p, uint32_t nqw);
+void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee_addr);
+void rt_gs_priv_write(uint32_t off, uint64_t v);
+void rt_gs_vsync(void);
+void rt_gs_frame_stats(unsigned out[4]);
+void rt_vu1_start(uint32_t addr);
 
 /* sif.c / iop servers */
 void rt_sif_init(void);

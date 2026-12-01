@@ -283,8 +283,7 @@ uint32_t ee_vu_ctrl_read(EECtx *ctx, int reg)
 void ee_vu_ctrl_write(EECtx *ctx, int reg, uint32_t v)
 {
     if (reg == EE_VI_CMSAR1) {
-        rt_unimpl(0xc1000000u, "VU1 start (CMSAR1 %04x) at %08x: VU1 is a "
-                  "stub\n", v, ctx->pc);
+        rt_vu1_start((v & 0xffffu) * 8u);
         return;
     }
     if (reg == EE_VI_FBRST)

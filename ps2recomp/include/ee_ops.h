@@ -42,6 +42,12 @@
 #define EE_LOOP_HOOK(ctx) ((void)0)
 #endif
 
+/* Hook at every function entry (after the declarations): for call tracing
+ * and probes in a debugging runtime. */
+#ifndef EE_FUNC_ENTRY
+#define EE_FUNC_ENTRY(ctx, addr) ((void)0)
+#endif
+
 #define R(n) (ctx->r[n])
 
 /* ---- memory -------------------------------------------------------- */

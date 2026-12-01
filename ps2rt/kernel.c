@@ -188,7 +188,6 @@ void rt_kernel_syscall(EECtx *ctx, int32_t num)
     /* ---- system ---- */
     case 2:     /* SetGsCrt(interlace, mode, ffmd) */
         rt_trace(RT_T_GS, "SetGsCrt(%u, %u, %u)\n", a0, a1, a2);
-        rt.gs_priv[2] = ((uint64_t)a0 << 32) | (a1 << 8) | a2; /* shadow */
         return;
     case 4:     /* Exit */
         rt_log("Exit(%d) at %08x\n", (int)a0, ctx->pc);
@@ -569,10 +568,10 @@ void rt_kernel_syscall(EECtx *ctx, int32_t num)
         r = 0;
         break;
     case 112: case -112:    /* (i)GsGetIMR */
-        r = (int32_t)(uint32_t)rt.gs_imr;
+        r = (int32_t)(uint32_t)rt_gs_read(0x12001010u);
         break;
     case 113: case -113:    /* (i)GsPutIMR */
-        rt.gs_imr = a0;
+        rt_gs_priv_write(0x1010, a0);
         rt_trace(RT_T_GS, "GsPutIMR(%04x)\n", a0);
         r = 0;
         break;

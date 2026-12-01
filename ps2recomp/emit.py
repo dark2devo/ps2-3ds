@@ -146,10 +146,12 @@ class FuncEmitter(object):
                 lines.append("    " + self._jump(succ, pc))
             chunks.append((pc, lines))
         out = ["void %s(EECtx *ctx)\n{" % (cname or "f_%08x" % f.addr)]
+        entry_hook = "    EE_FUNC_ENTRY(ctx, 0x%08xu);" % f.addr
         if need_c:
             out.append("    int c_;")
         if need_t:
             out.append("    uint32_t t_;")
+        out.append(entry_hook)
         if emitted[0] != f.addr:
             # the body reaches below its entry (a j back to code before it):
             # the C is in address order, so start with a jump to the entry

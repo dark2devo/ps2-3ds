@@ -91,6 +91,46 @@ unsigned ps2rt_parse_trace(const char *s)
     return bits;
 }
 
+/* ---- probes: log entries of chosen functions --------------------------- */
+
+int rt_probe;
+static uint32_t probes[64];
+static int nprobes, probe_all;
+
+void rt_func_entry(EECtx *ctx, uint32_t addr)
+{
+    if (!probe_all) {
+        int i;
+        for (i = 0; i < nprobes; i++)
+            if (probes[i] == addr)
+                break;
+        if (i == nprobes)
+            return;
+    }
+    rt_log("call %08x ra %08x a0 %08x a1 %08x a2 %08x thread %d%s vsync %u\n",
+           addr, ctx->r[31].w[0], ctx->r[4].w[0], ctx->r[5].w[0],
+           ctx->r[6].w[0], rt.cur ? rt_thread_id(rt.cur) : 0,
+           rt.in_irq ? " (irq)" : "", rt.vsync_count);
+}
+
+static void parse_probes(const char *s)
+{
+    if (!s)
+        return;
+    rt_probe = 1;
+    if (!strcmp(s, "all")) {
+        probe_all = 1;
+        return;
+    }
+    while (*s && nprobes < 64) {
+        char *e;
+        probes[nprobes++] = (uint32_t)strtoul(s, &e, 16);
+        s = *e == ',' ? e + 1 : e;
+        if (e == s && *s != ',')
+            break;
+    }
+}
+
 /* ---- ELF ------------------------------------------------------------------ */
 
 static uint32_t rd32le(const uint8_t *p)
@@ -160,16 +200,14 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.max_frames = cfg->max_frames;
     rt.max_vsyncs = cfg->max_vsyncs;
     rt_cycles = 0;
+    parse_probes(cfg->probe);
     rt_next_event = 0;
     rt.ram = (uint8_t *)calloc(1, EE_RAM_SIZE);
     rt.spr = (uint8_t *)calloc(1, EE_SPR_SIZE);
-    rt.vu0mem = (uint8_t *)calloc(1, 0x1000);
-    rt.vu0code = (uint8_t *)calloc(1, 0x1000);
-    rt.vu1mem = (uint8_t *)calloc(1, 0x4000);
-    rt.vu1code = (uint8_t *)calloc(1, 0x4000);
     rt.iop_ram = (uint8_t *)calloc(1, RT_IOP_RAM_SIZE);
-    if (!rt.ram || !rt.spr || !rt.vu0mem || !rt.vu0code || !rt.vu1mem ||
-        !rt.vu1code || !rt.iop_ram) {
+    rt.on_frame = cfg->on_frame;
+    rt.on_frame_user = cfg->on_frame_user;
+    if (!rt.ram || !rt.spr || !rt.iop_ram) {
         rt_log("out of memory\n");
         return 1;
     }
@@ -186,6 +224,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     if (cfg->input_script && rt_pad_load_script(cfg->input_script) < 0)
         rt_log("cannot read input script %s\n", cfg->input_script);
     rt_hw_init();
+    rt_gsvu_init();
     rt_kernel_init();
     rt_sif_init();
     rt_sched_init();

@@ -346,6 +346,28 @@ void rt_loop_event(EECtx *ctx)
     rt_poll(ctx);
 }
 
+/* a heuristic guest backtrace: words on the stack that are return addresses
+ * (the instruction two before is a jal or jalr) */
+static void backtrace(const EECtx *c, uint32_t top)
+{
+    uint32_t sp = c->r[29].w[0] & 0x01fffff0u;
+    if (!top || top > EE_RAM_SIZE || sp >= top)
+        return;
+    rt_log("    stack:");
+    int n = 0;
+    for (uint32_t a = sp; a < top && n < 24; a += 4) {
+        uint32_t v = rt_rd32(a);
+        if (v < 0x00100008u || v >= 0x003d8750u || (v & 3))
+            continue;
+        uint32_t w = rt_rd32(v - 8);
+        if ((w >> 26) == 3 || (w & 0xfc00003fu) == 9) {
+            rt_log(" %08x", v);
+            n++;
+        }
+    }
+    rt_log("\n");
+}
+
 static void dump_threads(void)
 {
     for (int i = 1; i < RT_MAX_THREADS; i++) {
@@ -355,6 +377,7 @@ static void dump_threads(void)
         rt_log("  thread %d: status %d prio %d entry %08x wait %d/%d pc %08x"
                " ra %08x\n", i, t->status, t->prio, t->entry, t->wait_type,
                t->wait_id, t->ctx.pc, t->ctx.r[31].w[0]);
+        backtrace(&t->ctx, t->stack + t->stack_size);
     }
 }
 
