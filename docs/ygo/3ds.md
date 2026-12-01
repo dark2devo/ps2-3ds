@@ -71,6 +71,14 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   software GS below. The config file also takes `vsyncs=N` (stop there)
   and `shots=V1,V2,...` (`sdmc:/ygocmc_shot_VVVVV.ppm` of the presented
   picture, either GS), for unattended runs.
+* **Second core** (`threads.md`): `threads=2` in the config file runs
+  VIF1, VU1, the GIF, the GS front end, citro3d and the present on a
+  thread on core 2 (core 1 with `APT_SetAppCpuTimeLimit(80)` if core 2 is
+  refused), the EE on the main thread; the game sees exactly the serial
+  results (the screenshots are byte-identical). GPU GS only. Default:
+  `threads=1`, serial, until it has been tried on hardware. The speed line
+  then shows both cores: EE thread (EE+runtime, sound, wait) and GS thread
+  (VU, GS, present, VIF+other, idle).
 * **Display (software GS)**: once per game frame (the first DISPFB flip after a frame
   step) `gs_readback_display_scaled` samples the displayed picture at
   320x240 (4:3, pillarboxed) and the host writes it into the top screen's
@@ -190,6 +198,12 @@ ARM11 time. In order of payoff:
    13 %, the GS front end and citro3d 12 % (`perf.md`). Next: 3., then 2.
    **3. done** (the VU fast mode, `perf.md`): title and menu 16.4 vsync/s
    (was 6.7), boot to the menu 85 s; VU1 35 %, EE 32 %, GS 28 %.
+   **2. done** (`threads.md`, `perf.md` "The second core"): with
+   `threads=2` the GS side runs on core 2; title and menu 18.1 vsync/s
+   (serial 16.2, same build), +12 %. The GS thread is now saturated (VU1
+   37-39 %, GS front end 31-36 %, VIF1 parser 23 %) while the EE waits
+   ~83 %: next, split the GS thread (GS front end on the waiting main
+   core) and a cheaper UNPACK.
 1. **GS -> PICA200** (the mapping table in `gs.md`): triangles, strips and
    sprites become citro3d draws into PICA render targets keyed by
    (FBP, FBW, PSM); the decoded-texture cache now in `gs_draw.c` (raw

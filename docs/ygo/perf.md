@@ -165,16 +165,77 @@ packets are bit-identical to the exact mode's (3 510 recorded programs,
 nothing reads and a few intermediate VF/memory words differ. The 3DS
 screenshots of the title and the menu look the same as before.
 
+## The second core
+
+`threads=2` in `sdmc:/ygocmc_config.txt` (`threads.md`: design and sync
+points): VIF1, VU1, the GIF, the GS front end and citro3d on a thread on
+core 2, the EE on the main thread. Same build (13d1ee1), same SD card and
+input as above (START at vsync 1500), Azahar 2127.0.1 New 3DS, 100 % clock,
+vsync/s from the speed lines (emulated ARM11 ticks):
+
+| mode | title (~1360..1460) | menu (~1710..1910) | boot to vsync 2100 |
+|---|---|---|---|
+| serial (`threads=1`) | 16.18 | 16.19 | 91.5 s |
+| threaded (`threads=2`) | **18.05** | **18.12** | 90.9 s (first run, without the busy-time clock: title 18.49, menu 18.62) |
+
++12 % at the title and menu (+14 % without the per-record busy-time
+measurement, two `svcGetSystemTick` per queue record). Screenshots at
+vsyncs 1400 and 1900 are byte-identical between the two modes; a threaded
+run to vsync 6000 (title, menu, back to the title after the menu's idle
+time-out) ran without a hang, 41 863 waits for the GS thread.
+
+Where the time goes, threaded (% of emulated wall time on each core):
+
+| screen | EE thread: EE + runtime | sound | waiting for the GS thread | GS thread: VU1 | GS front end + citro3d | VIF1 parser, queue, rest | present | idle |
+|---|---|---|---|---|---|---|---|---|
+| title | 12.4 | 3.8 | 83.8 | 36.6 | 35.7 | 22.5 | 0.4 | 4.8 |
+| menu | 13.8 | 4.0 | 82.2 | 39.0 | 31.2 | 24.0 | 0.4 | 5.4 |
+
+The serial "EE + runtime" 32 % was hiding the VIF1 parser (UNPACK of the
+vertex data, MPG): it moved to the GS thread, which is now saturated
+(~95 % busy). The EE's own work is only ~13 % plus 4 % sound, and the EE
+waits ~83 % of the time -- at the CSR read in the game's GS interrupt
+handler, one field after each frame's DMA kick (`threads.md`, "Where the
+game waits"). The speed-up is bounded by the GS thread, not by the waits:
+moving work off it is what pays now.
+
+**How far to trust Azahar here.** Azahar runs the emulated ARM11 cores
+one after another in slices on one host thread and advances every core's
+tick counter by the instructions it ran, so a second core is modelled as a
+full-speed parallel core in emulated time; core 2 is granted to the app
+(`threadCreate(..., 2)` succeeded). It does not model the cores sharing the
+L2 cache and the memory bus, cache-coherency traffic for the queue, the
+cost of the kernel's event wake-ups on hardware, or `APT_SetAppCpuTimeLimit`
+for core 1. The ARM11 cycle costs are Azahar's estimate in both modes. So
+the ratio (+12-14 %) and the per-core shares are the useful part; on a
+New 3DS the gain may be smaller (shared memory bandwidth: every VIF1 byte
+is copied into the queue and read on the other core) or larger (Azahar charges
+nothing for the GPU, and on hardware the main core would also wait for the
+PICA200). Not yet measured on hardware.
+
+PC runner: `--threads 2` gives byte-identical frames and `index.txt` to
+the serial build over 2000 vsyncs of the title/menu script and 3000 of the
+campaign script (the `gs.gsdump` differs only in where long GIF records
+are split, 64 KB). Its timing says nothing about the 3DS: the software GS
+is 97 % of the PC's time, so the GS thread is the whole frame.
+
 ## What is left, and the next steps
 
-At the title and menu the ARM11 time is now split three ways: VU1 35 %,
-EE code and the runtime 32 %, the GS front end and citro3d 28 %
-(~16.4 vsync/s at a 100 % clock). Next:
+At the title and menu, serial, the ARM11 time is split three ways: VU1
+35 %, EE code and the runtime (with the VIF1 parser) 32 %, the GS front end
+and citro3d 28 % (~16.2 vsync/s at a 100 % clock). With the GS side on
+core 2 (18.1 vsync/s) the GS thread is the bottleneck. Next:
 
-* **VU1 and the GIF/GS front end on the second core.** Together they are
-  ~64 % of the time and only need the VU memory and the GIF packets the EE
-  side hands over at MSCAL; run on core 2 of the New 3DS, they overlap
-  with the EE (~32 %), bounding the speed-up near 2x at the title.
+* **Split the GS thread in two.** The EE core waits ~83 % of the time. A
+  second queue from the VU1 thread (XGKICK/DIRECT/PATH3 packets) to a GS
+  front-end stage that runs on the main core while the EE waits (or on
+  core 1) would take the GS front end's ~33 % off core 2; the CSR wait
+  then needs both stages done. Bound at the title: ~1.6x over serial.
+* **Cheaper VIF1 UNPACK** (~23 % of the GS thread): unpack straight into
+  VU memory without the staging copy, specialised per format (V4-32,
+  V3-32, V2-16, V4-8 without mask/mode), and copying less into the queue
+  (reference the EE's DMA data when the game provably does not reuse it
+  before the next wait).
 * **More VU work**: the remaining cost is mostly memory traffic (each VF
   lane is loaded from and stored to `VUState`; stores to the data memory
   stop the compiler from keeping VF lanes in registers). Caching VF lanes
@@ -182,5 +243,6 @@ EE code and the runtime 32 %, the GS front end and citro3d 28 %
   CLIP/Q pipeline, are the next steps; then HLE of the hottest chains
   (TRANS_MV/MP/MT + VIEWPORT_KICK_END_ARRAY) as PICA200 vertex shaders
   (`vu-microcode.md`, section 6).
-* **EE register caching** in the recompiler (32 % now; 70-86 % on the 2D
-  memory-card screen, where the game spins in its own loops).
+* **EE register caching** in the recompiler: only ~13 % at the title now,
+  but 70-86 % on the 2D memory-card screen, where the game spins in its
+  own loops.
