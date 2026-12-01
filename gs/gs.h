@@ -123,6 +123,11 @@ uint64_t gs_read_priv(uint32_t reg);
 void gs_gif_transfer(int path, const gs_u128 *qwords, size_t n);
 /* One general register write (what A+D does). */
 void gs_write_reg(int addr, uint64_t v);
+/* One whole GIF packet (GIFtags up to and including the EOP one) from a
+ * ring of qwords -- what XGKICK does with VU1 data memory: mem = the VU1
+ * memory (1024 qwords), start = the XGKICK address (vi & 0x3ff). Returns
+ * the qwords consumed. The runner's vu_xgkick() is a one-liner around it. */
+size_t gs_gif_kick(int path, const gs_u128 *mem, size_t mem_qwords, size_t start);
 /* True when the path is between packets (no GIFtag pending). */
 int gs_gif_idle(int path);
 

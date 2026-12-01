@@ -1,0 +1,35 @@
+# gs/ -- the GS model. `make` builds the library, the tests and the tools.
+CC ?= gcc
+CFLAGS ?= -std=c99 -O2 -Wall -Wextra -pedantic
+BUILD ?= build
+CORE = gs_mem.c gs_gif.c gs_draw.c gs_display.c
+OBJ = $(CORE:%.c=$(BUILD)/%.o)
+
+all: $(BUILD)/libgs.a $(BUILD)/gs_tests $(BUILD)/gsdump_render $(BUILD)/gs_addr_dump
+
+$(BUILD)/%.o: %.c gs.h gs_internal.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/libgs.a: $(OBJ)
+	ar rcs $@ $^
+
+$(BUILD)/gs_tests: tests/gs_tests.c $(BUILD)/libgs.a
+	$(CC) $(CFLAGS) $< $(BUILD)/libgs.a -lm -o $@
+
+$(BUILD)/gs_addr_dump: tests/gs_addr_dump.c $(BUILD)/libgs.a
+	$(CC) $(CFLAGS) $< $(BUILD)/libgs.a -lm -o $@
+
+$(BUILD)/gsdump_render: tools/gsdump_render.c tools/png_write.h gs_dump.h $(BUILD)/libgs.a
+	$(CC) $(CFLAGS) $< $(BUILD)/libgs.a -lm -o $@
+
+$(BUILD):
+	mkdir -p $@
+
+test: all
+	$(BUILD)/gs_tests
+	python3 -I tests/swizzle_ref.py $(BUILD)/gs_addr_dump
+
+clean:
+	rm -rf $(BUILD)
+
+.PHONY: all test clean

@@ -306,3 +306,15 @@ void gs_gif_transfer(int path, const gs_u128 *qw, size_t n)
         if (p->nloop == 0) p->active = 0;
     }
 }
+
+size_t gs_gif_kick(int path, const gs_u128 *mem, size_t mem_qwords, size_t start)
+{
+    GSPath *p = &gs.path[path & 3];
+    size_t i;
+    if (!mem_qwords) return 0;
+    for (i = 0; i < mem_qwords; i++) {
+        gs_gif_transfer(path, &mem[(start + i) % mem_qwords], 1);
+        if (!p->active && p->eop) return i + 1;
+    }
+    return i;
+}

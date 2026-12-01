@@ -56,3 +56,6 @@ ygo3ds/meta/ygo/
 
 # ps2recomp's output (C generated from the game's EE code and VU microcode): never committed
 /build-ygo/
+
+# GS model build output
+gs/build/
