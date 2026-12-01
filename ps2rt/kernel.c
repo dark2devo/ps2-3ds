@@ -273,7 +273,7 @@ void rt_kernel_syscall(EECtx *ctx, int32_t num)
             break;
         }
         t->status = TS_FREE;
-        r = 0;
+        r = (int32_t)a0;
         break;
     case 34:    /* StartThread(tid, arg) */
         t = rt_thread_get((int)a0);
@@ -285,7 +285,7 @@ void rt_kernel_syscall(EECtx *ctx, int32_t num)
         rt_trace(RT_T_THREAD, "StartThread %d (%08x, %08x)\n", (int)a0,
                  t->entry, a1);
         rt_make_ready(t);
-        rt_ret(ctx, 0);
+        rt_ret(ctx, (int32_t)a0);   /* the thread id (Alchemy keeps it) */
         rt_reschedule();
         return;
     case 35:    /* ExitThread */
@@ -305,7 +305,7 @@ void rt_kernel_syscall(EECtx *ctx, int32_t num)
             rt.semas[t->wait_id].waiters--;
         t->status = TS_DORMANT;
         t->fresh = 1;
-        r = 0;
+        r = (int32_t)a0;
         break;
     case 41: case -42:  /* (i)ChangeThreadPriority(tid, prio) */
         t = self_or((int)a0);
@@ -417,7 +417,7 @@ void rt_kernel_syscall(EECtx *ctx, int32_t num)
             t->status = TS_WAITSUSPEND;
         else if (t->status == TS_READY)
             t->status = TS_SUSPEND;
-        r = 0;
+        r = (int32_t)a0;
         break;
     case 57: case -58:  /* (i)ResumeThread */
         t = rt_thread_get((int)a0);
@@ -429,7 +429,7 @@ void rt_kernel_syscall(EECtx *ctx, int32_t num)
             t->status = TS_WAIT;
         else if (t->status == TS_SUSPEND)
             rt_make_ready(t);
-        r = 0;
+        r = (int32_t)a0;
         if (num > 0) {
             rt_ret(ctx, r);
             rt_reschedule();

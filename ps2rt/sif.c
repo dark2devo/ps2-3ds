@@ -241,11 +241,19 @@ int rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
         return rt_cd_rpc(sid, fno, send, ssize, recv, rsize);
     case 0x80000100: case 0x80000101:   /* PADMAN */
         return rt_pad_rpc(sid, fno, send, ssize, recv, rsize);
-    case 0x80000400:                    /* MCSERV */
     case 0x80000701:                    /* libsdr remote */
     case 0x80006500:                    /* WinkySoundDriver */
-        rt_unimpl(sid ^ (fno << 12), "RPC %08x fno %x (zero reply)\n", sid,
-                  fno);
+        return rt_sound_rpc(sid, fno, send, ssize, recv, rsize);
+    case 0x80000400:                    /* MCSERV */
+        if (fno == 0xfe) {
+            /* init: result, MCSERV and MCMAN versions (libmc wants
+             * >= 0x20a and >= 0x20e) */
+            put32(recv, rsize, 0, 0);
+            put32(recv, rsize, 4, 0x20e);
+            put32(recv, rsize, 8, 0x20e);
+            return 0;
+        }
+        rt_unimpl(sid ^ (fno << 12), "MCSERV fno %x (zero reply)\n", fno);
         return 0;
     }
     rt_unimpl(sid ^ 0x40000000u ^ fno, "RPC to unknown server %08x fno %x\n",

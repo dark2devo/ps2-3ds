@@ -254,6 +254,9 @@ int  rt_pad_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
 int  rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
                uint8_t *recv, uint32_t rsize);
 
+int  rt_sound_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
+                  uint8_t *recv, uint32_t rsize);
+
 /* cdvd.c */
 int  rt_cd_init(const char *disc_dir);
 int  rt_cd_search(const char *name, uint32_t *lsn, uint32_t *size);

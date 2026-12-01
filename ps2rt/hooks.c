@@ -300,6 +300,9 @@ void ee_unresolved_call(EECtx *ctx, uint32_t addr)
 {
     rt_log("UNRESOLVED call to %08x from %08x (ra %08x) -- add it with "
            "ps2recomp --entries\n", addr, ctx->pc, ctx->r[31].w[0]);
+    rt_log("  v0 %08x v1 %08x a0 %08x a1 %08x s0 %08x s1 %08x t9 %08x\n",
+           ctx->r[2].w[0], ctx->r[3].w[0], ctx->r[4].w[0], ctx->r[5].w[0],
+           ctx->r[16].w[0], ctx->r[17].w[0], ctx->r[25].w[0]);
     rt.exit_code = 2;
     rt_fatal("stopping at an unresolved call\n");
 }

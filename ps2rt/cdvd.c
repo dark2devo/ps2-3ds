@@ -215,7 +215,13 @@ int rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
         put32(recv, rsize, 12, 0xff);
         return 0;
     case 0x80000593:    /* S-commands */
-        rt_unimpl(0x59300000u | fno, "CDVD S-cmd fno %x (reply 1)\n", fno);
+        if (fno == 4) {         /* sceCdGetError: no error */
+            put32(recv, rsize, 0, 0);
+            return 0;
+        }
+        if (fno != 0x22)        /* 0x22 sceCdMmode: 1 = done */
+            rt_unimpl(0x59300000u | fno, "CDVD S-cmd fno %x (reply 1)\n",
+                      fno);
         put32(recv, rsize, 0, 1);
         return 0;
     case 0x80000595:    /* N-commands */
@@ -234,7 +240,9 @@ int rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
         }
         rt_unimpl(0x59500000u | fno, "CDVD N-cmd fno %x (reply 0)\n", fno);
         return 0;
-    case 0x8000059a:    /* disk ready: 2 = ready */
+    case 0x8000059a: case 0x8000059c:
+        /* sceCdDiskReady (0x0028d5a8 returns reply word 0): 2 = ready,
+         * 6 = not ready */
         put32(recv, rsize, 0, 2);
         return 0;
     }

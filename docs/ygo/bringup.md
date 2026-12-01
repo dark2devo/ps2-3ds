@@ -53,6 +53,7 @@ its own exact rounding and is unaffected).
 | 2026-12-01 | crt0, `_InitSys`, static constructors, main: IOP boot, CD file table (32 slots), ALCHEMY.INI, IRX loads, Alchemy display/DMA/GS init, threads 2-4 |
 | 2026-12-01 | **first frame step** `0x002b6c80` at vsync 68; GS interrupt handler `0x0024d270` flipping DISPFB1/2 |
 | 2026-12-01 | **main loop running**: 118 frame steps in 300 vsyncs (the game waits 2 fields a frame), 236 flips, 3 165 VU1 programs (none failed), 91 PATH1 qwords a frame through XGKICK into the GS model; the displayed picture is black so far |
+| 2026-12-01 | **first rendered image** at vsync 238: the memory-card check screen ("MEMORY CARD slots 1 and 2 / Checking memory card...", hieroglyph background), then "Unable to find a memory card" from vsync ~450 (MCSERV answers zeros = no card); D_MOJI/D_MESS/D_SYS read through sceCdRead; 64 407 VU programs in 1 800 vsyncs, none failed; 1.9 s wall for 30 s of game time |
 
 ## Blockers
 
@@ -66,6 +67,12 @@ its own exact rounding and is unaffected).
 | 2026-12-01 | unresolved call to `0x00000000` from `0x002aae70` in frame step 1 | the controller list held no pad object: padman's replies were zeros, so libpad's version check (`0x0028e1c8`: version >> 8 must be 4) failed | PADMAN server (`ps2rt/pad.c`): version 0x0400, open, port/slot max, the pad areas refreshed each vblank (DualShock, STABLE, buttons from `--input`) |
 | 2026-12-01 | after frame step 1 the main thread waits on the vsync semaphore forever (`0x0025b2e0`) | Alchemy flips only after the frame's GS FINISH: the FINISH is in the GIF packets VU1 XGKICKs, and VU1 was a stub | VIF1 parser (UNPACK with cycle/mask/mode, MPG -> `vu_map_code` of the library, MSCAL/MSCNT -> `vu_exec`, DIRECT), XGKICK -> `gs_gif_kick`, the GS model owns CSR/IMR and raises INTC 0 |
 
+| 2026-12-01 | sceCdDiskReady polled every frame, nothing loads | server `0x8000059c` fno 0 is sceCdDiskReady (`0x0028d5a8` returns reply word 0) and was answered 0 | 2 (ready), like `0x8000059a` |
+| 2026-12-01 | the first D_MOJI read repeated forever | S-command fno 4 (sceCdGetError) answered 1 | 0 (no error); fno 0x22 (Mmode) stays 1 |
+| 2026-12-01 | sound init: WinkySoundDriver/libsdr answered zeros | | `ps2rt/sound.c`: status words per docs/ygo/sound.md section 7 (silent) |
+| 2026-12-01 | libmc init answered zeros | sceMcInit checks MCSERV >= 0x20a and MCMAN >= 0x20e in reply words 1, 2 | 0x20e for both |
+| 2026-12-01 | unresolved call to 0 from `0x0033c078` in Alchemy's loader thread | `igThread` stores the **return of StartThread** as the thread's id (`0x0018b7f4`) and finds the current thread by GetThreadId later; StartThread returned 0 | StartThread (and Delete/Terminate/Suspend/Resume) return the thread id |
+
 ## Next blockers
 
 * The picture stays black: check what the first frames draw (the title
@@ -76,5 +83,7 @@ its own exact rounding and is unaffected).
 * Sound: WinkySoundDriver `0x80006500` and libsdr `0x80000701` answer
   zeros; docs/ygo/sound.md section 7 lists the status words the game's
   polling needs.
-* Memory card: MCSERV `0x80000400` answers zeros (fno 0xfe init).
-* CDVD: S-command fno 0x22 and server `0x8000059c` answer guesses.
+* Memory card: MCSERV `0x80000400` answers zeros after init (GetInfo
+  fno 1 included), so the game reports no card; past that screen needs
+  pad input (`--input`) or a memory-card model.
+* CDVD: N-command fno 0xe (status poll in sceCdRead's wrapper) answers 0.
