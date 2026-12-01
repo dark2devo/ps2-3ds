@@ -53,3 +53,6 @@ extracted-ygo/
 
 # Yu-Gi-Oh! CMC HOME Menu banner/icon/sound, made from the disc by tools/ygo_make_banner.py
 ygo3ds/meta/ygo/
+
+# ps2recomp's output (C generated from the game's ELF): never committed
+/build-ygo/
