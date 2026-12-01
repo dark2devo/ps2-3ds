@@ -23,6 +23,7 @@
  */
 #include <3ds.h>
 #include <citro3d.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -387,22 +388,52 @@ static void apply(const GSHwState *s)
     }
 }
 
+/* the vertex conversion for one state (s_pv_serial): the scale to clip
+ * space and to texture coordinates, and the vertices converted, by
+ * GSHwVertex id (a strip's vertex serves three triangles) */
+typedef struct PVCache { u32 id; PV pv; } PVCache;
+static PVCache s_pvc[4];
+static unsigned s_pvc_next;
+static u32 s_pv_serial;
+static float s_kx, s_ky, s_bx, s_by, s_iu, s_iv;
+
 static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
 {
     frame_begin();
     need(n);
-    if (!s_cur_ok || memcmp(s, &s_cur, sizeof *s)) {
-        flush();
-        apply(s);
+    if (!s_cur_ok || s->serial != s_cur.serial) {
+        if (!s_cur_ok || memcmp(s, &s_cur, offsetof(GSHwState, serial))) {
+            flush();
+            apply(s);
+        }
         s_cur = *s;
         s_cur_ok = 1;
     }
-    PTarget *t = s->target;
-    float kx = 2.0f * t->sx / RT_W, ky = 2.0f * t->sy / RT_H;
-    float bx = (0.5f * t->sx) * (2.0f / RT_W) - 1.0f, by = (0.5f * t->sy) * (2.0f / RT_H) - 1.0f;
-    float iu = s->tme ? 1.0f / s->tex_w : 0.0f, iv = s->tme ? 1.0f / s->tex_h : 0.0f;
+    if (s_pv_serial != s->serial) {
+        PTarget *t = s->target;
+        s_pv_serial = s->serial;
+        for (int k = 0; k < 4; k++)
+            s_pvc[k].id = 0;
+        s_kx = 2.0f * t->sx / RT_W;
+        s_ky = 2.0f * t->sy / RT_H;
+        s_bx = (0.5f * t->sx) * (2.0f / RT_W) - 1.0f;
+        s_by = (0.5f * t->sy) * (2.0f / RT_H) - 1.0f;
+        s_iu = s->tme ? 1.0f / s->tex_w : 0.0f;
+        s_iv = s->tme ? 1.0f / s->tex_h : 0.0f;
+    }
+    float kx = s_kx, ky = s_ky, bx = s_bx, by = s_by, iu = s_iu, iv = s_iv;
     PV *o = s_arena + s_used;
     for (int i = 0; i < n; i++, o++) {
+        if (v[i].id) {
+            int k;
+            for (k = 0; k < 4 && s_pvc[k].id != v[i].id; k++)
+                ;
+            if (k < 4) {
+                *o = s_pvc[k].pv;
+                o->r = v[i].r; o->g = v[i].g; o->b = v[i].b; o->a = v[i].a;
+                continue;
+            }
+        }
         float w = 1.0f / v[i].q;
         o->x = (v[i].x * kx + bx) * w;
         o->y = (v[i].y * ky + by) * w;
@@ -411,6 +442,11 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
         o->r = v[i].r; o->g = v[i].g; o->b = v[i].b; o->a = v[i].a;
         o->s = v[i].u * iu;
         o->t = v[i].v * iv;
+        if (v[i].id) {
+            s_pvc[s_pvc_next & 3].id = v[i].id;
+            s_pvc[s_pvc_next & 3].pv = *o;
+            s_pvc_next++;
+        }
     }
     s_used += n;
 }

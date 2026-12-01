@@ -134,6 +134,7 @@ static void vertex(u64 xy, u32 z, int fog, int has_fog, int kick)
     v.t = f32((u32)(gs.st >> 32));
     v.u = GS_BITS(gs.uv, 0, 14);
     v.v = GS_BITS(gs.uv, 16, 14);
+    v.id = ++gs.vid;
     gs_vertex_kick(&v, kick);
 }
 
@@ -278,14 +279,16 @@ int gs_gif_idle(int path)
     return !gs.path[path & 3].active;
 }
 
-void gs_gif_transfer(int path, const gs_u128 *qw, size_t n)
+/* up to n qwords; with stop, only to the end of a GIFtag with EOP.
+ * Returns the qwords taken. */
+static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
 {
-    GSPath *p = &gs.path[path & 3];
     size_t i = 0;
-    gs.stats.qwords += n;
     while (i < n) {
         if (!p->active) {
             start_tag(p, &qw[i++]);
+            if (stop && !p->active && p->eop)
+                break;
             continue;
         }
         switch (p->flg) {
@@ -314,18 +317,38 @@ void gs_gif_transfer(int path, const gs_u128 *qw, size_t n)
             break;
         }
         }
-        if (p->nloop == 0) p->active = 0;
+        if (p->nloop == 0) {
+            p->active = 0;
+            if (stop && p->eop)
+                break;
+        }
     }
+    return i;
+}
+
+void gs_gif_transfer(int path, const gs_u128 *qw, size_t n)
+{
+    gs.stats.qwords += n;
+    gif_run(&gs.path[path & 3], qw, n, 0);
 }
 
 size_t gs_gif_kick(int path, const gs_u128 *mem, size_t mem_qwords, size_t start)
 {
     GSPath *p = &gs.path[path & 3];
-    size_t i;
+    size_t i = 0, pos;
     if (!mem_qwords) return 0;
-    for (i = 0; i < mem_qwords; i++) {
-        gs_gif_transfer(path, &mem[(start + i) % mem_qwords], 1);
-        if (!p->active && p->eop) return i + 1;
+    pos = start % mem_qwords;
+    /* in runs up to the end of the ring; stops after the packet's last
+     * GIFtag (EOP) is done */
+    while (i < mem_qwords) {
+        size_t run = mem_qwords - pos, k;
+        if (run > mem_qwords - i) run = mem_qwords - i;
+        k = gif_run(p, &mem[pos], run, 1);
+        i += k;
+        pos += k;
+        if (pos == mem_qwords) pos = 0;
+        if (k < run || (!p->active && p->eop)) break;
     }
+    gs.stats.qwords += i;
     return i;
 }

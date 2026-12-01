@@ -70,6 +70,8 @@ typedef struct GSVertex {
     u8 r, g, b, a, f;
     float s, t, q;
     s32 u, v;          /* 10.4 texel coordinates */
+    u32 id;            /* serial number (gs.vid): the GPU back end's
+                          conversion cache for strips and fans */
 } GSVertex;
 
 typedef struct GSContext {
@@ -110,6 +112,7 @@ typedef struct GSState {
     /* vertex queue */
     GSVertex vq[3];
     int nv;
+    u32 vid;           /* the last vertex's id */
     /* CLUT buffer: 512 halfwords (a CT32 entry is lo at i, hi at i+256) */
     u16 clut[512];
     u64 clut_gen;      /* changes with every CLUT load (and gs_init) */

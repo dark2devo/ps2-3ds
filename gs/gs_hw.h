@@ -96,6 +96,9 @@ typedef struct GSHwState {
     uint32_t fogcol;       /* 0x00BBGGRR */
     int16_t sc_x0, sc_y0, sc_x1, sc_y1;   /* scissor, inclusive, pixels */
     uint32_t approx;       /* GSHW_APPROX_* bits */
+    /* changes whenever a field above may have: a back end may skip its
+     * comparison of the state while it stays the same (last field) */
+    uint32_t serial;
 } GSHwState;
 
 /* One vertex in GS window coordinates: x, y in pixels (pixel (px, py)
@@ -107,6 +110,10 @@ typedef struct GSHwVertex {
     float x, y, z, q;
     float u, v;
     uint8_t r, g, b, a;
+    /* nonzero: the same id means the same x, y, z, q, u, v for one value
+     * of GSHwState.serial (a strip's vertex in its three triangles); the
+     * colour may differ (flat shading) */
+    uint32_t id;
 } GSHwVertex;
 
 /* A display circuit for the back end's compose step: the window

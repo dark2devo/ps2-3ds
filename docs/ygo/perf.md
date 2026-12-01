@@ -231,7 +231,8 @@ per-core split comes from a second run with `prof=1`, which costs about
 |---|---|---|---|
 | before (13d1ee1) | | 16.18 / 16.19 | 18.10 / 18.12 |
 | 1. VIF1 UNPACK streamed and specialised, no busy-time clock per record | 4e8e1e0 | 19.41 / 19.45 | 22.52 / 22.60 |
-| 2. VU fast mode: VF/VI/ACC/I in C locals | (this) | 21.47 / 21.44 | 25.19 / 25.28 |
+| 2. VU fast mode: VF/VI/ACC/I in C locals | 3e46228 | 21.47 / 21.44 | 25.19 / 25.28 |
+| 3. GS front end: XGKICK in runs, strip vertices converted once, state compare by serial | (this) | 23.70 / 23.63 | 28.30 / 28.61 |
 
 Where the time goes with `threads=2` (% of emulated wall time per core,
 title; the menu is within 1 point):
@@ -241,6 +242,7 @@ title; the menu is within 1 point):
 | before | 12.4 | 3.8 | 83.8 | 36.6 | 35.7 | 22.5 | 0.4 | 4.8 |
 | 1 | 16.7 | 4.9 | 78.4 | 47.6 | 39.4 | 7.1 | 0.5 | 5.4 |
 | 2 | 18.6 | 5.5 | 75.9 | 41.0 | 44.0 | 7.9 | 0.5 | 6.6 |
+| 3 | 21.1 | 6.2 | 72.8 | 46.6 | 37.5 | 9.0 | 0.6 | 6.3 |
 
 **Step 1.** At the title the game UNPACKs ~13 000 vectors a vsync, almost
 all V3-32 (unmasked, or masked `0x40404040`: w from the row register),
@@ -287,6 +289,22 @@ island) the new fast build's final states and XGKICKed packets are
 bit-identical to the previous fast build's; `ygo_vu_fastcheck.py` (all
 962 228 GIF words equal to the exact mode's) and `ygo_vu_check.py`
 (180/180) pass.
+
+**Step 3.** At the title the GS front end takes ~3 300 primitives and
+~10 700 qwords a vsync (109 XGKICKs). `gs_gif_kick` fed the GIF one qword
+at a time, each through `gs_gif_transfer` and a `%` (a library call on the
+ARM11); it now walks the packet in runs up to the ring's end and stops at
+the EOP tag in the same loop. A strip's vertex was converted three times
+(once per triangle) in `gs_hw.c` and again three times in `gs_pica.c`;
+both now keep the last four conversions by vertex id (`GSVertex.id`,
+`GSHwVertex.id`) and state serial, so each vertex is converted once (flat
+shading only overrides the colour). `GSHwState.serial` changes with every
+state build and fog change: `gs_pica.c` compares the state with `memcmp`
+only when the serial moved, and its clip-space and texture scales are
+computed per state, not per draw. The approximation counters are added per
+state, not per primitive. GS front end per vsync at the title: 17.7 ->
+13.3 ms of emulated time. The 3DS output is unchanged: the screenshots are
+byte-identical to the previous build's.
 
 ## What is left, and the next steps
 

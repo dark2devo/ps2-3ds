@@ -389,6 +389,16 @@ static float S_zscale;
 static u32 S_zmax;
 static Target *S_t;
 static u32 approx_seen;
+static u32 S_nprims;             /* primitives drawn with S since its
+                                   approximations were counted */
+static u32 S_serial, S_conv;    /* S.serial's counter; S.serial at the
+                                   last build (what conv() depends on) */
+
+/* converted vertices by GSVertex id, for the state they were converted
+ * in: a strip or fan vertex is converted once, not once per triangle */
+typedef struct HvCache { u32 id, serial; GSHwVertex v; } HvCache;
+static HvCache hvc[4];
+static unsigned hvc_next;
 
 /* ((A - B) * C >> 7) + D as src*f op dst*f. Index A*9 + B*3 + D with
  * 0 = Cs, 1 = Cd, 2 = 0. Each entry: [?][S] op src dst, where op is
@@ -438,6 +448,41 @@ static void apply_pending_upload(Target *t)
     if (t && t->up) do_upload(t);
 }
 
+/* the primitives drawn with S into st.approx (per state, not per
+ * primitive) */
+static void approx_count(void)
+{
+    int k;
+    if (S_nprims && S.approx)
+        for (k = 0; k < GSHW_APPROX_COUNT; k++)
+            if (S.approx & (1u << k))
+                st.approx[k] += S_nprims;
+    S_nprims = 0;
+}
+
+/* the first time an approximation is in a state: say so */
+static void approx_log(void)
+{
+    static const char *const nm[GSHW_APPROX_COUNT] = {
+        "blend equation", "COLCLAMP=0 (wrap)", "AFAIL", "DATE", "PABE", "FBA",
+        "partial FBMSK", "dither", "16/24-bit frame", "region clamp/repeat",
+        "mipmaps", "fog", "texture format", "lines/points" };
+    int k;
+    for (k = 0; k < GSHW_APPROX_COUNT; k++)
+        if ((S.approx & ~approx_seen) & (1u << k)) {
+            char line[160];
+            u64 al = gs.ctx[0].alpha;
+            approx_seen |= 1u << k;
+            if (logfn) {
+                snprintf(line, sizeof line,
+                         "gshw: approximated: %s (ALPHA_1 %08x%08x TEST_1 %08x)",
+                         nm[k], (unsigned)(al >> 32), (unsigned)al,
+                         (unsigned)gs.ctx[0].test);
+                logfn(line);
+            }
+        }
+}
+
 static int build_state(void)
 {
     u64 attr = (gs.prmodecont & 1) ? gs.prim : gs.prmode;
@@ -450,7 +495,9 @@ static int build_state(void)
     Target *t, *zt = NULL;
 
     st.state_builds++;
+    approx_count();
     memset(&S, 0, sizeof S);
+    S.serial = S_conv = ++S_serial;
     S_iip = (int)(attr >> 3) & 1;
     S_fst = (int)(attr >> 8) & 1;
     S.sc_x0 = (int16_t)GS_BITS(c->scissor, 0, 11);
@@ -550,6 +597,7 @@ static int build_state(void)
         S.fogcol = (u32)(gs.fogcol & 0xffffff);
     }
     apply_pending_upload(t);
+    if (S.approx & ~approx_seen) approx_log();
     S_gen = gs.regs_gen;
     S_ok = 1;
     return 1;
@@ -563,6 +611,7 @@ static void conv(GSHwVertex *o, const GSVertex *g, const GSVertex *col)
     o->y = (float)(g->y - S_ofy) * (1.0f / 16.0f);
     o->z = (float)(g->z > S_zmax ? S_zmax : g->z) * S_zscale;
     o->r = col->r; o->g = col->g; o->b = col->b; o->a = col->a;
+    o->id = 0;
     if (!S.tme) {
         o->q = 1.0f; o->u = 0.0f; o->v = 0.0f;
     } else if (S_fst) {
@@ -577,6 +626,23 @@ static void conv(GSHwVertex *o, const GSVertex *g, const GSVertex *col)
         o->u = s / q * S.tex_w;
         o->v = t / q * S.tex_h;
     }
+}
+
+/* conv() of g in its own colour, through the cache */
+static void conv_cached(GSHwVertex *o, const GSVertex *g)
+{
+    int k;
+    for (k = 0; k < 4; k++)
+        if (hvc[k].id == g->id && hvc[k].serial == S_conv) {
+            *o = hvc[k].v;
+            return;
+        }
+    conv(o, g, g);
+    o->id = g->id;
+    hvc[hvc_next & 3].id = g->id;
+    hvc[hvc_next & 3].serial = S_conv;
+    hvc[hvc_next & 3].v = *o;
+    hvc_next++;
 }
 
 static void quad(GSHwVertex *o, float x0, float y0, float x1, float y1, const GSHwVertex *a,
@@ -608,14 +674,23 @@ void gs_hw_kick(int prim, const GSVertex *vq)
         if (!build_state()) return;
     }
     if (S_t->up) apply_pending_upload(S_t);
-    if (S.fog && S.fogf != last->f) S.fogf = last->f;
+    if (S.fog && S.fogf != last->f) {
+        S.fogf = last->f;
+        S.serial = ++S_serial;
+    }
     if (prim == GS_SPRITE || prim == GS_POINT || prim == GS_LINE || prim == GS_LINESTRIP) {
         conv(&a, &vq[0], S_iip ? &vq[0] : last);
         conv(&b, last, last);
     }
     switch (prim) {
     case GS_TRIANGLE: case GS_TRISTRIP: case GS_TRIFAN:
-        for (k = 0; k < 3; k++) conv(&v[k], &vq[k], S_iip ? &vq[k] : last);
+        for (k = 0; k < 3; k++) {
+            conv_cached(&v[k], &vq[k]);
+            if (!S_iip) {
+                v[k].r = last->r; v[k].g = last->g;
+                v[k].b = last->b; v[k].a = last->a;
+            }
+        }
         be->draw(&S, v, 3);
         st.tris++;
         break;
@@ -647,28 +722,7 @@ void gs_hw_kick(int prim, const GSVertex *vq)
     }
     st.prims++;
     S_t->dirty = 1;
-    if (S.approx) {
-        for (k = 0; k < GSHW_APPROX_COUNT; k++)
-            if (S.approx & (1u << k)) {
-                st.approx[k]++;
-                if (!(approx_seen & (1u << k))) {
-                    static const char *const nm[GSHW_APPROX_COUNT] = {
-                        "blend equation", "COLCLAMP=0 (wrap)", "AFAIL", "DATE", "PABE", "FBA",
-                        "partial FBMSK", "dither", "16/24-bit frame", "region clamp/repeat",
-                        "mipmaps", "fog", "texture format", "lines/points" };
-                    char line[160];
-                    u64 al = gs.ctx[0].alpha;
-                    approx_seen |= 1u << k;
-                    if (logfn) {
-                        snprintf(line, sizeof line,
-                                 "gshw: approximated: %s (ALPHA_1 %08x%08x TEST_1 %08x)",
-                                 nm[k], (unsigned)(al >> 32), (unsigned)al,
-                                 (unsigned)gs.ctx[0].test);
-                        logfn(line);
-                    }
-                }
-            }
-    }
+    S_nprims++;
 }
 
 /* ---- display ---- */
@@ -750,6 +804,7 @@ void gs_hw_set_backend(const GSHwBackend *b)
     ntg = 0;
     memset(&st, 0, sizeof st);
     S_ok = 0;
+    S_nprims = 0;
     pal_ok = 0;
     approx_seen = 0;
     be = b;
@@ -757,6 +812,10 @@ void gs_hw_set_backend(const GSHwBackend *b)
 }
 
 int gs_hw_active(void) { return gs_hw_on; }
-const GSHwStats *gs_hw_stats(void) { return &st; }
+const GSHwStats *gs_hw_stats(void)
+{
+    approx_count();
+    return &st;
+}
 void gs_hw_set_log(gs_hw_log_fn fn) { logfn = fn; }
 void gs_hw_set_tex_budget(uint32_t bytes) { tex_budget = bytes; }
