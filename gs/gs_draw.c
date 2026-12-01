@@ -473,17 +473,25 @@ static inline float lod_of(float q)
 
 /* ---- texture coordinates of a fragment ---- */
 
+/* floor() for values in the s32 range, without the libm call (the same
+ * result as (s32)floor(x) wherever that one is defined) */
+static inline s32 ffloor(double x)
+{
+    s32 i = (s32)x;
+    return i - (x < (double)i);
+}
+
 /* u, v in texels (FST=1); s, t, q the STQ values (FST=0) */
 static inline void texcoord(Frag *fr, double s, double t, double q, double u, double v)
 {
     if (D.fst) {
-        fr->tu = (s32)floor(u * 256.0);
-        fr->tv = (s32)floor(v * 256.0);
+        fr->tu = ffloor(u * 256.0);
+        fr->tv = ffloor(v * 256.0);
         fr->lod = D.need_lod ? lod_of(1.0f) : 0.0f;
     } else {
         double iq = q != 0.0 ? 1.0 / q : 0.0;
-        fr->tu = (s32)floor(s * iq * D.lv[0].w * 256.0);
-        fr->tv = (s32)floor(t * iq * D.lv[0].h * 256.0);
+        fr->tu = ffloor(s * iq * D.lv[0].w * 256.0);
+        fr->tv = ffloor(t * iq * D.lv[0].h * 256.0);
         fr->lod = D.need_lod ? lod_of((float)q) : 0.0f;
     }
 }
@@ -506,6 +514,37 @@ static void draw_point(const GSVertex *v)
 
 /* ceil(n / d) for d > 0 */
 static inline s64 ceil_div(s64 n, s64 d) { return n >= 0 ? (n + d - 1) / d : -((-n) / d); }
+
+/* A sprite that only stores one colour (and Z): no texture, fog, alpha
+ * test, destination alpha test, blending, dithering, FBA or masks, a
+ * 32-bit frame, no Z test. What pixel() does for it, without the
+ * per-pixel pipeline: the clears of every frame. */
+static int fill_only(void)
+{
+    return !D.tme && !D.fge && !D.abe && (!D.ate || D.atst == 1) &&
+           !D.date && !D.fba && !D.fbmsk && D.fpsm == GS_PSMCT32 &&
+           !D.ztest && (!D.zwrite || !D.z16);
+}
+
+static void fill_rect(s32 px0, s32 px1, s32 py0, s32 py1, const GSVertex *c)
+{
+    u32 col = (u32)c->r | (u32)c->g << 8 | (u32)c->b << 16 | (u32)c->a << 24;
+    u32 z = c->z > D.zmax ? D.zmax : c->z;
+    s32 px, py;
+    for (py = py0; py <= py1; py++) {
+        for (px = px0; px <= px1; px++)
+            gs_mem.w[gs_a32(D.ft32, D.fbp, D.fbw, (u32)px, (u32)py)] = col;
+        if (!D.zwrite)
+            continue;
+        for (px = px0; px <= px1; px++) {
+            u32 za = gs_a32(D.zt32, D.zbp, D.fbw, (u32)px, (u32)py);
+            if (D.zmax != 0xffffffffu)
+                gs_mem.w[za] = (gs_mem.w[za] & 0xff000000u) | z;
+            else
+                gs_mem.w[za] = z;
+        }
+    }
+}
 
 static void draw_sprite(const GSVertex *a, const GSVertex *b)
 {
@@ -530,6 +569,10 @@ static void draw_sprite(const GSVertex *a, const GSVertex *b)
     fr.lod = D.need_lod ? lod_of(D.fst ? 1.0f : b->q) : 0.0f;
     fr.tu = fr.tv = 0;
     gs.stats.pixels += (u64)(px1 - px0 + 1) * (u64)(py1 - py0 + 1);
+    if (fill_only()) {
+        fill_rect(px0, px1, py0, py1, b);
+        return;
+    }
     if (D.tme && D.fst) {
         /* UV (10.4) interpolated in 32.32 fixed point; the step is rounded
          * up so a texel boundary that is hit exactly is never missed */
@@ -554,9 +597,9 @@ static void draw_sprite(const GSVertex *a, const GSVertex *b)
             double ds = x1 > x0 ? (s1 - s0) * 16.0 / (double)(x1 - x0) : 0.0;
             double s = s0 + ds / 16.0 * (double)(px0 * 16 - x0);
             double k = q * D.lv[0].w * 256.0;
-            fr.tv = (s32)floor(tv);
+            fr.tv = ffloor(tv);
             for (px = px0; px <= px1; px++, s += ds) {
-                fr.tu = (s32)floor(s * k);
+                fr.tu = ffloor(s * k);
                 pixel(&D, px, py, &fr);
             }
         }
@@ -671,6 +714,13 @@ static void draw_tri(const GSVertex *v0, const GSVertex *v1, const GSVertex *v2)
     if (py1 > D.scy1) py1 = D.scy1;
     if (px0 > px1 || py0 > py1) return;
 
+    /* pixel() reads RGBA only with Gouraud (else the flat colour), F with
+     * fog, Z with a Z test or write, STQ/UV with a texture */
+    int need_c = D.iip, need_f = D.fge, need_z = D.ztest || D.zwrite;
+    int need_t = D.tme;
+    fr.r = flat->r; fr.g = flat->g; fr.b = flat->b; fr.a = flat->a;
+    fr.f = 0; fr.z = 0; fr.lod = 0; fr.tu = fr.tv = 0;
+
     for (py = py0; py <= py1; py++) {
         s64 e[3];
         s64 P_y = (s64)py * 16, P_x = (s64)px0 * 16;
@@ -708,9 +758,29 @@ static void draw_tri(const GSVertex *v0, const GSVertex *v1, const GSVertex *v2)
                      gy[i] * ((double)py - (double)y0 / 16.0);
         gs.stats.pixels += (u64)(ex_end - sx + 1);
         for (px = sx; px <= ex_end; px++) {
-            frag_from(&fr, row, flat);
+            if (need_c) {
+                fr.r = clamp255((int)(row[AR] + 1e-3));
+                fr.g = clamp255((int)(row[AG] + 1e-3));
+                fr.b = clamp255((int)(row[AB] + 1e-3));
+                fr.a = clamp255((int)(row[AA] + 1e-3));
+                row[AR] += gx[AR]; row[AG] += gx[AG];
+                row[AB] += gx[AB]; row[AA] += gx[AA];
+            }
+            if (need_f) {
+                fr.f = clamp255((int)(row[AF] + 1e-3));
+                row[AF] += gx[AF];
+            }
+            if (need_z) {
+                double z = row[AZ];
+                fr.z = z <= 0.0 ? 0 : z >= 4294967295.0 ? 0xffffffffu : (u32)z;
+                row[AZ] += gx[AZ];
+            }
+            if (need_t) {
+                if (D.fst) texcoord(&fr, 0, 0, 1, row[AS], row[AT]);
+                else texcoord(&fr, row[AS], row[AT], row[AQ], 0, 0);
+                row[AS] += gx[AS]; row[AT] += gx[AT]; row[AQ] += gx[AQ];
+            }
             pixel(&D, px, py, &fr);
-            for (i = 0; i < AN; i++) row[i] += gx[i];
         }
     }
 }
