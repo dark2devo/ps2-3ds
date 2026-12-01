@@ -257,6 +257,7 @@ static void gs_thread_main(void *arg)
             __atomic_store_n(&gs_sleeping, 0, __ATOMIC_SEQ_CST);
             continue;
         }
+        uint64_t t_rec = prof_t0();
         const QHdr *h = (const QHdr *)(const void *)
                         (q_buf + (tail & (Q_SIZE - 1)));
         const uint8_t *d = (const uint8_t *)(h + 1);
@@ -281,6 +282,8 @@ static void gs_thread_main(void *arg)
         case R_QUIT: quit = 1; break;
         default: break;
         }
+        if (rt.clock)
+            rt.prof_gs_busy += rt.clock() - t_rec;
         tail += h->size;
         __atomic_store_n(&q_tail, tail, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&ee_waiting, __ATOMIC_SEQ_CST) &&

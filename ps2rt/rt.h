@@ -177,6 +177,7 @@ typedef struct Rt {
      * gs_syncs the waits for it to finish everything queued */
     const struct Ps2rtThreadOps *gs_thread;
     uint64_t prof_wait;
+    uint64_t prof_gs_busy;          /* the GS thread's time on records */
     uint32_t gs_syncs;
 } Rt;
 

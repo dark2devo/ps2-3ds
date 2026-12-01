@@ -161,7 +161,7 @@ static const Ps2rtThreadOps pc_threads = {
 /* ---- --profile ----------------------------------------------------------- */
 
 static uint32_t prof_every;
-static struct { uint64_t t, vu, gs, gsvu, snd, wait; uint32_t vsync, steps; }
+static struct { uint64_t t, vu, gs, gsvu, snd, wait, busy; uint32_t vsync, steps; }
     prof_last;
 
 static uint64_t clock_ns(void)
@@ -187,14 +187,15 @@ static void prof_report(void)
         /* EE thread: EE code and runtime, sound, waits for the GS side;
          * GS thread: VU1 and GS work, idle otherwise */
         double wait = (double)(rt.prof_wait - prof_last.wait);
+        double busy = (double)(rt.prof_gs_busy - prof_last.busy);
         double ee = wall - wait - snd;
         printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync; EE "
                "thread: EE %.3f + SND %.3f + wait %.3f; GS thread: VU %.3f + "
-               "GS %.3f + idle %.3f\n", (unsigned)prof_last.vsync,
+               "GS %.3f + VIF+other %.3f + idle %.3f\n", (unsigned)prof_last.vsync,
                (unsigned)rt.vsync_count,
                (unsigned)(rt.frame_steps - prof_last.steps), wall * k,
                ee * k, snd * k, wait * k, vu * k, gs * k,
-               (wall - vu - gs) * k);
+               (busy - vu - gs) * k, (wall - busy) * k);
     } else {
         double ee = wall - vu - gs - snd;
         printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync = EE "
@@ -209,6 +210,7 @@ static void prof_report(void)
     prof_last.gsvu = rt.prof_gs_in_vu;
     prof_last.snd = rt.prof_snd;
     prof_last.wait = rt.prof_wait;
+    prof_last.busy = rt.prof_gs_busy;
     prof_last.vsync = rt.vsync_count;
     prof_last.steps = rt.frame_steps;
 }
