@@ -79,6 +79,10 @@ $(LIB): $(GEN_STAMP) $(VU_STAMP) $(RT_OBJ)
 
 gen-objs: $(GEN_OBJ) $(VU_OBJ)
 
+# the GS rasterizer is most of the run time (docs/ygo/3ds.md): -O3
+$(OUT)/gs/%.o: CFLAGS += $(GSOPT)
+GSOPT ?= -O3
+
 $(OUT)/gen/%.o: $(GEN)/%.c $(ROOT)/ps2recomp/include/ee_ops.h \
                 $(ROOT)/ps2recomp/include/ee_ctx.h $(ROOT)/ps2rt/rt_hook.h
 	@mkdir -p $(dir $@)

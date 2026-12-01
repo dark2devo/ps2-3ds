@@ -366,12 +366,31 @@ typedef struct Frag {
 
 static inline int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
-static inline void pixel(const Draw *restrict d, int x, int y, const Frag *fr)
+/* zin: the Z address when the caller already passed the depth test,
+ * else ~0u */
+static inline void pixel_z(const Draw *restrict d, int x, int y, const Frag *fr, u32 zin)
 {
     int r = fr->r, g = fr->g, b = fr->b, a = fr->a;
     int fbw = 1, zbw = d->zwrite, rgbonly = 0;
     u32 fa = 0, za = 0, dst = 0;
     int dr = 0, dg = 0, db = 0, da = 0;
+
+    /* The depth test first: a pixel that fails it is discarded whatever
+     * the texture, fog and alpha test give (AFAIL only ever removes
+     * writes), so testing it before them changes nothing but the time. */
+    if (zin != ~0u) {
+        za = zin;
+    } else if (d->ztest || d->zwrite) {
+        u32 zd;
+        za = d->z16 ? gs_a16(d->zt16, d->zbp, d->fbw, (u32)x, (u32)y)
+                   : gs_a32(d->zt32, d->zbp, d->fbw, (u32)x, (u32)y);
+        if (d->ztest) {
+            zd = d->z16 ? gs_mem.h[za] : (gs_mem.w[za] & d->zmax);
+            if (d->ztst == 0) return;
+            if (d->ztst == 2 && !(fr->z >= zd)) return;
+            if (d->ztst == 3 && !(fr->z > zd)) return;
+        }
+    }
 
     if (d->tme) {
         int linear, lvl = 0;
@@ -439,18 +458,7 @@ static inline void pixel(const Draw *restrict d, int x, int y, const Frag *fr)
             }
         }
     }
-    /* depth test */
-    if (d->ztest || zbw) {
-        u32 zd;
-        za = d->z16 ? gs_a16(d->zt16, d->zbp, d->fbw, (u32)x, (u32)y)
-                   : gs_a32(d->zt32, d->zbp, d->fbw, (u32)x, (u32)y);
-        if (d->ztest) {
-            zd = d->z16 ? gs_mem.h[za] : (gs_mem.w[za] & d->zmax);
-            if (d->ztst == 0) return;
-            if (d->ztst == 2 && !(fr->z >= zd)) return;
-            if (d->ztst == 3 && !(fr->z > zd)) return;
-        }
-    }
+    /* (the depth test is done above) */
     if (fbw) {
         fa = d->f16 ? gs_a16(d->ft16, d->fbp, d->fbw, (u32)x, (u32)y)
                    : gs_a32(d->ft32, d->fbp, d->fbw, (u32)x, (u32)y);
@@ -505,6 +513,28 @@ static inline void pixel(const Draw *restrict d, int x, int y, const Frag *fr)
         else if (d->zmax != 0xffffffffu) gs_mem.w[za] = (gs_mem.w[za] & 0xff000000u) | z;
         else gs_mem.w[za] = z;
     }
+}
+
+static inline void pixel(const Draw *restrict d, int x, int y, const Frag *fr)
+{
+    pixel_z(d, x, y, fr, ~0u);
+}
+
+/* the depth test alone: the Z address if it passes (or there is no test
+ * but a Z write), ~1u if the pixel is discarded, ~0u if Z is not used */
+static inline u32 ztest_at(const Draw *restrict d, int x, int y, u32 z)
+{
+    u32 za, zd;
+    if (!d->ztest && !d->zwrite) return ~0u;
+    za = d->z16 ? gs_a16(d->zt16, d->zbp, d->fbw, (u32)x, (u32)y)
+               : gs_a32(d->zt32, d->zbp, d->fbw, (u32)x, (u32)y);
+    if (d->ztest) {
+        zd = d->z16 ? gs_mem.h[za] : (gs_mem.w[za] & d->zmax);
+        if (d->ztst == 0) return ~1u;
+        if (d->ztst == 2 && !(z >= zd)) return ~1u;
+        if (d->ztst == 3 && !(z > zd)) return ~1u;
+    }
+    return za;
 }
 
 /* ---- setup ---- */
@@ -977,17 +1007,23 @@ static void draw_tri(const GSVertex *v0, const GSVertex *v1, const GSVertex *v2)
                 fr.f = clamp255((int)(row[AF] + 1e-3));
                 row[AF] += gx[AF];
             }
+            u32 za = ~0u;
             if (need_z) {
                 double z = row[AZ];
                 fr.z = z <= 0.0 ? 0 : z >= 4294967295.0 ? 0xffffffffu : (u32)z;
                 row[AZ] += gx[AZ];
+                za = ztest_at(&D, px, py, fr.z);
+                if (za == ~1u) {
+                    if (need_t) { row[AS] += gx[AS]; row[AT] += gx[AT]; row[AQ] += gx[AQ]; }
+                    continue;
+                }
             }
             if (need_t) {
                 if (D.fst) texcoord(&fr, 0, 0, 1, row[AS], row[AT]);
                 else texcoord(&fr, row[AS], row[AT], row[AQ], 0, 0);
                 row[AS] += gx[AS]; row[AT] += gx[AT]; row[AQ] += gx[AQ];
             }
-            pixel(&D, px, py, &fr);
+            pixel_z(&D, px, py, &fr, za);
         }
     }
 }
