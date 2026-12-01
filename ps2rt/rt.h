@@ -265,6 +265,7 @@ void rt_gs_frame_stats(unsigned out[4]);
 void rt_vu1_start(uint32_t addr);
 uint64_t rt_gs_priv_read(uint32_t off);
 void rt_gsvu_sync(void);            /* threaded: wait for the GS side */
+void rt_gsvu_irq_check(void);       /* end of a DMA kick or FIFO write */
 
 /* sif.c / iop servers */
 void rt_sif_init(void);

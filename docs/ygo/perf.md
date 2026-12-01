@@ -233,7 +233,8 @@ per-core split comes from a second run with `prof=1`, which costs about
 | 1. VIF1 UNPACK streamed and specialised, no busy-time clock per record | 4e8e1e0 | 19.41 / 19.45 | 22.52 / 22.60 |
 | 2. VU fast mode: VF/VI/ACC/I in C locals | 3e46228 | 21.47 / 21.44 | 25.19 / 25.28 |
 | 3. GS front end: XGKICK in runs, strip vertices converted once, state compare by serial | 027cebd | 23.70 / 23.63 | 28.30 / 28.61 |
-| 4. threads=2: VU1 on core 2, the GS stage on the main thread in its waits | (this) | 23.58 / 23.76 | **40.78 / 42.41** |
+| 4. threads=2: VU1 on core 2, the GS stage on the main thread in its waits | 180d348 | 23.58 / 23.76 | **40.78 / 42.41** |
+| GS interrupt check once per DMA kick (`threads.md`, the campaign's waits) | (this) | 23.58 / 23.76 | 40.91 / 42.13 |
 
 Where the time goes with `threads=2` (% of emulated wall time per core,
 title; the menu is within 1 point):

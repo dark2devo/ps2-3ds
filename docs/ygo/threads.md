@@ -101,7 +101,7 @@ So that the common reads cost no wait:
 |---|---|
 | read of GS CSR or SIGLBLID (the game's GS interrupt handler every vblank, `SetVSyncFlag`'s CSR copy) | the GS stream sets SIGNAL, FINISH and LABEL |
 | EE load/store to VU1 data or micro memory (0x1100_8000..0x1100_FFFF) | the VU thread owns it (VU0's memories are the EE's) |
-| VIF1/GIF data or a VU1 start queued while SIGNAL or FINISH is unmasked in (shadow) IMR | in serial mode the interrupt would be raised inside the same DMA kick, before `rt_update_next_event`; after the wait the EE raises what the GS side recorded |
+| the end of a DMA kick (or VIF1/GIF FIFO write) that queued VIF1/GIF data, or a VU1 start, while SIGNAL or FINISH is unmasked in (shadow) IMR | in serial mode the interrupt would be raised inside the same DMA kick, before `rt_update_next_event`; after the wait the EE raises what the GS side recorded (`rt_gsvu_irq_check`, called by `dma.c` just before `rt_update_next_event`) |
 | `ps2rt_gs_sync()`: the PC runner's frame PNGs, the 3DS `on_frame` before `aptMainLoop` (citro3d's APT hook saves GPU state on HOME/sleep) | the platform reads or touches GS-side state |
 | per-field GIF counters, only with `--dump-dir` | `index.txt` |
 | end of the run | q1's QUIT record, q2 emptied, then join |
@@ -123,6 +123,24 @@ the same IMR for each piece of work as the EE's shadow did when queueing
 it), the interrupt is raised at the same point as in serial mode.
 
 ## Where the game waits
+
+**The campaign's waits.** On the PC runner the campaign script waited
+211 158 times in 3 000 vsyncs (`--dump-dir` adds one per field). By caller:
+198 038 were the "SIGNAL or FINISH unmasked" check, 7 120 CSR reads. The
+game leaves SIGNAL unmasked (IMR bit 8 clear) during the boot screens
+(56 250 waits before vsync 1300) and from the campaign's loading on (141 761
+after vsync 1800), but none at the title and menu (27); actual SIGNAL and
+FINISH interrupts are rare (~700 in the 3 000 vsyncs). The check ran after
+every queued VIF1/GIF record, i.e. per DMA tag, ~100 a vsync: in effect
+serial execution with the queue's overhead on top. Serially, though, a GS
+interrupt raised while a DMA chain is walked only sets INTC's status bit
+and asks for a poll, which `rt_update_next_event` at the end of the kick
+then overrides; nothing in between reads either. So the check now runs
+once per kick, just before `rt_update_next_event` (and after each FIFO
+write), which raises the interrupt at the same point: 14 603 waits in the
+campaign's 3 000 vsyncs, 9 249 for the title/menu script's 2 000 (from
+66 961), frames byte-identical. In Azahar the boot to vsync 2000 waited
+6 515 times instead of 29 096.
 
 Measured on the PC runner at the title and menu (vsyncs 1300..2000): one
 DMA ch1 kick per game frame (two fields), from the GS interrupt handler at

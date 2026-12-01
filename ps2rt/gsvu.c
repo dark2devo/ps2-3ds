@@ -594,6 +594,24 @@ static void irq_check(void)
         rt_gsvu_sync();
 }
 
+/* VIF1/GIF data queued since the last rt_gsvu_irq_check */
+static int irq_check_due;
+
+/* the end of a DMA kick (before rt_update_next_event) or of a FIFO write:
+ * the GS interrupts the data queued in it may raise. Serially they are
+ * raised while the chain is walked, which only sets INTC's status and asks
+ * for a poll that rt_update_next_event then overrides; nothing in between
+ * looks at either. So one wait per kick, at its end, raises them at the
+ * same point as serial mode -- instead of one per DMA tag (~100 a vsync
+ * in the campaign, which leaves SIGNAL unmasked). */
+void rt_gsvu_irq_check(void)
+{
+    if (!irq_check_due)
+        return;
+    irq_check_due = 0;
+    irq_check();
+}
+
 /* the lengths of the VIF1 commands as vif_exec takes them (unpack_words) */
 static uint32_t unpack_words_c(uint32_t cycle, uint32_t code);
 
@@ -641,7 +659,7 @@ void rt_gif(int path, const uint8_t *p, uint32_t nqw)
         p += k * 16;
         nqw -= k;
     }
-    irq_check();
+    irq_check_due = 1;
 }
 
 void rt_gs_priv_write(uint32_t off, uint64_t v)
@@ -1284,7 +1302,7 @@ void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee)
         ee += k;
         nbytes -= k;
     }
-    irq_check();
+    irq_check_due = 1;
 }
 
 /* ctc2 vi31 (CMSAR1): the EE starts VU1 directly */

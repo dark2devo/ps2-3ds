@@ -165,6 +165,7 @@ void rt_dma_kick(int ch)
         n = run_normal(ch);
     rt.dma[ch].busy = 1;
     rt.dma[ch].done_at = rt_cycles + DMA_MIN_CYCLES + n * DMA_QW_CYCLES;
+    rt_gsvu_irq_check();
     rt_update_next_event();
 }
 
@@ -174,4 +175,5 @@ void rt_dma_fifo_write(int which, const uint8_t *qw)
         rt_gif(3, qw, 1);
     else
         rt_vif(which, qw, 16, 0);
+    rt_gsvu_irq_check();
 }
