@@ -221,52 +221,22 @@ sceSifSyncIop just succeed).
 | `0x8000059a`, `0x8000059c` | CDVD disk-ready / (guess) | `0x0028d47c`, `0x0028d668` | 0: 4/4 |
 | `0x80000100`, `0x80000101` | PADMAN | `0x0028e154`, `0x0028e1a8` | fno 1 only, 128/128 (12 wrappers: port open/close, mode, actuators...) |
 | `0x80000400` | MCSERV | `0x0028f920` | `0xfe` init 0x30/0xc; then (likely ps2sdk's xmcserv numbering) 1 GetInfo, 2 Open, 3 Close, 4 Seek, 5 Read, 6 Write (all 0x30/4), 0xa Flush, 0xc ChDir, 0xd GetDir, 0xe SetFileInfo (0x414/4), 0xf Delete, 0x10 Format, 0x11 Unformat, 0x12 GetEntSpace, 0x14 ChangeThreadPriority, 0x15, 0x35 (CheckNewCard?). Read/Write move data by SIF DMA, not in the RPC buffer |
-| `0x80000701` | SDRDRV (libsdr remote) | `0x0028f48c` | one wrapper `sceSdRemote(1, cmd, args...)` `0x0028f598`, 64/64 or 64/16 bytes. Commands seen: `0x8000` init, `0x8010` SetParam (MVOL L/R `0x0980/0x0a80/0x0981/0x0a81`, EVOL `0x0b80/0x0c80`, `0x0f80/0x1080`), `0x8030` SetSwitch (`0x1800..0x1b00`), `0x8050` SetAddr (`0x1d00`), `0x8070` SetCoreAttr, `0x8130` SetEffectAttr, `0x80d0` VoiceTrans, `0x80e0` BlockTrans, `0x8100` BlockTransStatus (the last three from the movie audio `0x003d7700..0x003d7a20`) -- numbering per Sony's sdrcmd order **(names likely)** |
+| `0x80000701` | SDRDRV (libsdr remote) | `0x0028f48c` | one wrapper `sceSdRemote(1, cmd, args...)` `0x0028f598`, 64/64 or 64/16 bytes. Commands seen: `0x8000` init, `0x8010` SetParam (MVOL L/R `0x0980/0x0a80/0x0981/0x0a81`, EVOL `0x0b80/0x0c80`, `0x0f80/0x1080`), `0x8030` SetSwitch (`0x1800..0x1b00`), `0x8050` SetAddr (`0x1d00`), `0x8070` SetCoreAttr, `0x8130` SetEffectAttr, `0x80d0` VoiceTrans, `0x80e0` BlockTrans, `0x8100` BlockTransStatus (the last three from the movie audio `0x003d7700..0x003d7a20`) -- numbering per Sony's sdrcmd order (confirmed from SDRDRV's dispatch, `sound.md` section 1) |
 | `0x80000901..905` | MTAPMAN | `0x002910c4..` | fno 1, 128/128 -- dormant (no mtapman on disc) |
 | `0x80006500` | **SNDCTLTX "WinkySoundDriver"** (Konami) | `0x002fde30` | see below |
 
 ### The sound driver (WinkySoundDriver, SNDCTLTX.IRX)
 
-Everything goes through `cd = 0x0049d700`, receive buffer `0x0049d6c0`
-(64 bytes of status back on every call), mode 0 (synchronous). The function
-number is a **packed command**: bits 31..24 = request length in 16-byte
-units, bits 23..16 = command id, bits 15..0 = an argument. A length of 1
-sends the 16-byte header at `0x0049d6c0`; 4 (64 bytes) or 12 (192 bytes)
-send a separate block. The generic sender is `0x002fdbd0(cmd, data,
-flag)`.
-
-| command | length | sent from |
-|---|---:|---|
-| `0x01` | 192 | init `0x002fddb0` (driver configuration) |
-| `0x0a` | 16 | init |
-| `0x05`, `0x06`, `0x07`, `0x09` | 16 | `0x002feab0`, `0x002ffc60`, `0x00300310`, `0x003026b0`, `0x00302900` |
-| `0x08` | 64 | `0x00302530`, `0x00302900`, `0x00303620`; `0x002fcb60`/`0x002fcc80` via the sender |
-| `0x0b` | 64 | `0x00300430` |
-| `0x0c`, `0x0d` | 64 | music stream tick `0x002fd1b0` (D_AUDIO streaming) |
-| `0x0f` | 64 | `0x002feb30`, `0x002fec40`, `0x00300430`, `0x00302fc0`, `0x00303620` |
-| `0x12`, `0x13`, `0x15` | 64/16/16 | `0x002fed90` |
-| `0x14` | 16 | `0x002ff0f0`, `0x002ff220`, `0x00300fb0`, `0x00301730` |
-| `0x18`, `0x19` | 64 | `0x002ff370`, `0x002ff500`, `0x002ff680`, `0x002ff750` (from the per-frame `0x003041b0`) |
-| `0x1a`, `0x1b`, `0x1d`, `0x1e` | 64/16/16/16 | `0x00301db0`, `0x002ff960`, `0x002ffac0`, `0x00302530`, `0x00302fc0` |
-| `0x20` | 64 | `0x00302fc0` |
-| (variable) | | `0x002fd830`: after **sceSifSetDma of sample/stream data into IOP memory** (addresses from sceSifAllocIopHeap) |
-
-Per frame the game calls the sound tick `0x002fe4d0` (from `0x002b6c80`):
-`0x003041b0` (voice/SE logic), `0x002fca90`, the music stream
-`0x002fd1b0` (64 KB D_AUDIO chunks, `formats.md`), the upload
-`0x002fd830`, and a state machine `0x002fe630` that drains the 64-entry
-command ring at `0x0049bd90` (pushed by `0x002fe590`, 63 call sites)
-through the command functions above. libsdr is driven directly as well
-(master/effect volume, `0x002fcf60`, `0x002fdcb0`).
-
-**HLE contract:** implement server `0x80006500` as a mixer of the game's
-own data (D_AUDIO stereo ADPCM, D_SE banks of `IECSsreV/IECSdaeH`
-headers + ADPCM bodies, VOICE.BIN), interpreting those ~20 command ids; give
-an IOP RAM model (2 MB array + bump allocator for fno 1 of `0x80000003`)
-so sceSifSetDma uploads land somewhere the driver can read; answer every
-call with a plausible 64-byte status. The command semantics are not yet
-decoded -- that needs SNDCTLTX.IRX itself (16145 bytes, MIPS R3000, its
-export/RPC dispatch is the next thing to read).
+Decoded in **`sound.md`** (from SNDCTLTX.IRX itself, `tools/irxdis.py`):
+the 33 commands of server `0x80006500`, the 64-byte reply, the BGM
+streaming (the EE reads D_AUDIO and pushes de-interleaved 32 KB blocks;
+the IOP never touches the disc), the EE's 26-command sound ring at
+`0x0049bd90`, the libsd-remote uses, the data formats (HD/BD/SQ, VOICE.BIN
+index) and a native implementation design with its status-word contract
+(`sound_hle.h.txt`). In short: `fno = (len16 << 24) | (cmd << 16)` with
+the low 16 bits always 0 (16-byte commands carry their argument in word
+0 of the request); only word 0 of the reply (the handler's result) is
+read by the EE.
 
 ## 4. Hardware registers
 

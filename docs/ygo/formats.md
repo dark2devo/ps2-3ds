@@ -10,6 +10,7 @@ SLUS-20940 (NTSC-U, Konami 2004). The disc is extracted locally to
 | `tools/ygo_tex.py` | Q_/q_ sprite sheets and PS2 memory-card .ico textures to PNG |
 | `tools/ygo_audio.py` | D_AUDIO.BIN music to WAV (and `--stats`) |
 | `tools/ygo_c_check.py` | builds the 3DS app's C ports of the three above (`ygo3ds/source/ygo_disc.c`, `ygo_tex.c`, `ygo_adpcm.c`) on the PC and checks them against the Python, byte for byte |
+| `tools/irxdis.py` | IOP module (IRX) parser/disassembler for the sound driver -- `sound.md` |
 | `tools/ygo_elf_scan.py` | the EE survey for the recompiler's HLE runtime: syscalls, libraries, SIF RPC servers, hardware registers, VU microcode, threads and interrupts -- written up in `ee-runtime.md` |
 | `tools/ygo_vu.py`, `tools/vuemu.py`, `tools/ygo_vu_check.py` | the VU microcode library (module table, decoder, hazard survey), the reference VU interpreter, and the differential tests of the VU -> C recompiler in `ps2recomp/vu/` -- written up in `vu-microcode.md` |
 
@@ -78,8 +79,8 @@ Nothing is compressed: no zlib streams, no LZ.
 | 24 | D_CAM.BIN | 184 (69) | packs of IGB cameras |
 | 26 | D_BTTF~1.BIN | 2 (2) | IGB |
 | 27 | D_AUDIO.BIN | 64 (64) | music, stereo PS-ADPCM, see below |
-| 30 | D_SE.BIN | 832 (832) | sound banks: packs of [HD, BD, HD] (Sony `IECSsreV`/`IECSdaeH` = "SCEIVers"/"SCEIHead" header, raw ADPCM body) |
-| 31 | VOICE.BIN | -- | no table in the ELF: mono PS-ADPCM clips back to back, each ended by a flag-1 frame and a flag-7 frame (~3500 clips); index unknown |
+| 30 | D_SE.BIN | 832 (832) | sound banks: packs of [HD, BD, HD] (Sony `IECSsreV`/`IECSdaeH` = "SCEIVers"/"SCEIHead" header, raw ADPCM body; the third is a copy of the first), or [HD, BD, SQ] for entries 1, 2, 80, 81 (82: two SQs) -- `sound.md` section 6 |
+| 31 | VOICE.BIN | 3328 | no offset table in the slot tables, but its own index at `0x0040c810`: 26 groups x 128 clips of mono PS-ADPCM, 37800 Hz, each ended by a flag-1 and a flag-7 frame -- see `sound.md` section 6 |
 
 Slots 15, 16, 18, 19, 28, 29 name D_BTUNIT, D_RBG, D_BITM, D_EVENT,
 D_MOVIE and D_BGM, which are not on the disc and have no table; slots
@@ -162,7 +163,9 @@ type 0x0f (RLE-compressed), 1203 vertices. Their 128x128 RGB5A1 texture
 * All data frames carry flag 2; the loop-start frame pair carries 6 and
   the end pair 3. Loop starts are sector-aligned. The non-looping cues start with
   at least 64 all-zero frames. The tail after the end flag is zero padding.
-* The game streams 64 KB at a time (`0x002b2300` from `0x002fd5e0`).
+* The game streams 64 KB at a time (`0x002b2300` from `0x002fd5e0`),
+  de-interleaves it on the EE and pushes 32 KB per channel to the IOP;
+  `sound.md` section 3.
 
 `ygo_audio.py --all --stats`: every track is non-silent with sane levels
 (RMS 3200-7900, peaks near full scale), 6.9 s to 181 s. Tracks 0, 4 and
@@ -198,19 +201,14 @@ type 0x0f (RLE-compressed), 1203 vertices. Their 128x128 RGB5A1 texture
 
 ## Open questions
 
-* Which D_AUDIO entry the title screen plays. Music is started by script
-  opcodes (`0x002f6e00`, `0x003ba8c0`) and by state code through a
-  variable, not by a constant at a call site; the script format
-  (D_SCE?) is not decoded. Track 0 (stored three times) is the best
-  candidate, unconfirmed. Breaking on `0x002fe590` with a command whose
-  top byte is 2 in an emulator would settle it.
+* Which D_AUDIO entry the title screen plays: **24**, from the boot
+  script's main flow (`sound.md` section 4, "Which track is the title
+  music"); 25 is most likely the menu. Static reading, to be confirmed
+  in an emulator.
 * Which background the title and main menu draw behind the sprites (the
   title may be a 3D IGB scene: D_SYS 23 is a pack of IGBs just before
   the logo). Candidates for the menu: 59, 61, 64, 69.
 * Bits of the Q_ placement word other than the palette number.
 * D_MOJI (font), D_MESS (text), D_SCE (scripts), D_BTTDAT records,
   the D_MAP pack tails (`0xffffffff`, `0x9897173f`...).
-* VOICE.BIN's index and sample rate.
-* D_SE: whether the third sub-file is a second header or something else
-  of the same size.
 * What fills the aux tables at `0x004150b0` at run time.

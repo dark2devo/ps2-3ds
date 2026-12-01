@@ -1,0 +1,153 @@
+/*
+ * sound_hle.h -- PROPOSAL, not compiled. The ps2rt-facing interface of a
+ * native replacement for the IOP sound side of Yu-Gi-Oh! CMC
+ * (SNDCTLTX "WinkySoundDriver" + MODHSYN/MODMIDI/MODSEIN + SDRDRV/LIBSD).
+ * The contract it implements is docs/ygo/sound.md.
+ *
+ * Layering:
+ *   ps2rt SIF RPC layer  -> snd_rpc_winky() / snd_rpc_sdremote()
+ *   ps2rt IOP heap + SIF DMA model -> snd_iop_ram() (shared 2 MB array)
+ *   platform audio (PC: SDL/WASAPI callback; 3DS: ndsp wave buffers)
+ *                        -> snd_mix()
+ * Nothing here reads the disc: the EE game code reads D_AUDIO, D_SE and
+ * VOICE.BIN itself and uploads them through SIF DMA, as on the PS2.
+ */
+#ifndef SOUND_HLE_H
+#define SOUND_HLE_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* ---- lifetime -------------------------------------------------------- */
+
+/* Allocate SPU RAM (2 MB), 48 voices, 2 stream engines, the CSL-like port
+ * table (33 ports). out_rate: 48000 on PC, 32000 or 48000 on 3DS. */
+int  snd_init(uint32_t out_rate);
+void snd_shutdown(void);
+
+/* "Loading" SNDCTLTX/LIBSD/SDRDRV/MODxxx: the runtime's loadfile HLE calls
+ * this so server ids 0x80006500 and 0x80000701 become bindable. */
+void snd_register_servers(void);
+
+/* ---- IOP memory model (owned by ps2rt, used here) --------------------- */
+
+/* Base of the 2 MB IOP RAM array that sceSifSetDma(EE->IOP) writes into
+ * and that sceSifAllocIopHeap (server 0x80000003 fno 1) carves up. The
+ * sound commands carry IOP addresses into it (HD, SQ, stream blocks,
+ * BD/clip staging buffers). */
+uint8_t *snd_iop_ram(void);               /* provided by ps2rt */
+#define SND_IOP_RAM_SIZE  0x200000u
+
+/* ---- RPC entry points (called synchronously from sceSifCallRpc) -------- */
+
+/* Server 0x80006500. fno = (len16 << 24) | (cmd << 16), low 16 bits 0.
+ * req/req_size: the request as sent (16, 64 or 192 bytes).
+ * reply: 64 bytes written back to EE 0x0049d6c0:
+ *   u32 result; u32 name_ptr (IOP 0x2960 + base); u32 0x400; u32 0;
+ *   then req[0..47].
+ * Returns 0, or -1 for an unknown fno (the real driver then answers -1
+ * in word 0). */
+int snd_rpc_winky(uint32_t fno, const void *req, size_t req_size,
+                  uint8_t reply[64]);
+
+/* Server 0x80000701 (libsd remote). Words as packed by the EE's
+ * sceSdRemote (0x0028f598): w[0] = cmd (0x8000..0x8150, low nibble
+ * flags), w[1..] = libsd arguments. reply: 16 or 64 bytes, word 0 =
+ * the libsd return value. Only Init, Set/GetParam, Set/GetSwitch,
+ * SetAddr, SetCoreAttr, SetEffectAttr, VoiceTrans, BlockTrans(Status)
+ * need behaviour; the rest return 0. */
+int snd_rpc_sdremote(const void *req, size_t req_size, uint8_t *reply,
+                     size_t reply_size);
+
+/* ---- the per-command handlers (snd_rpc_winky dispatches to these) ------ */
+
+/* init (0x0c01): max VoiceTrans chunk, port count, per-port SPU base +
+ * config word; streams init (0x010a) */
+int snd_drv_init(const uint32_t cfg[48]);
+int snd_stream_init(void);
+
+/* SPU uploads: 0x03 / 0x11 / 0x17 (BD chunk) and 0x1c (voice clip,
+ * also sets voice 19's start address to spu_dst - clip_offset).
+ * Return spu_dst. */
+uint32_t snd_spu_upload(uint32_t iop_src, uint32_t spu_dst, uint32_t size);
+int      snd_clip_upload(uint32_t iop_src, uint32_t spu_dst, uint32_t size,
+                         uint32_t clip_offset);
+
+/* Banks: 0x02 (MIDI bank), 0x10 (SE bank type 0), 0x16 (type 1).
+ * Parses the HD (SCEIVers/Head/Vagi/Smpl/Sset/Prog) in IOP RAM; BD
+ * already in SPU RAM at spu_bd. Returns spu_bd, 0 on a bad header. */
+uint32_t snd_bank_load(int port, uint32_t iop_hd, uint32_t spu_bd, int type);
+
+/* SE: 0x18. mode 0: (re)load port's bank from (iop_hd, spu_bd) then play;
+ * mode 1: play; mode 2: stop instance `id`. Returns non-zero on success. */
+int snd_se_play(int port, int mode, uint32_t id, int program, int key,
+                int velocity, int pan, uint32_t iop_hd, uint32_t spu_bd);
+/* 0x19: time-volume / time-pan change of instance `id` (fields: sound.md
+ * section 2, open question). */
+int snd_se_update(int port, uint32_t id, const uint32_t req[9]);
+
+/* MIDI / SQ (0x04, 0x12, 0x05-0x09, 0x13-0x15). Minimal: the five SQ
+ * jingles in D_SE. A stub that loads nothing and reports "not playing"
+ * is enough for the game to proceed. */
+int snd_midi_load(int port, uint32_t iop_sq);
+int snd_midi_switch(int port, int play);       /* 1 play, 0 stop/pause */
+int snd_midi_is_playing(int port);             /* 0x15 */
+int snd_port_volume(int port, int vol127);     /* 0x08 (port 0), 0x12 */
+int snd_port_all_off(int port, int core);      /* 0x09 */
+int snd_output_mode(int mono);                 /* 0x1e (guess: mono flag) */
+
+/* BGM streams (stream = 0 or 1; voices 20/21 of core `stream`):
+ * blocks are block_size bytes of mono PS-ADPCM per channel in IOP RAM,
+ * played at pitch 0x0eb3 (44100 Hz). */
+int snd_stream_start(int stream, uint32_t iop_l, uint32_t iop_r,
+                     uint32_t block_size);                    /* 0x0b */
+int snd_stream_queue(int stream, uint32_t iop_l, uint32_t iop_r,
+                     uint32_t block_size);  /* 0x0c: 1 queued, 0 full */
+int snd_stream_can_queue(int stream);       /* 0x0d */
+int snd_stream_stop(int stream);            /* 0x0f */
+int snd_stream_pause_toggle(int stream);    /* 0x20 */
+
+/* Voice clip channel (core 0 voice 19): 0x1a / 0x1b / 0x1d */
+int snd_clip_play(uint16_t pitch, uint16_t volume);
+int snd_clip_status(void);   /* bit 0 playing, bit 1 transfer busy (0) */
+int snd_clip_stop(void);
+
+/* ---- software SPU (shared by everything above) ------------------------ */
+
+typedef struct SndVoice {
+    uint32_t ssa, lsa, addr;     /* byte addresses in SPU RAM */
+    uint32_t pitch;              /* 0x1000 = 48 kHz */
+    uint32_t phase;              /* 12-bit fraction */
+    int16_t  s1, s2;             /* ADPCM history */
+    int16_t  buf[28]; int pos;   /* decoded frame */
+    uint16_t adsr1, adsr2;
+    int32_t  env; int env_phase; /* attack/decay/sustain/release */
+    int16_t  voll, volr;
+    uint8_t  on, endx, dry, wet;
+    uint32_t owner_id; int owner_port;  /* SE instance tagging */
+} SndVoice;
+
+/* libsd-level primitives the remote server and the handlers share */
+void snd_sd_set_param(uint16_t reg, uint16_t value);   /* core|voice<<1|param */
+void snd_sd_set_switch(uint16_t reg, uint32_t mask);   /* KON/KOFF/VMIX... */
+void snd_sd_set_addr(uint16_t reg, uint32_t addr);     /* SSA/LSA/IRQA/EEA */
+void snd_sd_set_core_attr(uint16_t attr, uint16_t v);
+
+/* Render `frames` stereo frames (interleaved s16) at out_rate. Called from
+ * the platform audio callback/thread; takes the sound lock. */
+void snd_mix(int16_t *out, size_t frames);
+
+/* The 240 Hz sequencer/envelope tick (MIDI, SE time-changes). Driven by
+ * snd_mix's sample clock, not by the EE frame. */
+void snd_tick_240hz(void);
+
+/* ---- helpers for tools / a direct native path ------------------------- */
+
+/* VOICE.BIN index (ELF 0x0040c810): clip (group, item) -> byte offset and
+ * size. 26 groups x 128 items, records {u8 item, u24 size, u32 LSN}. */
+int snd_voice_lookup(const uint8_t *elf_index, uint16_t clip_id,
+                     uint32_t *offset, uint32_t *size);
+#define SND_VOICE_RATE   37800  /* pitch 0x0c99 */
+#define SND_STREAM_PITCH 0x0eb3 /* 44100 Hz */
+
+#endif /* SOUND_HLE_H */
