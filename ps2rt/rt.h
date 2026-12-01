@@ -1,0 +1,254 @@
+/*
+ * rt.h -- internals of ps2rt, the EE HLE runtime for ps2recomp's C.
+ *
+ * Portable C99 (host gcc and devkitARM). Platform services (coroutines,
+ * the host clock is never used) come through rt_platform.h.
+ *
+ * One global runtime (`rt`). Every EE thread owns an EECtx and a host
+ * coroutine: the generated code's C call stack *is* the guest call stack,
+ * so a thread switch is a coroutine switch. Switches happen only inside
+ * blocking syscalls and at the poll points (EE_LOOP_HOOK, syscalls, some
+ * register reads) where interrupts are delivered. Interrupt handlers run as
+ * nested calls on the current host stack with their own EECtx (the kernel
+ * interrupt stack in kernel RAM), so the interrupted thread's registers are
+ * untouched.
+ *
+ * Time is virtual: rt.cycles counts EE cycles (294.912 MHz), advanced by the
+ * loop hook, syscalls, and, when every thread waits, straight to the next
+ * event. Nothing depends on the host clock: runs are deterministic.
+ */
+#ifndef PS2RT_RT_H
+#define PS2RT_RT_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "ee_ctx.h"
+#include "rt_platform.h"
+
+#define RT_EE_HZ        294912000u
+#define RT_BUS_HZ       (RT_EE_HZ / 2)
+/* NTSC field: 59.94 Hz -> 4 920 120 EE cycles; 262.5 lines a field */
+#define RT_VSYNC_CYCLES 4920120u
+#define RT_HSYNC_CYCLES 18743u      /* 4920120 / 262.5 */
+#define RT_VBLANK_LINES 22u         /* VBLANK_S .. VBLANK_E */
+#define RT_LOOP_CYCLES  32u         /* one loop back edge */
+#define RT_SYSCALL_CYCLES 200u
+
+#define RT_IOP_RAM_SIZE 0x00200000u
+#define RT_MAX_THREADS  256
+#define RT_MAX_SEMAS    256
+
+/* ---- logging ---------------------------------------------------------- */
+enum {
+    RT_T_SYSCALL = 1 << 0, RT_T_RPC = 1 << 1, RT_T_DMA = 1 << 2,
+    RT_T_GS = 1 << 3, RT_T_IRQ = 1 << 4, RT_T_THREAD = 1 << 5,
+    RT_T_HW = 1 << 6, RT_T_FILE = 1 << 7, RT_T_CALL = 1 << 8
+};
+void rt_log(const char *fmt, ...);
+void rt_trace(unsigned cat, const char *fmt, ...);
+/* once per distinct key: an unimplemented thing, logged with the caller */
+void rt_unimpl(uint32_t key, const char *fmt, ...);
+void rt_fatal(const char *fmt, ...);
+#define RT_TRACING(cat) (rt.trace & (cat))
+
+/* ---- threads ------------------------------------------------------------ */
+enum { TS_FREE = 0, TS_RUN = 1, TS_READY = 2, TS_WAIT = 4, TS_SUSPEND = 8,
+       TS_WAITSUSPEND = 12, TS_DORMANT = 16 };
+enum { TW_NONE = 0, TW_SLEEP = 1, TW_SEMA = 2 };
+
+typedef struct RtThread {
+    int      status;
+    int      prio, init_prio;
+    uint32_t entry, stack, stack_size, gp, attr, option;
+    uint32_t arg;
+    int      wait_type, wait_id;
+    int      wakeup_count;
+    int      ie;            /* COP0 Status.EIE of this thread */
+    int      wait_result;
+    uint64_t seq;           /* ready-queue order within a priority */
+    int      fresh;         /* coroutine must be (re)started at entry */
+    EECtx    ctx;
+    rt_coro *coro;
+} RtThread;
+
+typedef struct RtSema {
+    int      used;
+    int      count, max, init;
+    uint32_t attr, option;
+    int      waiters;
+} RtSema;
+
+typedef struct RtHandler {
+    int      used;
+    uint32_t func, arg, gp;
+    int      order;
+} RtHandler;
+
+typedef struct RtAlarm {
+    int      used;
+    uint64_t when;
+    uint32_t func, arg, gp;
+    uint32_t hsync_time;
+} RtAlarm;
+
+/* a deferred "interrupt context" callback (SIF RPC end functions) */
+typedef struct RtCallback {
+    uint64_t when;
+    uint32_t func, arg, gp;
+} RtCallback;
+
+/* ---- the frame recorder (for the GS renderer) ----------------------- */
+enum { RT_REC_PRIV = 1, RT_REC_DMA = 2, RT_REC_GIF = 3, RT_REC_FIFO = 4,
+       RT_REC_VSYNC = 5, RT_REC_VU1 = 6 };
+
+/* ---- the runtime ------------------------------------------------------ */
+typedef struct Rt {
+    uint8_t *ram, *spr, *vu0mem, *vu1mem, *vu0code, *vu1code;
+    uint8_t *iop_ram;
+    uint64_t cycles;
+    uint64_t next_event;
+    unsigned trace;
+    int      quit, exit_code;
+    const char *disc_dir;
+    const char *dump_dir;
+    uint32_t max_frames;
+
+    /* threads */
+    RtThread threads[RT_MAX_THREADS];
+    RtThread *cur;          /* running thread (NULL in the scheduler) */
+    rt_coro *sched_coro;
+    uint64_t seq;
+    int      need_resched;
+    int      in_irq;
+    EECtx    irq_ctx;
+    RtSema   semas[RT_MAX_SEMAS];
+
+    /* kernel */
+    uint32_t heap_start, heap_end;
+    uint32_t main_stack, main_stack_size;
+    RtHandler intc_h[15][16];
+    RtHandler dmac_h[16][16];
+    int      handler_order;
+    RtAlarm  alarms[64];
+    RtCallback cbs[64];
+    int      ncbs;
+    uint32_t vsync_flag_ptr, vsync_field_ptr;
+    uint32_t osd_config;
+    uint32_t sif_regs[32];
+
+    /* hardware */
+    uint32_t i_stat, i_mask;
+    uint32_t d_ctrl, d_stat, d_pcr, d_sqwc, d_rbsr, d_rbor, d_stadr;
+    uint32_t d_enable;
+    struct { uint32_t chcr, madr, qwc, tadr, asr0, asr1, sadr;
+             uint64_t done_at; int busy; } dma[10];
+    struct { uint32_t count, mode, comp, hold; uint64_t base;
+             uint64_t next; } tim[4];
+    uint64_t gs_priv[0x10];        /* 0x12000000 + 0x10*i */
+    uint64_t gs_csr, gs_imr, gs_siglblid;
+    uint32_t gs_field;
+    uint32_t vif_stat[2], vif_fbrst[2], vif_err[2], vif_mark[2];
+    uint32_t gif_ctrl, gif_mode;
+    uint32_t hw_misc[0x10000 / 4];  /* plain storage for 0x10000000..ffff */
+    uint32_t cop0_status_base;
+
+    /* time */
+    uint64_t next_vblank_s, next_vblank_e;
+    uint32_t vsync_count;
+    uint32_t frame_steps;           /* calls of the game's frame step */
+    uint32_t flips;                 /* DISPFB changes */
+
+    /* recorder */
+    uint8_t *rec;
+    size_t   rec_len, rec_cap;
+    uint32_t rec_frame;
+} Rt;
+
+extern Rt rt;
+
+/* ---- address helpers ------------------------------------------------- */
+/* host pointer for len bytes of EE memory at addr (RAM in any mirror, or the
+ * scratchpad); NULL if not plain memory */
+uint8_t *rt_ptr(uint32_t addr, uint32_t len);
+uint32_t rt_rd32(uint32_t addr);
+void     rt_wr32(uint32_t addr, uint32_t v);
+void     rt_rdmem(void *dst, uint32_t addr, uint32_t len);
+void     rt_wrmem(uint32_t addr, const void *src, uint32_t len);
+/* NUL-terminated guest string into buf */
+void     rt_rdstr(char *buf, size_t cap, uint32_t addr);
+
+/* return value / arguments of the EE ABI (8 register arguments) */
+#define RT_ARG(c, i)  ((c)->r[4 + (i)].w[0])
+#define RT_SARG(c, i) ((c)->r[4 + (i)].sw[0])
+static inline void rt_ret(EECtx *c, int32_t v)
+{
+    c->r[2].d[0] = (uint64_t)(int64_t)v;
+}
+
+/* ---- modules ------------------------------------------------------------ */
+/* sched.c */
+void rt_sched_init(void);
+void rt_sched_run(void);              /* until rt.quit */
+void rt_thread_init_main(void);
+RtThread *rt_thread_get(int tid);
+int  rt_thread_id(RtThread *t);
+void rt_block(int wait_type, int wait_id);   /* current thread waits */
+void rt_make_ready(RtThread *t);
+void rt_reschedule(void);                    /* switch if a better thread */
+void rt_yield_to_sched(void);
+void rt_poll(EECtx *ctx);                    /* poll point */
+void rt_call_guest(uint32_t func, uint32_t gp, uint32_t a0, uint32_t a1,
+                   uint32_t a2, uint32_t *ret);  /* in interrupt context */
+void rt_events(void);                        /* run due events */
+void rt_update_next_event(void);
+int  rt_irq_pending(void);
+void rt_deliver_irqs(void);
+void rt_exit_current_thread(int delete_it);
+void rt_thread_prepare(RtThread *t, uint32_t arg);
+void rt_loop_event(EECtx *ctx);
+void rt_dump_threads(void);
+
+/* kernel.c */
+void rt_kernel_init(void);
+void rt_kernel_syscall(EECtx *ctx, int32_t num);
+
+/* hw.c */
+void     rt_hw_init(void);
+uint64_t rt_hw_read(EECtx *ctx, uint32_t addr, int size);
+void     rt_hw_write(EECtx *ctx, uint32_t addr, uint64_t v, int size);
+uint64_t rt_gs_read(uint32_t addr);
+void     rt_gs_write(uint32_t addr, uint64_t v);
+void     rt_hw_vblank_start(void);
+void     rt_hw_vblank_end(void);
+void     rt_hw_events(void);
+uint64_t rt_hw_next_event(void);
+void     rt_intc_raise(int cause);
+void     rt_gs_raise(uint32_t csr_bits);
+void     rt_dmac_set_cis(int ch);
+
+/* dma.c */
+void rt_dma_kick(int ch);
+void rt_dma_fifo_write(int which, const uint8_t *qw);   /* 0 VIF0 1 VIF1 2 GIF */
+
+/* record.c */
+void rt_rec(uint32_t kind, uint32_t a, uint32_t b, const void *data,
+            uint32_t len);
+void rt_rec_flush_frame(void);
+void rt_rec_close(void);
+
+/* sif.c / iop servers */
+void rt_sif_init(void);
+void rt_sif_dma(uint32_t list, int count);
+int  rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
+                 uint8_t *recv, uint32_t rsize, uint32_t send_addr,
+                 uint32_t recv_addr);
+uint32_t rt_iop_alloc(uint32_t size);
+
+/* cdvd.c */
+int  rt_cd_init(const char *disc_dir);
+int  rt_cd_search(const char *name, uint32_t *lsn, uint32_t *size);
+int  rt_cd_read(uint32_t lsn, uint32_t sectors, uint8_t *dst);
+/* host path of a disc file ("cdrom0:\X\Y.Z;1" or "\X\Y.Z;1"), case-insensitive */
+int  rt_cd_host_path(const char *name, char *out, size_t cap);
+
+#endif /* PS2RT_RT_H */

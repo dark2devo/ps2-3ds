@@ -1,0 +1,250 @@
+/*
+ * sif.c -- SIF RPC at the library level, the IOP RAM model and the simple
+ * IOP servers.
+ *
+ * libkernl's sceSifInitRpc/InitCmd/BindRpc/CallRpc/CheckStatRpc and
+ * sceSifRebootIop/SyncIop are replaced (ps2recomp --hle) by native
+ * functions; a call is answered at once by a native server, the reply is
+ * copied into the receive buffer, and the end function (if any) runs like
+ * the SIF interrupt would have run it: in interrupt context, at the next
+ * poll point after a short virtual delay.
+ *
+ * SifRpcClientData: hdr {pkt_addr 0, rpc_id 4, sema_id 8, mode 12},
+ * command 16, buff 20, cbuff 24, end_function 28, end_param 32, server 36.
+ * A bound client gets pkt_addr 0 (so the recompiled CheckStatRpc reports
+ * "not busy" too) and a non-zero server pointer, which the libraries poll.
+ */
+#include <stdio.h>
+#include <string.h>
+#include "rt.h"
+
+#define RPC_END_DELAY 2000u
+#define MAX_CLIENTS   64
+#define IOP_HEAP_BASE 0x00080000u
+
+static struct { uint32_t cd, sid; } clients[MAX_CLIENTS];
+static int nclients;
+static uint32_t iop_brk = IOP_HEAP_BASE;
+static int next_modid = 16;
+
+uint32_t rt_iop_alloc(uint32_t size)
+{
+    uint32_t a = (iop_brk + 255u) & ~255u;
+    if (a + size > RT_IOP_RAM_SIZE) {
+        rt_log("IOP heap: out of memory (%u bytes)\n", size);
+        return 0;
+    }
+    iop_brk = a + size;
+    return a;
+}
+
+void rt_sif_dma(uint32_t list, int count)
+{
+    for (int i = 0; i < count; i++) {
+        uint32_t src = rt_rd32(list + (uint32_t)i * 16);
+        uint32_t dst = rt_rd32(list + (uint32_t)i * 16 + 4) & 0x1fffffu;
+        uint32_t size = rt_rd32(list + (uint32_t)i * 16 + 8);
+        rt_trace(RT_T_RPC, "SIF DMA %08x -> IOP %06x (%u bytes)\n", src, dst,
+                 size);
+        if (dst + size > RT_IOP_RAM_SIZE)
+            size = RT_IOP_RAM_SIZE - dst;
+        rt_rdmem(rt.iop_ram + dst, src, size);
+    }
+}
+
+static uint32_t client_sid(uint32_t cd)
+{
+    for (int i = 0; i < nclients; i++)
+        if (clients[i].cd == cd)
+            return clients[i].sid;
+    return 0;
+}
+
+/* ---- overrides ---------------------------------------------------------- */
+
+void hle_002854a8(EECtx *ctx)   /* sceSifInitRpc(mode) */
+{
+    rt_trace(RT_T_RPC, "sceSifInitRpc\n");
+    rt_ret(ctx, 0);
+}
+
+void hle_00284dd8(EECtx *ctx)   /* sceSifInitCmd */
+{
+    rt_ret(ctx, 0);
+}
+
+void hle_00285be8(EECtx *ctx)   /* sceSifBindRpc(cd, sid, mode) */
+{
+    uint32_t cd = RT_ARG(ctx, 0), sid = RT_ARG(ctx, 1);
+    int i;
+    for (i = 0; i < nclients; i++)
+        if (clients[i].cd == cd)
+            break;
+    if (i == nclients) {
+        if (nclients == MAX_CLIENTS)
+            rt_fatal("too many SIF RPC clients\n");
+        nclients++;
+    }
+    clients[i].cd = cd;
+    clients[i].sid = sid;
+    rt_wr32(cd + 0, 0);
+    rt_wr32(cd + 4, 0);
+    rt_wr32(cd + 16, 0);
+    rt_wr32(cd + 36, 0x0001f000u + (uint32_t)i * 0x40u);   /* "server" */
+    rt_trace(RT_T_RPC, "sceSifBindRpc(%08x, %08x) from %08x\n", cd, sid,
+             ctx->r[31].w[0]);
+    rt_ret(ctx, 0);
+}
+
+void hle_00285db8(EECtx *ctx)
+    /* sceSifCallRpc(cd, fno, mode, send, ssize, recv, rsize, end, param) */
+{
+    uint32_t cd = RT_ARG(ctx, 0), fno = RT_ARG(ctx, 1), mode = RT_ARG(ctx, 2);
+    uint32_t send = RT_ARG(ctx, 3), ssize = RT_ARG(ctx, 4);
+    uint32_t recv = RT_ARG(ctx, 5), rsize = RT_ARG(ctx, 6);
+    uint32_t endf = RT_ARG(ctx, 7);
+    uint32_t endp = rt_rd32(ctx->r[29].w[0]);
+    uint32_t sid = client_sid(cd);
+    static uint8_t sbuf[0x10000], rbuf[0x10000];
+
+    if (ssize > sizeof sbuf) ssize = sizeof sbuf;
+    if (rsize > sizeof rbuf) rsize = sizeof rbuf;
+    memset(sbuf, 0, ssize);
+    if (send && ssize)
+        rt_rdmem(sbuf, send, ssize);
+    /* the receive buffer starts as the game left it: some servers only
+     * fill part of it */
+    memset(rbuf, 0, rsize);
+    if (RT_TRACING(RT_T_RPC)) {
+        uint32_t w[4] = {0};
+        memcpy(w, sbuf, ssize < 16 ? ssize : 16);
+        rt_trace(RT_T_RPC, "RPC %08x fno %x mode %u send %08x/%x recv %08x/%x "
+                 "end %08x [%08x %08x %08x %08x] from %08x\n", sid, fno, mode,
+                 send, ssize, recv, rsize, endf, w[0], w[1], w[2], w[3],
+                 ctx->r[31].w[0]);
+    }
+    if (!sid)
+        rt_unimpl(0x5f000000u ^ cd, "sceSifCallRpc on unbound client %08x "
+                  "from %08x\n", cd, ctx->r[31].w[0]);
+    int r = rt_rpc_call(sid, fno, sbuf, ssize, rbuf, rsize, send, recv);
+    if (recv && rsize)
+        rt_wrmem(recv, rbuf, rsize);
+    if (endf) {
+        if (rt.ncbs == 64)
+            rt_fatal("too many pending RPC end functions\n");
+        RtCallback *cb = &rt.cbs[rt.ncbs++];
+        cb->when = rt.cycles + RPC_END_DELAY;
+        cb->func = endf;
+        cb->arg = endp;
+        cb->gp = ctx->r[28].w[0];
+        rt_update_next_event();
+    }
+    rt_ret(ctx, r);
+}
+
+void hle_00285fa8(EECtx *ctx)   /* sceSifCheckStatRpc(cd): never busy */
+{
+    rt_ret(ctx, 0);
+}
+
+void hle_0028b008(EECtx *ctx)   /* sceSifRebootIop(image) */
+{
+    char name[128];
+    rt_rdstr(name, sizeof name, RT_ARG(ctx, 0));
+    rt_log("IOP reboot with %s (ignored)\n", name);
+    rt_ret(ctx, 1);
+}
+
+void hle_0028afd0(EECtx *ctx)   /* sceSifSyncIop */
+{
+    rt_ret(ctx, 1);
+}
+
+/* ---- the game's frame step: the bring-up milestone counter -------------- */
+
+void hle_002b6c80(EECtx *ctx)
+{
+    rt.frame_steps++;
+    if (rt.frame_steps == 1 || RT_TRACING(RT_T_CALL))
+        rt_log("frame step %u (vsync %u, flips %u, cycle %llu)\n",
+               rt.frame_steps, rt.vsync_count, rt.flips,
+               (unsigned long long)rt.cycles);
+    if (rt.max_frames && rt.frame_steps > rt.max_frames) {
+        rt_log("reached %u frames\n", rt.max_frames);
+        rt.quit = 1;
+        rt_reschedule();
+    }
+    orig_002b6c80(ctx);
+}
+
+/* ---- servers -------------------------------------------------------------- */
+
+static void put32(uint8_t *b, uint32_t rsize, uint32_t off, uint32_t v)
+{
+    if (off + 4 <= rsize)
+        memcpy(b + off, &v, 4);
+}
+
+static uint32_t get32(const uint8_t *b, uint32_t off)
+{
+    uint32_t v;
+    memcpy(&v, b + off, 4);
+    return v;
+}
+
+int rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
+              uint8_t *recv, uint32_t rsize);
+
+int rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
+                uint8_t *recv, uint32_t rsize, uint32_t send_addr,
+                uint32_t recv_addr)
+{
+    (void)send_addr; (void)recv_addr;
+    switch (sid) {
+    case 0x80000001:    /* FILEIO: the calls themselves are overridden */
+        if (fno != 0xff)
+            rt_unimpl(0x80000001u ^ (fno << 8), "FILEIO fno %x\n", fno);
+        return 0;
+    case 0x80000003:    /* IOP heap */
+        if (fno == 1) {
+            uint32_t a = rt_iop_alloc(get32(send, 0));
+            rt_trace(RT_T_RPC, "  IOP alloc %u -> %06x\n", get32(send, 0), a);
+            put32(recv, rsize, 0, a);
+        } else if (fno != 2 && fno != 0xff) {
+            rt_unimpl(0x80000003u ^ (fno << 8), "IOP heap fno %x\n", fno);
+        }
+        return 0;
+    case 0x80000006:    /* LOADFILE */
+        if (fno == 0 || fno == 6) {
+            char name[260];
+            memcpy(name, send + 8, 252);
+            name[252] = 0;
+            rt_log("IOP load module %s -> id %d\n", name, next_modid);
+            put32(recv, rsize, 0, (uint32_t)next_modid++);
+            put32(recv, rsize, 4, 0);
+        } else if (fno != 0xff) {
+            rt_unimpl(0x80000006u ^ (fno << 8), "LOADFILE fno %x\n", fno);
+        }
+        return 0;
+    case 0x80000592: case 0x80000593: case 0x80000595: case 0x80000597:
+    case 0x8000059a: case 0x8000059c:
+        return rt_cd_rpc(sid, fno, send, ssize, recv, rsize);
+    case 0x80000100: case 0x80000101:   /* PADMAN */
+    case 0x80000400:                    /* MCSERV */
+    case 0x80000701:                    /* libsdr remote */
+    case 0x80006500:                    /* WinkySoundDriver */
+        rt_unimpl(sid ^ (fno << 12), "RPC %08x fno %x (zero reply)\n", sid,
+                  fno);
+        return 0;
+    }
+    rt_unimpl(sid ^ 0x40000000u ^ fno, "RPC to unknown server %08x fno %x\n",
+              sid, fno);
+    return 0;
+}
+
+void rt_sif_init(void)
+{
+    nclients = 0;
+    iop_brk = IOP_HEAP_BASE;
+    next_modid = 16;
+}
