@@ -255,10 +255,19 @@ int rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
 /* The PSS player 0x003bb040(player, ?, flags) runs a whole movie with its
  * own vsync waits (libmpeg + IPU + CDVD streaming). No IPU model yet: the
  * movie is skipped, as if it had played to the end; the caller's cleanup
- * (0x003bad20) still runs. */
+ * (0x003bad20) still runs. The player's init (0x003baec0) sets PMODE to 1
+ * (circuit 1 alone, blended by the pixels' alpha over black) and the
+ * player restores the game's display at its end (0x003bb78c): PMODE
+ * 0x8063 (both circuits, fixed alpha 0x80) and DISPLAY1/2. Without that
+ * every frame-buffer pixel with alpha < 0x80 showed darkened (the black
+ * box behind the title's "Push the START button"). */
 void hle_003bb040(EECtx *ctx)
 {
+    const uint64_t display = (uint64_t)0x001be9ffu << 32 | 0x0183327cu;
     rt_log("movie skipped (player %08x) at vsync %u\n", RT_ARG(ctx, 0),
            rt.vsync_count);
+    rt_gs_priv_write(0x0000, 0x8063);       /* PMODE */
+    rt_gs_priv_write(0x0080, display);      /* DISPLAY1 */
+    rt_gs_priv_write(0x00a0, display);      /* DISPLAY2 */
     rt_ret(ctx, 0);
 }

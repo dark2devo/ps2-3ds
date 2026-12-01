@@ -81,6 +81,7 @@ its own exact rounding and is unaffected).
 | 2026-12-01 | MCSERV answered zeros after init ("UNIMPL MCSERV fno 1", "fno 14"): "Unable to find a memory card" | no card model | `ps2rt/memcard.c` (section "Memory card"): the full xmcserv command set on a host directory |
 | 2026-12-01 | GetInfo's type/free/format would be read before they arrive | the end function (`0x00290358`) that copies them out of the end-parameter block ran a little after the call, but sceSifCheckStatRpc already said "not busy", so sceMcSync (`0x00290278`) completed first | sceSifCheckStatRpc reports a client busy while its end function is pending (as libkernl clears pkt_addr only after it) |
 | 2026-12-01 | the opening movie never ends (`0x003bbc94` polls the CD stream) | PSS playback needs CDVDSTM streaming (N-command 9) and the IPU | the player loop `0x003bb040` replaced (hle): the movie counts as played; init (`0x003baec0`) and cleanup (`0x003bad20`) still run |
+| 2026-12-01 | the title's "Push the START button" on a black box, the whole picture slightly soft | not the GS model: the movie player's init (`0x003baec0`) writes PMODE = 1 (circuit 1 alone, MMOD=0: blended by each pixel's alpha over black) and the player itself restores PMODE 0x8063 / DISPLAY1/2 at its end (`0x003bb78c`); with the player skipped the movie's PMODE stayed, so the text glow quad's alpha (0x30, ALPHA Cs*As+Cd writes As) darkened its rectangle. Found with the gs.gsdump: the frame-buffer pixel was right, the display merge was not | the movie skip (`hle_003bb040`) does the player's tail: PMODE 0x8063, DISPLAY1/2 `0x001be9ff0183327c` |
 
 ## Memory card
 
@@ -172,9 +173,6 @@ directory and writes the six files.
 
 ## Next blockers
 
-* The title's "Push the START button" sits on a black box: a GS
-  blending/alpha detail to check against the gs.gsdump of that frame
-  (gs/tools/gsdump_render).
 * Movies: libmpeg/IPU + CDVDSTM streaming (or a native PSS decoder) to
   play them instead of skipping.
 * Sound: SQ jingles (D_SE 80-82) are not played (no modmidi sequencer),
