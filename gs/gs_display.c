@@ -31,9 +31,12 @@ typedef struct Circuit {
     int half;        /* buffer row = line / 2 */
 } Circuit;
 
-static u32 read_rgba(const Circuit *c, int x, int y)
+static inline u32 read_rgba(const Circuit *c, int x, int y)
 {
-    u32 v = gs_mem_read(c->psm == GS_PSMCT24 ? GS_PSMCT32 : c->psm, c->fbp, c->fbw,
+    u32 v;
+    if (c->psm == GS_PSMCT32)
+        return gs_mem.w[gs_a32(gs_tab32, c->fbp, c->fbw, (u32)(x + c->dbx), (u32)(y + c->dby))];
+    v = gs_mem_read(c->psm == GS_PSMCT24 ? GS_PSMCT32 : c->psm, c->fbp, c->fbw,
                         (x + c->dbx) & 2047, (y + c->dby) & 2047);
     switch (c->psm) {
     case GS_PSMCT16: case GS_PSMCT16S:
@@ -96,6 +99,9 @@ int gs_readback_display(uint8_t *rgba, int *w, int *h)
     if (weave && !weave_buf) weave_buf = (u8 *)calloc(GS_OUT_W * GS_OUT_H, 4);
     if (!weave_buf) weave = 0;
 
+    {
+        static int colmap[GS_OUT_W];
+        for (ox = 0; ox < GS_OUT_W; ox++) colmap[ox] = ox * cw / GS_OUT_W;
     for (oy = 0; oy < GS_OUT_H; oy++) {
         int cy = oy * ch / GS_OUT_H;
         u8 *row = rgba + (size_t)oy * GS_OUT_W * 4;
@@ -104,7 +110,7 @@ int gs_readback_display(uint8_t *rgba, int *w, int *h)
             continue;
         }
         for (ox = 0; ox < GS_OUT_W; ox++) {
-            int cx = ox * cw / GS_OUT_W;
+            int cx = colmap[ox];
             u32 px[2] = { 0, 0 };
             int has[2] = { 0, 0 };
             u32 out, under;
@@ -117,12 +123,15 @@ int gs_readback_display(uint8_t *rgba, int *w, int *h)
             under = (has[1] && !slbg) ? px[1] : bg;
             if (has[0]) {
                 int a = mmod ? alp : ((px[0] >> 24) * 2 > 255 ? 255 : (int)(px[0] >> 24) * 2);
-                int k, o = 0;
-                out = 0;
-                for (k = 0; k < 24; k += 8) {
-                    int s = (int)(px[0] >> k) & 255, d = (int)(under >> k) & 255;
-                    o = (s * a + d * (255 - a) + 127) / 255;
-                    out |= (u32)o << k;
+                if (a == 255) out = px[0];
+                else if (a == 0) out = under;
+                else {
+                    int k;
+                    out = 0;
+                    for (k = 0; k < 24; k += 8) {
+                        int s = (int)(px[0] >> k) & 255, d = (int)(under >> k) & 255;
+                        out |= (u32)((s * a + d * (255 - a) + 127) / 255) << k;
+                    }
                 }
             } else {
                 out = under;
@@ -133,6 +142,7 @@ int gs_readback_display(uint8_t *rgba, int *w, int *h)
             row[ox * 4 + 3] = 255;
         }
         if (weave) memcpy(weave_buf + (size_t)oy * GS_OUT_W * 4, row, GS_OUT_W * 4);
+    }
     }
     return 1;
 }

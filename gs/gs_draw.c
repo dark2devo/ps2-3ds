@@ -55,23 +55,23 @@ static Draw D;
 
 /* ---- texel decode ---- */
 
-static inline u32 exp16(u32 c)
+static inline u32 exp16(const Draw *restrict d, u32 c)
 {
     u32 r = (c & 0x1f) << 3, g = ((c >> 5) & 0x1f) << 3, b = ((c >> 10) & 0x1f) << 3;
     u32 a;
-    if (c & 0x8000) a = (u32)D.ta1;
-    else a = (D.aem && !(c & 0x7fff)) ? 0 : (u32)D.ta0;
+    if (c & 0x8000) a = (u32)d->ta1;
+    else a = (d->aem && !(c & 0x7fff)) ? 0 : (u32)d->ta0;
     return r | g << 8 | b << 16 | a << 24;
 }
 
-static inline u32 exp24(u32 c)
+static inline u32 exp24(const Draw *restrict d, u32 c)
 {
     c &= 0xffffff;
-    return c | (u32)((D.aem && !c) ? 0 : D.ta0) << 24;
+    return c | (u32)((d->aem && !c) ? 0 : d->ta0) << 24;
 }
 
 /* the palette for this primitive, from the CLUT buffer */
-static void build_pal(u64 tex0)
+static void build_pal(Draw *d, u64 tex0)
 {
     int psm = GS_BITS(tex0, 20, 6), cpsm = GS_BITS(tex0, 51, 4), csa = GS_BITS(tex0, 56, 5);
     int eight = psm == GS_PSMT8 || psm == GS_PSMT8H;
@@ -80,39 +80,39 @@ static void build_pal(u64 tex0)
     for (i = 0; i < n; i++) {
         if (cpsm == GS_PSMCT32 || cpsm == GS_PSMCT24) {
             int j = (off + i) & 255;
-            D.pal[i] = gs.clut[j] | (u32)gs.clut[256 + j] << 16;
+            d->pal[i] = gs.clut[j] | (u32)gs.clut[256 + j] << 16;
         } else {
-            D.pal[i] = exp16(gs.clut[(off + i) & 511]);
+            d->pal[i] = exp16(d, gs.clut[(off + i) & 511]);
         }
     }
 }
 
-static inline u32 texel(const TexLevel *t, int u, int v)
+static inline u32 texel(const Draw *restrict d, const TexLevel *t, int u, int v)
 {
     u32 w;
-    switch (D.tpsm) {
+    switch (d->tpsm) {
     case GS_PSMCT32: return gs_mem.w[gs_a32(gs_tab32, t->bp, t->bw, u, v)];
     case GS_PSMZ32: return gs_mem.w[gs_a32(gs_tabz32, t->bp, t->bw, u, v)];
-    case GS_PSMCT24: return exp24(gs_mem.w[gs_a32(gs_tab32, t->bp, t->bw, u, v)]);
-    case GS_PSMZ24: return exp24(gs_mem.w[gs_a32(gs_tabz32, t->bp, t->bw, u, v)]);
-    case GS_PSMCT16: return exp16(gs_mem.h[gs_a16(gs_tab16, t->bp, t->bw, u, v)]);
-    case GS_PSMCT16S: return exp16(gs_mem.h[gs_a16(gs_tab16s, t->bp, t->bw, u, v)]);
-    case GS_PSMZ16: return exp16(gs_mem.h[gs_a16(gs_tabz16, t->bp, t->bw, u, v)]);
-    case GS_PSMZ16S: return exp16(gs_mem.h[gs_a16(gs_tabz16s, t->bp, t->bw, u, v)]);
-    case GS_PSMT8: return D.pal[gs_mem.b[gs_a8(t->bp, t->bw, u, v)]];
+    case GS_PSMCT24: return exp24(d, gs_mem.w[gs_a32(gs_tab32, t->bp, t->bw, u, v)]);
+    case GS_PSMZ24: return exp24(d, gs_mem.w[gs_a32(gs_tabz32, t->bp, t->bw, u, v)]);
+    case GS_PSMCT16: return exp16(d, gs_mem.h[gs_a16(gs_tab16, t->bp, t->bw, u, v)]);
+    case GS_PSMCT16S: return exp16(d, gs_mem.h[gs_a16(gs_tab16s, t->bp, t->bw, u, v)]);
+    case GS_PSMZ16: return exp16(d, gs_mem.h[gs_a16(gs_tabz16, t->bp, t->bw, u, v)]);
+    case GS_PSMZ16S: return exp16(d, gs_mem.h[gs_a16(gs_tabz16s, t->bp, t->bw, u, v)]);
+    case GS_PSMT8: return d->pal[gs_mem.b[gs_a8(t->bp, t->bw, u, v)]];
     case GS_PSMT4: {
         u32 a = gs_a4(t->bp, t->bw, u, v);
-        return D.pal[(gs_mem.b[a >> 1] >> ((a & 1) * 4)) & 15];
+        return d->pal[(gs_mem.b[a >> 1] >> ((a & 1) * 4)) & 15];
     }
     case GS_PSMT8H:
         w = gs_mem.w[gs_a32(gs_tab32, t->bp, t->bw, u, v)];
-        return D.pal[w >> 24];
+        return d->pal[w >> 24];
     case GS_PSMT4HL:
         w = gs_mem.w[gs_a32(gs_tab32, t->bp, t->bw, u, v)];
-        return D.pal[(w >> 24) & 15];
+        return d->pal[(w >> 24) & 15];
     case GS_PSMT4HH:
         w = gs_mem.w[gs_a32(gs_tab32, t->bp, t->bw, u, v)];
-        return D.pal[w >> 28];
+        return d->pal[w >> 28];
     default: return 0;
     }
 }
@@ -129,35 +129,35 @@ static inline int wrap(int c, int size, int wm, int mn, int mx)
 
 static inline s32 fdiv256(s32 v) { return v >> 8; }   /* floor (arithmetic shift) */
 
-/* tu, tv: texel coordinates * 256 (texel i spans [i, i+1)) */
-static u32 sample(s32 tu, s32 tv, int linear, int lvl)
+/* per-channel a + (b - a) * f / 256, two channels at a time */
+static inline u32 lerp4(u32 a, u32 b, u32 f)
 {
-    const TexLevel *t = &D.lv[lvl];
-    int mnu = D.minu >> lvl, mxu = D.maxu >> lvl, mnv = D.minv >> lvl, mxv = D.maxv >> lvl;
-    if (D.wms == 3) { mnu = D.minu; mxu = D.maxu >> lvl; }
-    if (D.wmt == 3) { mnv = D.minv; mxv = D.maxv >> lvl; }
+    u32 rb = (((a & 0x00ff00ffu) * (256 - f) + (b & 0x00ff00ffu) * f) >> 8) & 0x00ff00ffu;
+    u32 ga = ((((a >> 8) & 0x00ff00ffu) * (256 - f) + ((b >> 8) & 0x00ff00ffu) * f) >> 8) & 0x00ff00ffu;
+    return rb | ga << 8;
+}
+
+/* tu, tv: texel coordinates * 256 (texel i spans [i, i+1)) */
+static inline u32 sample(const Draw *restrict d, s32 tu, s32 tv, int linear, int lvl)
+{
+    const TexLevel *t = &d->lv[lvl];
+    int mnu = d->minu >> lvl, mxu = d->maxu >> lvl, mnv = d->minv >> lvl, mxv = d->maxv >> lvl;
+    if (d->wms == 3) { mnu = d->minu; mxu = d->maxu >> lvl; }
+    if (d->wmt == 3) { mnv = d->minv; mxv = d->maxv >> lvl; }
     tu >>= lvl; tv >>= lvl;
     if (!linear) {
-        int u = wrap(fdiv256(tu), t->w, D.wms, mnu, mxu);
-        int v = wrap(fdiv256(tv), t->h, D.wmt, mnv, mxv);
-        return texel(t, u, v);
+        int u = wrap(fdiv256(tu), t->w, d->wms, mnu, mxu);
+        int v = wrap(fdiv256(tv), t->h, d->wmt, mnv, mxv);
+        return texel(d, t, u, v);
     } else {
         s32 uu = tu - 128, vv = tv - 128;
         int u0 = fdiv256(uu), v0 = fdiv256(vv);
         u32 fu = (u32)uu & 255, fv = (u32)vv & 255;
-        int ua = wrap(u0, t->w, D.wms, mnu, mxu), ub = wrap(u0 + 1, t->w, D.wms, mnu, mxu);
-        int va = wrap(v0, t->h, D.wmt, mnv, mxv), vb = wrap(v0 + 1, t->h, D.wmt, mnv, mxv);
-        u32 c00 = texel(t, ua, va), c10 = texel(t, ub, va);
-        u32 c01 = texel(t, ua, vb), c11 = texel(t, ub, vb);
-        u32 out = 0;
-        int sh;
-        for (sh = 0; sh < 32; sh += 8) {
-            u32 a = (c00 >> sh) & 255, b = (c10 >> sh) & 255;
-            u32 c = (c01 >> sh) & 255, d = (c11 >> sh) & 255;
-            u32 top = a * (256 - fu) + b * fu, bot = c * (256 - fu) + d * fu;
-            out |= ((top * (256 - fv) + bot * fv) >> 16) << sh;
-        }
-        return out;
+        int ua = wrap(u0, t->w, d->wms, mnu, mxu), ub = wrap(u0 + 1, t->w, d->wms, mnu, mxu);
+        int va = wrap(v0, t->h, d->wmt, mnv, mxv), vb = wrap(v0 + 1, t->h, d->wmt, mnv, mxv);
+        u32 c00 = texel(d, t, ua, va), c10 = texel(d, t, ub, va);
+        u32 c01 = texel(d, t, ua, vb), c11 = texel(d, t, ub, vb);
+        return lerp4(lerp4(c00, c10, fu), lerp4(c01, c11, fu), fv);
     }
 }
 
@@ -172,73 +172,72 @@ typedef struct Frag {
 
 static inline int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
 
-static void pixel(int x, int y, Frag *fr)
+static inline void pixel(const Draw *restrict d, int x, int y, const Frag *fr)
 {
     int r = fr->r, g = fr->g, b = fr->b, a = fr->a;
-    int fbw = 1, zbw = D.zwrite, rgbonly = 0;
+    int fbw = 1, zbw = d->zwrite, rgbonly = 0;
     u32 fa = 0, za = 0, dst = 0;
     int dr = 0, dg = 0, db = 0, da = 0;
 
-    gs.stats.pixels++;
-    if (D.tme) {
+    if (d->tme) {
         int linear, lvl = 0;
         u32 t;
         if (fr->lod > 0.0f) {
-            linear = D.mmin == 1 || D.mmin >= 4;
-            if (D.mmin >= 2 && D.mxl > 0) {
+            linear = d->mmin == 1 || d->mmin >= 4;
+            if (d->mmin >= 2 && d->mxl > 0) {
                 lvl = (int)(fr->lod + 0.5f);
-                if (lvl > D.mxl) lvl = D.mxl;
+                if (lvl > d->mxl) lvl = d->mxl;
             }
         } else {
-            linear = D.mmag;
+            linear = d->mmag;
         }
-        t = sample(fr->tu, fr->tv, linear, lvl);
+        t = sample(d, fr->tu, fr->tv, linear, lvl);
         {
             int tr = t & 255, tg = (t >> 8) & 255, tb = (t >> 16) & 255, ta = t >> 24;
-            switch (D.tfx) {
+            switch (d->tfx) {
             case 0: /* MODULATE */
                 r = clamp255((tr * r) >> 7); g = clamp255((tg * g) >> 7);
                 b = clamp255((tb * b) >> 7);
-                if (D.tcc) a = clamp255((ta * a) >> 7);
+                if (d->tcc) a = clamp255((ta * a) >> 7);
                 break;
             case 1: /* DECAL */
                 r = tr; g = tg; b = tb;
-                if (D.tcc) a = ta;
+                if (d->tcc) a = ta;
                 break;
             case 2: /* HIGHLIGHT */
                 r = clamp255(((tr * r) >> 7) + a); g = clamp255(((tg * g) >> 7) + a);
                 b = clamp255(((tb * b) >> 7) + a);
-                if (D.tcc) a = clamp255(ta + a);
+                if (d->tcc) a = clamp255(ta + a);
                 break;
             default: /* HIGHLIGHT2 */
                 r = clamp255(((tr * r) >> 7) + a); g = clamp255(((tg * g) >> 7) + a);
                 b = clamp255(((tb * b) >> 7) + a);
-                if (D.tcc) a = ta;
+                if (d->tcc) a = ta;
                 break;
             }
         }
     }
-    if (D.fge) {
+    if (d->fge) {
         int f = fr->f;
-        r = (f * r + (255 - f) * D.fogr) >> 8;
-        g = (f * g + (255 - f) * D.fogg) >> 8;
-        b = (f * b + (255 - f) * D.fogb) >> 8;
+        r = (f * r + (255 - f) * d->fogr) >> 8;
+        g = (f * g + (255 - f) * d->fogg) >> 8;
+        b = (f * b + (255 - f) * d->fogb) >> 8;
     }
     /* alpha test */
-    if (D.ate) {
+    if (d->ate) {
         int pass;
-        switch (D.atst) {
+        switch (d->atst) {
         case 0: pass = 0; break;
         case 1: pass = 1; break;
-        case 2: pass = a < D.aref; break;
-        case 3: pass = a <= D.aref; break;
-        case 4: pass = a == D.aref; break;
-        case 5: pass = a >= D.aref; break;
-        case 6: pass = a > D.aref; break;
-        default: pass = a != D.aref; break;
+        case 2: pass = a < d->aref; break;
+        case 3: pass = a <= d->aref; break;
+        case 4: pass = a == d->aref; break;
+        case 5: pass = a >= d->aref; break;
+        case 6: pass = a > d->aref; break;
+        default: pass = a != d->aref; break;
         }
         if (!pass) {
-            switch (D.afail) {
+            switch (d->afail) {
             case 0: return;                       /* KEEP */
             case 1: zbw = 0; break;               /* FB_ONLY */
             case 2: fbw = 0; break;               /* ZB_ONLY */
@@ -247,69 +246,69 @@ static void pixel(int x, int y, Frag *fr)
         }
     }
     /* depth test */
-    if (D.ztest || zbw) {
+    if (d->ztest || zbw) {
         u32 zd;
-        za = D.z16 ? gs_a16(D.zt16, D.zbp, D.fbw, (u32)x, (u32)y)
-                   : gs_a32(D.zt32, D.zbp, D.fbw, (u32)x, (u32)y);
-        if (D.ztest) {
-            zd = D.z16 ? gs_mem.h[za] : (gs_mem.w[za] & D.zmax);
-            if (D.ztst == 0) return;
-            if (D.ztst == 2 && !(fr->z >= zd)) return;
-            if (D.ztst == 3 && !(fr->z > zd)) return;
+        za = d->z16 ? gs_a16(d->zt16, d->zbp, d->fbw, (u32)x, (u32)y)
+                   : gs_a32(d->zt32, d->zbp, d->fbw, (u32)x, (u32)y);
+        if (d->ztest) {
+            zd = d->z16 ? gs_mem.h[za] : (gs_mem.w[za] & d->zmax);
+            if (d->ztst == 0) return;
+            if (d->ztst == 2 && !(fr->z >= zd)) return;
+            if (d->ztst == 3 && !(fr->z > zd)) return;
         }
     }
     if (fbw) {
-        fa = D.f16 ? gs_a16(D.ft16, D.fbp, D.fbw, (u32)x, (u32)y)
-                   : gs_a32(D.ft32, D.fbp, D.fbw, (u32)x, (u32)y);
-        if (D.f16) {
+        fa = d->f16 ? gs_a16(d->ft16, d->fbp, d->fbw, (u32)x, (u32)y)
+                   : gs_a32(d->ft32, d->fbp, d->fbw, (u32)x, (u32)y);
+        if (d->f16) {
             dst = gs_mem.h[fa];
             dr = (dst & 0x1f) << 3; dg = ((dst >> 5) & 0x1f) << 3;
             db = ((dst >> 10) & 0x1f) << 3; da = (dst & 0x8000) ? 0x80 : 0;
         } else {
             dst = gs_mem.w[fa];
             dr = dst & 255; dg = (dst >> 8) & 255; db = (dst >> 16) & 255;
-            da = D.fa24 ? 0x80 : (int)(dst >> 24);
+            da = d->fa24 ? 0x80 : (int)(dst >> 24);
         }
         /* destination alpha test */
-        if (D.date && !D.fa24) {
-            int bit = D.f16 ? (int)(dst >> 15) & 1 : (int)(dst >> 31);
-            if (bit != D.datm) return;
+        if (d->date && !d->fa24) {
+            int bit = d->f16 ? (int)(dst >> 15) & 1 : (int)(dst >> 31);
+            if (bit != d->datm) return;
         }
-        if (D.abe && !(D.pabe && !(a & 0x80))) {
+        if (d->abe && !(d->pabe && !(a & 0x80))) {
             int cs[3] = { r, g, b }, cd[3] = { dr, dg, db }, out[3];
-            int c = D.bc == 0 ? a : D.bc == 1 ? da : D.fix;
+            int c = d->bc == 0 ? a : d->bc == 1 ? da : d->fix;
             int i;
             for (i = 0; i < 3; i++) {
-                int A = D.ba == 0 ? cs[i] : D.ba == 1 ? cd[i] : 0;
-                int B = D.bb == 0 ? cs[i] : D.bb == 1 ? cd[i] : 0;
-                int Dd = D.bd == 0 ? cs[i] : D.bd == 1 ? cd[i] : 0;
+                int A = d->ba == 0 ? cs[i] : d->ba == 1 ? cd[i] : 0;
+                int B = d->bb == 0 ? cs[i] : d->bb == 1 ? cd[i] : 0;
+                int Dd = d->bd == 0 ? cs[i] : d->bd == 1 ? cd[i] : 0;
                 out[i] = (((A - B) * c) >> 7) + Dd;
             }
             r = out[0]; g = out[1]; b = out[2];
         }
-        if (D.dthe && D.f16) {
-            int d = D.dm[y & 3][x & 3];
-            r += d; g += d; b += d;
+        if (d->dthe && d->f16) {
+            int dd = d->dm[y & 3][x & 3];
+            r += dd; g += dd; b += dd;
         }
-        if (D.colclamp) { r = clamp255(r); g = clamp255(g); b = clamp255(b); }
+        if (d->colclamp) { r = clamp255(r); g = clamp255(g); b = clamp255(b); }
         else { r &= 255; g &= 255; b &= 255; }
-        if (D.f16) {
+        if (d->f16) {
             u32 v = (u32)(r >> 3) | (u32)(g >> 3) << 5 | (u32)(b >> 3) << 10 |
                     (u32)((a >> 7) & 1) << 15;
-            u32 m = D.fbmsk16 | (rgbonly ? 0x8000u : 0);
-            if (D.fba) v |= 0x8000;
+            u32 m = d->fbmsk16 | (rgbonly ? 0x8000u : 0);
+            if (d->fba) v |= 0x8000;
             gs_mem.h[fa] = (u16)((v & ~m) | (dst & m));
         } else {
             u32 v = (u32)r | (u32)g << 8 | (u32)b << 16 | (u32)(a & 255) << 24;
-            u32 m = D.fbmsk | ((rgbonly || D.fa24) ? 0xff000000u : 0);
-            if (D.fba) v |= 0x80000000u;
+            u32 m = d->fbmsk | ((rgbonly || d->fa24) ? 0xff000000u : 0);
+            if (d->fba) v |= 0x80000000u;
             gs_mem.w[fa] = (v & ~m) | (dst & m);
         }
     }
     if (zbw) {
-        u32 z = fr->z > D.zmax ? D.zmax : fr->z;
-        if (D.z16) gs_mem.h[za] = (u16)z;
-        else if (D.zmax != 0xffffffffu) gs_mem.w[za] = (gs_mem.w[za] & 0xff000000u) | z;
+        u32 z = fr->z > d->zmax ? d->zmax : fr->z;
+        if (d->z16) gs_mem.h[za] = (u16)z;
+        else if (d->zmax != 0xffffffffu) gs_mem.w[za] = (gs_mem.w[za] & 0xff000000u) | z;
         else gs_mem.w[za] = z;
     }
 }
@@ -457,7 +456,7 @@ static void setup(void)
         D.ta1 = (int)((gs.texa >> 32) & 255);
         if (D.tpsm == GS_PSMT8 || D.tpsm == GS_PSMT4 || D.tpsm == GS_PSMT8H ||
             D.tpsm == GS_PSMT4HL || D.tpsm == GS_PSMT4HH)
-            build_pal(t0);
+            build_pal(&D, t0);
     }
 }
 
@@ -499,18 +498,22 @@ static void draw_point(const GSVertex *v)
     s32 x = ceil16(v->x - D.ofx), y = ceil16(v->y - D.ofy);
     if (x < D.scx0 || x > D.scx1 || y < D.scy0 || y > D.scy1) return;
     fr.r = v->r; fr.g = v->g; fr.b = v->b; fr.a = v->a; fr.f = v->f; fr.z = v->z;
-    fr.lod = 0;
+    fr.lod = 0; fr.tu = fr.tv = 0;
     if (D.tme) texcoord(&fr, v->s, v->t, v->q, v->u / 16.0, v->v / 16.0);
-    pixel(x, y, &fr);
+    gs.stats.pixels++;
+    pixel(&D, x, y, &fr);
 }
+
+/* ceil(n / d) for d > 0 */
+static inline s64 ceil_div(s64 n, s64 d) { return n >= 0 ? (n + d - 1) / d : -((-n) / d); }
 
 static void draw_sprite(const GSVertex *a, const GSVertex *b)
 {
     s32 x0 = a->x - D.ofx, x1 = b->x - D.ofx, y0 = a->y - D.ofy, y1 = b->y - D.ofy;
     double s0 = a->s, s1 = b->s, t0 = a->t, t1 = b->t;
-    double q0 = a->q, q1 = b->q;
     s32 u0 = a->u, u1 = b->u, v0 = a->v, v1 = b->v;
     s32 px0, px1, py0, py1, px, py;
+    s64 su = 0, sv = 0;   /* 32.32 texel*256 steps per 1/16 pixel */
     Frag fr;
     if (x0 > x1) { s32 k = x0; double d; x0 = x1; x1 = k; k = u0; u0 = u1; u1 = k;
                    d = s0; s0 = s1; s1 = d; }
@@ -524,25 +527,38 @@ static void draw_sprite(const GSVertex *a, const GSVertex *b)
     if (py1 > D.scy1) py1 = D.scy1;
     if (px0 > px1 || py0 > py1) return;
     fr.r = b->r; fr.g = b->g; fr.b = b->b; fr.a = b->a; fr.f = b->f; fr.z = b->z;
-    fr.lod = 0;
-    (void)q0;
+    fr.lod = D.need_lod ? lod_of(D.fst ? 1.0f : b->q) : 0.0f;
+    fr.tu = fr.tv = 0;
+    gs.stats.pixels += (u64)(px1 - px0 + 1) * (u64)(py1 - py0 + 1);
+    if (D.tme && D.fst) {
+        /* UV (10.4) interpolated in 32.32 fixed point; the step is rounded
+         * up so a texel boundary that is hit exactly is never missed */
+        if (x1 > x0) su = ceil_div((s64)(u1 - u0) * 16 * 4294967296LL, x1 - x0);
+        if (y1 > y0) sv = ceil_div((s64)(v1 - v0) * 16 * 4294967296LL, y1 - y0);
+    }
     for (py = py0; py <= py1; py++) {
+        s64 vv = ((s64)v0 * 16 << 32) + sv * (py * 16 - y0);
+        s64 uu = ((s64)u0 * 16 << 32) + su * (px0 * 16 - x0), du = su * 16;
         double fy = y1 > y0 ? (double)(py * 16 - y0) / (double)(y1 - y0) : 0.0;
-        for (px = px0; px <= px1; px++) {
-            if (D.tme) {
-                double fx = x1 > x0 ? (double)(px * 16 - x0) / (double)(x1 - x0) : 0.0;
-                if (D.fst) {
-                    /* UV: exact integer interpolation in 1/16 texels, then *16 */
-                    s64 du = (s64)(u1 - u0) * (px * 16 - x0), dv = (s64)(v1 - v0) * (py * 16 - y0);
-                    s64 uu = (s64)u0 * 16 + (x1 > x0 ? du * 16 / (x1 - x0) : 0);
-                    s64 vv = (s64)v0 * 16 + (y1 > y0 ? dv * 16 / (y1 - y0) : 0);
-                    fr.tu = (s32)uu; fr.tv = (s32)vv;
-                    fr.lod = D.need_lod ? lod_of(1.0f) : 0.0f;
-                } else {
-                    texcoord(&fr, s0 + (s1 - s0) * fx, t0 + (t1 - t0) * fy, q1, 0, 0);
-                }
+        fr.tv = (s32)(vv >> 32);
+        if (!D.tme) {
+            for (px = px0; px <= px1; px++) pixel(&D, px, py, &fr);
+        } else if (D.fst) {
+            for (px = px0; px <= px1; px++, uu += du) {
+                fr.tu = (s32)(uu >> 32);
+                pixel(&D, px, py, &fr);
             }
-            pixel(px, py, &fr);
+        } else {
+            double q = b->q != 0.0f ? 1.0 / b->q : 0.0;
+            double tv = (t0 + (t1 - t0) * fy) * q * D.lv[0].h * 256.0;
+            double ds = x1 > x0 ? (s1 - s0) * 16.0 / (double)(x1 - x0) : 0.0;
+            double s = s0 + ds / 16.0 * (double)(px0 * 16 - x0);
+            double k = q * D.lv[0].w * 256.0;
+            fr.tv = (s32)floor(tv);
+            for (px = px0; px <= px1; px++, s += ds) {
+                fr.tu = (s32)floor(s * k);
+                pixel(&D, px, py, &fr);
+            }
         }
     }
 }
@@ -601,7 +617,8 @@ static void draw_line(const GSVertex *a, const GSVertex *b)
         if (px < D.scx0 || px > D.scx1 || py < D.scy0 || py > D.scy1) continue;
         for (i = 0; i < AN; i++) at[i] = A0[i] + (A1[i] - A0[i]) * f;
         frag_from(&fr, at, b);
-        pixel(px, py, &fr);
+        gs.stats.pixels++;
+        pixel(&D, px, py, &fr);
     }
 }
 
@@ -612,7 +629,7 @@ static void draw_tri(const GSVertex *v0, const GSVertex *v1, const GSVertex *v2)
     s64 x2 = v2->x - D.ofx, y2 = v2->y - D.ofy;
     s64 area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
     const GSVertex *flat = v2;
-    double A0[AN], A1[AN], A2[AN], gx[AN], gy[AN], row[AN], at[AN];
+    double A0[AN], A1[AN], A2[AN], gx[AN], gy[AN], row[AN];
     s64 ex[3], ey[3], ec[3];   /* E(P) = ex*Px + ey*Py + ec, > 0 inside */
     int bias[3], i;
     s64 minx, maxx, miny, maxy;
@@ -689,10 +706,10 @@ static void draw_tri(const GSVertex *v0, const GSVertex *v1, const GSVertex *v2)
         for (i = 0; i < AN; i++)
             row[i] = A0[i] + gx[i] * ((double)sx - (double)x0 / 16.0) +
                      gy[i] * ((double)py - (double)y0 / 16.0);
+        gs.stats.pixels += (u64)(ex_end - sx + 1);
         for (px = sx; px <= ex_end; px++) {
-            for (i = 0; i < AN; i++) at[i] = row[i];
-            frag_from(&fr, at, flat);
-            pixel(px, py, &fr);
+            frag_from(&fr, row, flat);
+            pixel(&D, px, py, &fr);
             for (i = 0; i < AN; i++) row[i] += gx[i];
         }
     }
