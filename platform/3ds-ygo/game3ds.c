@@ -2,9 +2,9 @@
  * game3ds.c -- the recompiled Yu-Gi-Oh! CMC on the New 3DS: ps2rt's host.
  *
  * Display: the GS model renders in software (gs/); once per game frame
- * (the first DISPFB flip after a frame step), gs_readback_display's 640x448 picture is scaled
- * (nearest) to 320x240 -- 4:3, pillarboxed -- into the top screen's BGR8
- * framebuffer. No host vsync wait: the game runs on virtual time and as
+ * (the first DISPFB flip after a frame step), the displayed picture is
+ * sampled (nearest) at 320x240 by gs_readback_display_scaled -- 4:3,
+ * pillarboxed -- into the top screen's BGR8 framebuffer. No host vsync wait: the game runs on virtual time and as
  * fast as the CPU allows.
  *
  * Input: 3DS buttons -> PS2 pad bits each vblank (A CROSS, B CIRCLE,
@@ -233,23 +233,11 @@ static void pad_read(uint16_t *buttons, uint8_t sticks[4], void *user)
 
 static void present(void)
 {
-    static int xtab[PIC_W], ytab[TOP_H], tab_w, tab_h;
-    int w = 0, h = 0;
     uint64_t t0 = svcGetSystemTick();
-    int on = gs_readback_display(s_rgba, &w, &h);
+    /* the display sampled at 320x240 directly (gs_display.c) */
+    gs_readback_display_scaled(s_rgba, PIC_W, TOP_H);
     uint64_t t1 = svcGetSystemTick();
     s_t_readback += t1 - t0;
-    if (w <= 0 || h <= 0)
-        return;
-    if (w != tab_w || h != tab_h) {
-        for (int x = 0; x < PIC_W; x++)
-            xtab[x] = (x * w + w / (2 * PIC_W)) / PIC_W;
-        for (int y = 0; y < TOP_H; y++)
-            ytab[y] = (y * h + h / (2 * TOP_H)) / TOP_H;
-        tab_w = w;
-        tab_h = h;
-    }
-    (void)on;
     u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
     /* columns of 240 pixels, bottom to top, BGR */
     memset(fb, 0, PIC_X * TOP_H * 3);
@@ -257,9 +245,9 @@ static void present(void)
            (TOP_W - PIC_X - PIC_W) * TOP_H * 3);
     for (int x = 0; x < PIC_W; x++) {
         u8 *col = fb + (PIC_X + x) * TOP_H * 3;
-        const uint8_t *src = s_rgba + (size_t)xtab[x] * 4;
+        const uint8_t *src = s_rgba + (size_t)x * 4;
         for (int y = 0; y < TOP_H; y++) {
-            const uint8_t *p = src + (size_t)ytab[y] * (size_t)w * 4;
+            const uint8_t *p = src + (size_t)y * PIC_W * 4;
             u8 *d = col + (TOP_H - 1 - y) * 3;
             d[0] = p[2];
             d[1] = p[1];

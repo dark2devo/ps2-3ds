@@ -47,7 +47,22 @@ static inline u32 read_rgba(const Circuit *c, int x, int y)
     }
 }
 
+static int readback(uint8_t *rgba, int ow, int oh, int *w, int *h);
+
 int gs_readback_display(uint8_t *rgba, int *w, int *h)
+{
+    return readback(rgba, GS_OUT_W, GS_OUT_H, w, h);
+}
+
+int gs_readback_display_scaled(uint8_t *rgba, int ow, int oh)
+{
+    int w, h;
+    if (ow < 1 || oh < 1 || ow > GS_OUT_W || oh > GS_OUT_H) return -1;
+    return readback(rgba, ow, oh, &w, &h);
+}
+
+/* the canvas sampled (nearest) at ow x oh; weaving only at full size */
+static int readback(uint8_t *rgba, int ow, int oh, int *w, int *h)
 {
     Circuit c[2];
     int i, mindx = 1 << 30, mindy = 1 << 30, cw = 0, ch = 0, ox, oy;
@@ -58,8 +73,8 @@ int gs_readback_display(uint8_t *rgba, int *w, int *h)
     u32 bg = (u32)(gs.bgcolor & 0xffffff);
     int weave;
 
-    *w = GS_OUT_W;
-    *h = GS_OUT_H;
+    *w = ow;
+    *h = oh;
     for (i = 0; i < 2; i++) {
         u64 fb = gs.dispfb[i], d = gs.display[i];
         int magh = GS_BITS(d, 23, 4) + 1, magv = GS_BITS(d, 27, 2) + 1;
@@ -80,7 +95,7 @@ int gs_readback_display(uint8_t *rgba, int *w, int *h)
         }
     }
     if (!c[0].on && !c[1].on) {
-        for (i = 0; i < GS_OUT_W * GS_OUT_H; i++) {
+        for (i = 0; i < ow * oh; i++) {
             rgba[i * 4] = (u8)bg; rgba[i * 4 + 1] = (u8)(bg >> 8);
             rgba[i * 4 + 2] = (u8)(bg >> 16); rgba[i * 4 + 3] = 255;
         }
@@ -95,21 +110,21 @@ int gs_readback_display(uint8_t *rgba, int *w, int *h)
     }
     if (cw <= 0) cw = 1;
     if (ch <= 0) ch = 1;
-    weave = gs.weave && interlaced && ffmd;
+    weave = gs.weave && interlaced && ffmd && ow == GS_OUT_W && oh == GS_OUT_H;
     if (weave && !weave_buf) weave_buf = (u8 *)calloc(GS_OUT_W * GS_OUT_H, 4);
     if (!weave_buf) weave = 0;
 
     {
         static int colmap[GS_OUT_W];
-        for (ox = 0; ox < GS_OUT_W; ox++) colmap[ox] = ox * cw / GS_OUT_W;
-    for (oy = 0; oy < GS_OUT_H; oy++) {
-        int cy = oy * ch / GS_OUT_H;
-        u8 *row = rgba + (size_t)oy * GS_OUT_W * 4;
+        for (ox = 0; ox < ow; ox++) colmap[ox] = ox * cw / ow;
+    for (oy = 0; oy < oh; oy++) {
+        int cy = oy * ch / oh;
+        u8 *row = rgba + (size_t)oy * ow * 4;
         if (weave && (cy & 1) != field) {
             memcpy(row, weave_buf + (size_t)oy * GS_OUT_W * 4, GS_OUT_W * 4);
             continue;
         }
-        for (ox = 0; ox < GS_OUT_W; ox++) {
+        for (ox = 0; ox < ow; ox++) {
             int cx = colmap[ox];
             u32 px[2] = { 0, 0 };
             int has[2] = { 0, 0 };

@@ -143,6 +143,10 @@ void gs_vsync(void);           /* toggle FIELD, set VSINT */
  * GS_OUT_W x GS_OUT_H RGBA8 (alpha 255). rgba must hold W*H*4 bytes.
  * Returns 0 when neither circuit is enabled (the picture is BGCOLOR). */
 int gs_readback_display(uint8_t *rgba, int *w, int *h);
+/* The same picture sampled (nearest) straight from the canvas at
+ * ow x oh (at most GS_OUT_W x GS_OUT_H) -- for a small screen, without
+ * building the full-size picture first. No weaving. */
+int gs_readback_display_scaled(uint8_t *rgba, int ow, int oh);
 /* Interlace handling for half-height (FFMD=1 FRAME-mode) displays:
  * 0 = line doubling (default), 1 = weave the current field into the
  * persistent frame (call once per field). */
