@@ -56,6 +56,7 @@ its own exact rounding and is unaffected).
 | 2026-12-01 | **first rendered image** at vsync 238: the memory-card check screen ("MEMORY CARD slots 1 and 2 / Checking memory card...", hieroglyph background), then "Unable to find a memory card" from vsync ~450 (MCSERV answers zeros = no card); D_MOJI/D_MESS/D_SYS read through sceCdRead; 64 407 VU programs in 1 800 vsyncs, none failed; 1.9 s wall for 30 s of game time |
 | 2026-12-01 | **title screen** (with `--input`: CROSS at vsync 500, UP at 600, CROSS at 650 = "Start the game anyway? Yes" without a memory card): Konami logo from vsync ~990, the opening movie skipped at vsync 1246, "Yu-Gi-Oh! Capsule Monster Coliseum / Push the START button" fading in from vsync 1295; 1 465 frame steps and 208 507 VU programs in 3 000 vsyncs, none failed |
 | 2026-12-01 | **memory card**: an empty formatted card in slot 1 (`<savedir>/mc0`): "System save data could not be found. Create new system save data?" at vsync ~440, CROSS (`500 4000 / 510 0`) creates `BASLUS-20940/` with icon.sys, yugi1/2/3.ico, file0 and the system data; the next boot reads the system data, and title START -> UP -> CROSS (Load, `1500 0008 / 1510 0 / 1600 0010 / 1610 0 / 1650 4000 / 1660 0`) -> CROSS on slot 1 (`2100 4000 / 2110 0`) shows "Load Data, MEMORY CARD slot 1, 01..03 NO DATA, 1/9". The old "no card, start anyway" script needs `--memcard none` now |
+| 2026-12-01 | **sound**: native WinkySoundDriver + libsd remote on a software SPU2 (`ps2rt/sound.c`, `ps2rt/spu2.c`, `--wav FILE`; docs/ygo/sound.md section 8). With `500 4000 / 510 0 / 1600 0008 / 1610 0` and DOWN/UP at 1900/2000/2100/2200: D_AUDIO 24 starts at 21.0 s (vsync ~1259) and matches `ygo_audio.py`'s decode to 41-42 dB residual at gain 0.4958 (= the EE's VOLL 0x1fbf); the boot/decide SE (D_SE 0 prog 1) at vsync 503 and 1600, the cursor SE (prog 0, ~200 ms) at 1900/2000/2100/2200; two runs give byte-identical WAVs |
 
 ## Blockers
 
@@ -72,6 +73,8 @@ its own exact rounding and is unaffected).
 | 2026-12-01 | sceCdDiskReady polled every frame, nothing loads | server `0x8000059c` fno 0 is sceCdDiskReady (`0x0028d5a8` returns reply word 0) and was answered 0 | 2 (ready), like `0x8000059a` |
 | 2026-12-01 | the first D_MOJI read repeated forever | S-command fno 4 (sceCdGetError) answered 1 | 0 (no error); fno 0x22 (Mmode) stays 1 |
 | 2026-12-01 | sound init: WinkySoundDriver/libsdr answered zeros | | `ps2rt/sound.c`: status words per docs/ygo/sound.md section 7 (silent) |
+| 2026-12-01 | the second BGM start would get IOP address 0 | the IOP heap was a bump allocator that ignored sceSifFreeIopHeap; the streamer frees and re-allocates its four 64 KB blocks per track (first start already ended at 0x1f2a00) | `rt_iop_alloc`/`rt_iop_free`: first fit over a sorted block list, fno 2 frees |
+| 2026-12-01 | stream volume half the EE's VOLL | the stream voices had ADSR1 0x000f: SPU2 decay rate 0 drops the level to 0x4000 in its first step, then sustain (SL 15) holds it | ADSR1 = ADSR2 = 0 as SNDCTLTX sets them (0x1780): decay to 0x800, then sustain "increase, rate 0" back to full |
 | 2026-12-01 | libmc init answered zeros | sceMcInit checks MCSERV >= 0x20a and MCMAN >= 0x20e in reply words 1, 2 | 0x20e for both |
 | 2026-12-01 | unresolved call to 0 from `0x0033c078` in Alchemy's loader thread | `igThread` stores the **return of StartThread** as the thread's id (`0x0018b7f4`) and finds the current thread by GetThreadId later; StartThread returned 0 | StartThread (and Delete/Terminate/Suspend/Resume) return the thread id |
 | 2026-12-01 | buttons from `--input` ignored | scePadInfoMode (`0x0028ebe8`) answers only when the pad area's currentTask (byte 114) is 1 and modeConfig (byte 100) differs from it, so Alchemy's pad state machine never left mode setup | both set in the refreshed pad areas |
@@ -174,8 +177,9 @@ directory and writes the six files.
   (gs/tools/gsdump_render).
 * Movies: libmpeg/IPU + CDVDSTM streaming (or a native PSS decoder) to
   play them instead of skipping.
-* Sound: `ps2rt/sound.c` answers the status words silently; the mixer of
-  docs/ygo/sound.md section 7 replaces it.
+* Sound: SQ jingles (D_SE 80-82) are not played (no modmidi sequencer),
+  no reverb, `0x0419` SE parameter changes ignored -- docs/ygo/sound.md
+  section 8. The 3DS layer needs an ndsp sink (`ps2rt/sound_out.h`).
 * Memory card: slot 2 is always empty (the game polls it with GetInfo
   and is happy); a card full of other games' saves, card removal and
   sceMcGetEntSpace's exact value are untested (see "Memory card").

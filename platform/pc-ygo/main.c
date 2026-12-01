@@ -4,11 +4,15 @@
  *   ygo_pc --disc DIR [--elf FILE] [--frames N] [--vsyncs N]
  *          [--input SCRIPT] [--trace syscalls,rpc,dma,gs,irq,thread,hw,file]
  *          [--dump-dir DIR] [--probe HEXADDR,...|all]
- *          [--savedir DIR] [--memcard DIR|none]
+ *          [--savedir DIR] [--memcard DIR|none] [--wav FILE]
  *
  * The memory card in slot 1 is the host directory --memcard, by default
  * <savedir>/mc0 (savedir default: "save" in the current directory);
  * "--memcard none" leaves slot 1 empty. Slot 2 is always empty.
+ *
+ * --wav FILE: the mixed sound (48 kHz stereo s16, one field of frames per
+ * vblank in virtual time) as a WAV file; the header is kept valid after
+ * every field, so a run that stops early still leaves a playable file.
  */
 #include <fenv.h>
 #include <stdio.h>
@@ -16,6 +20,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "ps2rt.h"
+#include "sound_out.h"
 #include "gs.h"
 #include "../../gs/tools/png_write.h"
 
@@ -39,13 +44,47 @@ static void on_frame(uint32_t vsync, void *user)
     png_write_rgba(path, rgba, w, h);
 }
 
+/* --wav: append each field's frames, keep the RIFF sizes current */
+static void wav_header(FILE *f, uint32_t frames)
+{
+    uint32_t data = frames * 4;
+    uint8_t h[44];
+    memcpy(h, "RIFF", 4);
+    uint32_t v = 36 + data;
+    memcpy(h + 4, &v, 4);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    v = 16; memcpy(h + 16, &v, 4);
+    uint16_t w = 1; memcpy(h + 20, &w, 2);          /* PCM */
+    w = 2; memcpy(h + 22, &w, 2);                   /* stereo */
+    v = SND_OUT_RATE; memcpy(h + 24, &v, 4);
+    v = SND_OUT_RATE * 4; memcpy(h + 28, &v, 4);
+    w = 4; memcpy(h + 32, &w, 2);
+    w = 16; memcpy(h + 34, &w, 2);
+    memcpy(h + 36, "data", 4);
+    memcpy(h + 40, &data, 4);
+    fseek(f, 0, SEEK_SET);
+    fwrite(h, 1, sizeof h, f);
+    fseek(f, 0, SEEK_END);
+}
+
+static FILE *wav_f;
+static uint32_t wav_frames;
+
+static void wav_sink(const int16_t *lr, uint32_t frames, void *user)
+{
+    (void)user;
+    fwrite(lr, 4, frames, wav_f);   /* little-endian host */
+    wav_frames += frames;
+    wav_header(wav_f, wav_frames);
+}
+
 static void usage(void)
 {
     fprintf(stderr,
             "usage: ygo_pc --disc DIR [--elf FILE] [--frames N] [--vsyncs N]\n"
             "              [--input SCRIPT] [--trace LIST] [--dump-dir DIR]\n"
             "              [--probe HEXADDR,...|all] [--savedir DIR]\n"
-            "              [--memcard DIR|none]\n"
+            "              [--memcard DIR|none] [--wav FILE]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
     exit(64);
 }
@@ -72,6 +111,15 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--probe") && v) cfg.probe = argv[++i];
         else if (!strcmp(a, "--savedir") && v) savedir = argv[++i];
         else if (!strcmp(a, "--memcard") && v) memcard = argv[++i];
+        else if (!strcmp(a, "--wav") && v) {
+            wav_f = fopen(argv[++i], "wb");
+            if (!wav_f) {
+                perror(argv[i]);
+                return 1;
+            }
+            wav_header(wav_f, 0);
+            snd_out_set_sink(wav_sink, NULL);
+        }
         else usage();
     }
     if (!cfg.disc_dir)
@@ -89,5 +137,8 @@ int main(int argc, char **argv)
     }
     /* the EE FPU chops: round toward zero for all host float code */
     fesetround(FE_TOWARDZERO);
-    return ps2rt_run(&cfg);
+    int rc = ps2rt_run(&cfg);
+    if (wav_f)
+        fclose(wav_f);
+    return rc;
 }

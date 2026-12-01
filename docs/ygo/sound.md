@@ -126,7 +126,7 @@ port (0..32). Results are 1 = OK / 0 = failed unless noted.
 | `0x01150000` | 0x1438 | `req[0]` port | query: 1 = the port's sequence is playing (modmidi env flag 2) | 0 / 1 | `0x002fed90` |
 | `0x04160000` | 0xa2c | as `0x0402` | `sceHSyn_Load` for an SE bank, type 1 | `req[5]` / 0 | upload queue (ring cmd 9) |
 | `0x04170000` | 0x12c4 | as `0x0403` | BD chunk upload | `req[5]` | upload queue (ring cmd 9) |
-| `0x04180000` | 0xd70 | `req[0]` mode, `req[1]` program, `req[2]` instance id, `req[3]` key, `req[4]` pan (64 = centre), `req[5]` velocity 0..127, `req[6]` IOP HD, `req[7]` SPU BD, `req[8]` port | **play SE.** mode 0: hsyn Load(port, HD, BD) then a modsein note-on message `{0xa0, prog, vel, pan}` + key for `id`; mode 1: the same message with velocity 0x3c, no load; mode 2: modsein 16 = stop the SE `id` | the modsein result | `0x002ff370` (mode 0), `0x002ff500`, `0x002ff680`, `0x002ff750` -- all from the per-frame SE logic `0x003041b0` |
+| `0x04180000` | 0xd70 | `req[0]` mode, `req[1]` program, `req[2]` instance id, `req[3]` pan (64 = centre), `req[4]` velocity 0..127, `req[5]` note (section 8), `req[6]` IOP HD, `req[7]` SPU BD, `req[8]` port | **play SE.** mode 0: hsyn Load(port, HD, BD) then a modsein note-on message `{0xa0, prog, note, vel}` + pan for `id`; mode 1: the same message with note 0x3c, no load; mode 2: modsein 16 = stop the SE `id` | the modsein result | `0x002ff370` (mode 0), `0x002ff500`, `0x002ff680`, `0x002ff750` -- all from the per-frame SE logic `0x003041b0` |
 | `0x04190000` | 0x146c | `req[0..5]`, `req[8]` port | SE parameter change for `id = req[2]` (modsein 12 and 11: time-volume / time-pan style messages, 12 = message length) **(read; exact field split a guess)** | 0 | `0x002ff750` |
 | `0x041a0000` | 0x23d0 | `req[1]` pitch, `req[5]` volume | voice clip: core 0 voice 19 VOLL = VOLR = `req[5]`, PITCH = `req[1]`, KEY ON | 1 | `0x00301db0` (pitch `0x0c99`, volume 12900) |
 | `0x011b0000` | 0x2434 | - | voice-clip status: bit 1 = a VoiceTrans is still running, bit 0 = voice 19 is sounding (VOLL != 0 and ENDX bit 19 clear) | bits | `0x002ff960`, `0x00301db0` |
@@ -408,6 +408,64 @@ EE's uploads land where the commands point:
 | others | ignored or only checked for != 0 | 1 |
 
 Fill bytes 4..63 as in section 2 for byte-exactness.
+
+## 8. Implementation status (ps2rt, 2026-12-01)
+
+Files: `ps2rt/spu2.c/.h` (software SPU2), `ps2rt/sound.c` (servers
+`0x80006500` and `0x80000701`), `ps2rt/sound_out.h` (platform sink), hooks
+in `boot.c` (init/close), `hw.c` (`rt_sound_vblank` at each vblank) and
+`sif.c` (IOP heap with frees). PC: `ygo_pc --wav FILE`.
+
+**Time.** The SPU2 is rendered up to `rt_cycles * 48000 / 294912000` at
+every sound RPC and at every vblank; the vblank hands the field's frames
+(800/801) to the sink. Commands therefore take effect at their EE cycle,
+not at the next field. No host clock: two runs give byte-identical WAVs.
+
+**SPU2 model** (`spu2.c`): 2 MB RAM, 2 x 24 voices; PS-ADPCM decode (the
+same arithmetic as `tools/ygo_audio.py`), 4.12 pitch with linear
+interpolation (the hardware's 4-tap Gaussian is not modelled), block
+flags (bit 2 sets LSA, bit 0 ends: with bit 1 jump to LSA, else the voice
+stops and ENDX is set), ADSR with the SPU2 rate rules (one tick per
+sample; sustain rate 0x7f holds), fixed VOLL/VOLR (sweep = 0x3fff), MVOL
+per core (core 0 into core 1). Not modelled: reverb (EVOL/EEA/effect
+attributes are accepted and ignored -- every voice is dry), noise, pitch
+modulation, IRQ addresses, VMIX masks.
+
+| part | status |
+|---|---|
+| `0x0c01`, `0x010a` init | VoiceTrans chunk size from `req[0]`; streams stopped |
+| BD uploads `0x03/0x11/0x17`, clip upload `0x1c` | memcpy IOP -> SPU RAM (`min(req1-req2, chunk)` rounded to 64); `0x1c` sets voice 19's SSA = `req5 - req2` |
+| bank loads `0x02/0x10/0x16` | remember (HD in IOP, BD in SPU) per port; answer `req[5]` |
+| SE `0x18` | mode 0: reload the port's bank, then the modsein note-on. **Field split settled from the IOP code (0xd70) and the traffic**: the message is `{0xa0, prog = req1, note = req5, velocity = req4}` plus `pan = req3` (the boot/decide SE: note 60, velocity 127/119, pan 64); mode 1: note 0x3c (velocity/pan 0, read as 127/64); mode 2: key off the voices tagged with (port, `req[2]`). The HD is read from IOP RAM at play time: program -> every split whose key range (bytes 2..4) holds the note (multi-split programs are layers, e.g. stereo L/R pairs) -> sample set -> samples (velocity range when the set has several) -> Vagi (BD offset, rate). Pitch = rate/48000 x 2^((note - base + prog/split transpose + detunes/128)/12); volume = 0x3fff x vel x prog x split x sample x port volume / 127^5; pan = sum of the four pans around 64, linear L/R; ADSR1/2 from the sample. Voices: 0..18 of both cores, free first, else the oldest |
+| `0x19` SE parameter change | ignored (logged once); field split still open |
+| BGM streams `0x0b/0x0c/0x0d/0x0f/0x20` | as SNDCTLTX: `0x0b` resets the 4-slot ring and keys voices 20/21 of core n (pitch 0x0eb3, ADSR 0/0) playing silence; `0x0c` fills the slot at the write index (0 if full); `0x0d` = that slot is free; the voices decode straight from the IOP blocks (flags ignored) and free a slot when both channels used it up; empty ring = silence; `0x0f` flushes and stops; `0x20` toggles pause (silence, ring kept). The 0x0b block itself is not played (the IOP primes with silence too). Volumes: libsd remote VOLL/VOLR of voices 20/21 (the EE's fades) |
+| voice clip `0x1a/0x1b/0x1d` | voice 19 core 0: VOLL = VOLR = `req5`, pitch `req1`, ADSR 0/0, key on; status bit 0 = VOLL != 0 and ENDX bit 19 clear, bit 1 (transfer busy) never; stop = volume 0 + key off |
+| MIDI / SQ `0x04/0x05-0x08/0x12-0x15` | **stubbed**: loads answer 1 (`0x12` still records the port's bank/volume), `0x15` "playing" answers 0. The SQs of D_SE 1/2 (loaded at boot on port 1 by `0x0412` + `0x0113`) are 118-byte controller/NRPN setup sequences with no note-on status byte; **D_SE 80/81 (32 note-ons) and 82 (3) are real jingles** and would need a small SQ player (240 Hz tick on top of `se_note_on`) |
+| `0x09` all off, `0x1e` output mode | key off the port's voices / ignored |
+| libsd remote | SetParam VOLL/VOLR/PITCH/ADSR1/ADSR2 (entry `core \| voice<<1 \| reg<<8`) and MVOLL/R (`0x0980/0x0a80 \| core`); GetParam (ENVX = envelope); SetSwitch KON/KOFF (`0x15xx/0x16xx`); GetSwitch ENDX; SetAddr SSA/LSA (`0x20xx/0x21xx`). Packet: `fno` = command, word 1 = entry, word 2 = value (`0x0028f598`). Everything else (EVOL, VMIX*, effects, Init, movie VoiceTrans/BlockTrans) answers 0 |
+
+**IOP heap.** `sceSifFreeIopHeap` (server `0x80000003` fno 2) used to be
+ignored by the bump allocator, so the streamer's per-track re-allocation
+of its four 64 KB blocks ran out of IOP RAM at the second BGM start;
+`sif.c` now allocates first-fit over a sorted block list and frees.
+
+**Verification** (`500 4000 / 510 0 / 1600 0008 / 1610 0`, DOWN at
+1900/2000, UP at 2100/2200, fresh `--savedir`, 2 400 vsyncs):
+
+* Title BGM: the stream starts at 21.0 s (vsync ~1259). Against
+  `ygo_audio.py 24` resampled with the SPU2's own step (3763/4096,
+  linear), aligned to the sample and sub-sample (phase 0.56): residual
+  **42.3 dB** (24.0 s) and **41.5 dB** (34.5 s) below the signal over
+  0.5 s windows, gain **0.4958** = VOLL `0x1fbf`/0x4000. Whole 18 s with
+  integer alignment only: correlation 0.984.
+* SE: after removing the fitted BGM, 50 ms RMS bursts at exactly the
+  press vsyncs: vsync 503 (CROSS on the save prompt) and 1600 (START) =
+  D_SE 0 prog 1, ~2 600 RMS decaying over ~400 ms; 1900/2000/2100/2200
+  (DOWN/UP in the main menu) = prog 0, ~1 400 RMS for ~150 ms; the
+  background between them stays at 10-20 RMS.
+* Two runs: byte-identical WAVs (md5 equal).
+* Pacing: 18 `0x040c` pushes in 2 400 vsyncs (4 at once, then one per
+  ~1.37 s block), with sceSifCheckStatRpc's end-function busy rule.
 
 ### Open questions
 

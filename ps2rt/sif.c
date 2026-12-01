@@ -26,18 +26,49 @@
 
 static struct { uint32_t cd, sid; } clients[MAX_CLIENTS];
 static int nclients;
-static uint32_t iop_brk = IOP_HEAP_BASE;
 static int next_modid = 16;
+
+/* IOP heap: first fit from the low end, like sysmem's AllocSysMemory(0)
+ * (sceSifAllocIopHeap / sceSifFreeIopHeap). The BGM streamer frees and
+ * re-allocates its four 64 KB blocks on every track change, so frees
+ * must be honoured. Blocks are kept sorted by address. */
+#define MAX_IOP_BLOCKS 512
+static struct { uint32_t addr, size; } iop_blocks[MAX_IOP_BLOCKS];
+static int niop_blocks;
 
 uint32_t rt_iop_alloc(uint32_t size)
 {
-    uint32_t a = (iop_brk + 255u) & ~255u;
-    if (a + size > RT_IOP_RAM_SIZE) {
+    uint32_t a = IOP_HEAP_BASE;
+    int i;
+    size = (size + 255u) & ~255u;
+    if (!size)
+        size = 256;
+    for (i = 0; i < niop_blocks; i++) {
+        if (a + size <= iop_blocks[i].addr)
+            break;
+        a = iop_blocks[i].addr + iop_blocks[i].size;
+    }
+    if (a + size > RT_IOP_RAM_SIZE || niop_blocks == MAX_IOP_BLOCKS) {
         rt_log("IOP heap: out of memory (%u bytes)\n", size);
         return 0;
     }
-    iop_brk = a + size;
+    memmove(&iop_blocks[i + 1], &iop_blocks[i],
+            (size_t)(niop_blocks - i) * sizeof iop_blocks[0]);
+    iop_blocks[i].addr = a;
+    iop_blocks[i].size = size;
+    niop_blocks++;
     return a;
+}
+
+void rt_iop_free(uint32_t addr)
+{
+    for (int i = 0; i < niop_blocks; i++)
+        if (iop_blocks[i].addr == addr) {
+            memmove(&iop_blocks[i], &iop_blocks[i + 1],
+                    (size_t)(niop_blocks - i - 1) * sizeof iop_blocks[0]);
+            niop_blocks--;
+            return;
+        }
 }
 
 void rt_sif_dma(uint32_t list, int count)
@@ -219,7 +250,11 @@ int rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
             uint32_t a = rt_iop_alloc(get32(send, 0));
             rt_trace(RT_T_RPC, "  IOP alloc %u -> %06x\n", get32(send, 0), a);
             put32(recv, rsize, 0, a);
-        } else if (fno != 2 && fno != 0xff) {
+        } else if (fno == 2) {
+            rt_trace(RT_T_RPC, "  IOP free %06x\n", get32(send, 0));
+            rt_iop_free(get32(send, 0));
+            put32(recv, rsize, 0, 0);
+        } else if (fno != 0xff) {
             rt_unimpl(0x80000003u ^ (fno << 8), "IOP heap fno %x\n", fno);
         }
         return 0;
@@ -266,6 +301,6 @@ int rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
 void rt_sif_init(void)
 {
     nclients = 0;
-    iop_brk = IOP_HEAP_BASE;
+    niop_blocks = 0;
     next_modid = 16;
 }

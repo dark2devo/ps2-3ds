@@ -228,11 +228,13 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt_kernel_init();
     rt_sif_init();
     rt_mc_init(cfg->memcard_dir);
+    rt_sound_init();
     rt_sched_init();
     rt_thread_init_main();
     rt.threads[1].entry = entry;
     rt_log("boot: entry %08x\n", entry);
     rt_sched_run();
+    rt_sound_close();
     rt_rec_close();
     rt_log("stopped: exit code %d, cycle %llu, vsync %u, frame steps %u, "
            "flips %u\n", rt.exit_code, (unsigned long long)rt_cycles,

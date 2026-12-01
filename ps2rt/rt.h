@@ -246,6 +246,7 @@ int  rt_rpc_call(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
                  uint8_t *recv, uint32_t rsize, uint32_t send_addr,
                  uint32_t recv_addr);
 uint32_t rt_iop_alloc(uint32_t size);
+void     rt_iop_free(uint32_t addr);
 
 /* pad.c */
 int  rt_pad_load_script(const char *path);
@@ -255,6 +256,10 @@ int  rt_pad_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
 int  rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
                uint8_t *recv, uint32_t rsize);
 
+/* sound.c: the sound RPC servers on the software SPU2 (spu2.c) */
+void rt_sound_init(void);
+void rt_sound_vblank(void);      /* render up to now, hand the field out */
+void rt_sound_close(void);
 int  rt_sound_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
                   uint8_t *recv, uint32_t rsize);
 

@@ -144,6 +144,7 @@ void rt_hw_events(void)
 void rt_hw_vblank_start(void)
 {
     rt.vsync_count++;
+    rt_sound_vblank();
     rt_frame_end();
     rt_intc_raise(2);
     rt_gs_vsync();                  /* FIELD, VSINT -> INTC 0 if unmasked */
