@@ -1,17 +1,35 @@
 // Yu-Gi-Oh! Capsule Monster Coliseum, 3DS port: the app shell.
 //
-// Early work. The app checks that the disc's files are on the SD card in
-// sdmc:/YGOCMC/ (copied from the disc's root by tools/ygo_make_card.py),
-// logs each one with its size to sdmc:/ygocmc_log.txt, shows how many it
-// found and waits for START. Nothing of the game runs yet.
+// The app checks that the disc's files are on the SD card in sdmc:/YGOCMC/
+// (copied from the disc's root by tools/ygo_make_card.py) and logs each one
+// with its size to sdmc:/ygocmc_log.txt. With every file there it shows the
+// game's own title screen and main menu, decoded at run time from
+// D_SYS.BIN (ygo_ui.c), with the title music, D_AUDIO.BIN track 0
+// (music.c). None of the menu's items runs yet. With files missing it
+// lists them and waits for START.
 
 #include <3ds.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
+
+#include "music.h"
+#include "ygo_disc.h"
+#include "ygo_ui.h"
 
 #define DATA_ROOT "sdmc:/YGOCMC/"
 #define LOG_PATH  "sdmc:/ygocmc_log.txt"
+
+#ifndef YGO_VERSION
+#define YGO_VERSION "dev"
+#endif
+
+// The title music. Which track the game plays there is not known yet
+// (docs/ygo/formats.md); track 0, stored three times on the disc, is the
+// best guess.
+#define TITLE_TRACK 0
 
 // The disc's root files the port will read. MOVIE/ and IRX/ are copied too,
 // but nothing checks them yet.
@@ -24,7 +42,9 @@ static const char* const kRequired[] = {
 };
 #define NUM_REQUIRED (int)(sizeof kRequired / sizeof kRequired[0])
 
-static FILE* s_log;
+static FILE*        s_log;
+static PrintConsole s_top, s_bottom;
+static bool         s_topConsole;
 
 static void logPrintf(const char* fmt, ...)
 {
@@ -35,6 +55,16 @@ static void logPrintf(const char* fmt, ...)
     vfprintf(s_log, fmt, ap);
     va_end(ap);
     fflush(s_log);
+}
+
+// The top screen as a text console, for the error screens.
+static void topConsole(void)
+{
+    if (!s_topConsole) {
+        consoleInit(GFX_TOP, &s_top);
+        s_topConsole = true;
+    }
+    consoleSelect(&s_top);
 }
 
 static void waitForExit(void)
@@ -75,23 +105,145 @@ static int checkFiles(void)
     return found;
 }
 
+// The composited RGB frame to the top framebuffer: BGR8, stored in
+// columns of 240 pixels from the bottom of the screen up.
+static void presentTop(const uint8_t* frame)
+{
+    u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
+    int x, y;
+
+    for (x = 0; x < UI_W; x++) {
+        u8*            col = fb + x * UI_H * 3;
+        const uint8_t* src = frame + 3 * x;
+
+        for (y = UI_H - 1; y >= 0; y--) {
+            const uint8_t* p = src + 3 * UI_W * y;
+            u8*            d = col + 3 * (UI_H - 1 - y);
+
+            d[0] = p[2];
+            d[1] = p[1];
+            d[2] = p[0];
+        }
+    }
+}
+
+// The bottom screen: a dark panel with the port's name and the controls.
+// The status line (row 20) is where "Not ported yet" goes.
+static void drawPanel(void)
+{
+    consoleSelect(&s_bottom);
+    consoleClear();
+    printf("\x1b[2;2H\x1b[33mYu-Gi-Oh!\x1b[0m");
+    printf("\x1b[3;2HCapsule Monster Coliseum");
+    printf("\x1b[5;2H3DS port v%s, early work", YGO_VERSION);
+    printf("\x1b[8;2H\x1b[36mTitle\x1b[0m  START/A  main menu");
+    printf("\x1b[10;2H\x1b[36mMenu\x1b[0m   Up/Down  choose");
+    printf("\x1b[11;9HA        select");
+    printf("\x1b[12;9HB        back to the title");
+    printf("\x1b[14;2HSTART+SELECT or HOME exits.");
+    printf("\x1b[27;2HArt and music are read from");
+    printf("\x1b[28;2H%s", DATA_ROOT);
+}
+
+static void setStatus(const char* text)
+{
+    consoleSelect(&s_bottom);
+    printf("\x1b[20;1H\x1b[2K");
+    if (text && *text) printf("\x1b[20;2H\x1b[31m%s\x1b[0m", text);
+}
+
+typedef enum { SCENE_TITLE, SCENE_MENU } Scene;
+
+static void runUi(const YgoUi* ui)
+{
+    static uint8_t frame[UI_W * UI_H * 3];
+    Scene          scene = SCENE_TITLE;
+    unsigned       tick = 0;
+    int            sel = 0, flash = 0, status = 0;
+
+    gfxSetDoubleBuffering(GFX_TOP, true);
+    hidSetRepeatParameters(20, 8);
+    drawPanel();
+    logPrintf("ui: title\n");
+    while (aptMainLoop()) {
+        u32 down, held;
+
+        hidScanInput();
+        down = hidKeysDown();
+        held = hidKeysHeld();
+        if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT) &&
+            (down & (KEY_START | KEY_SELECT)))
+            break;
+
+        if (scene == SCENE_TITLE) {
+            if ((down & (KEY_START | KEY_A)) && !(held & KEY_SELECT)) {
+                scene = SCENE_MENU;
+                tick = 0;
+                logPrintf("ui: main menu\n");
+            }
+        } else {
+            u32 rep = hidKeysDownRepeat();
+
+            if (rep & KEY_UP) sel = (sel + UI_MENU_ITEMS - 1) % UI_MENU_ITEMS;
+            if (rep & KEY_DOWN) sel = (sel + 1) % UI_MENU_ITEMS;
+            if (down & KEY_B) {
+                scene = SCENE_TITLE;
+                tick = 0;
+                flash = 0;
+                if (status) {
+                    setStatus(NULL);
+                    status = 0;
+                }
+                logPrintf("ui: title\n");
+            } else if (down & KEY_A) {
+                char msg[48];
+
+                snprintf(msg, sizeof msg, "%s: not ported yet",
+                         kUiMenuNames[sel]);
+                setStatus(msg);
+                logPrintf("ui: %s chosen, not ported yet\n",
+                          kUiMenuNames[sel]);
+                flash = 30;
+                status = 120;
+            }
+        }
+        if (status && !--status) setStatus(NULL);
+
+        if (scene == SCENE_TITLE)
+            ygoUiDrawTitle(ui, frame, tick);
+        else
+            ygoUiDrawMenu(ui, frame, sel, tick, flash);
+        if (flash) flash--;
+        tick++;
+
+        presentTop(frame);
+        gfxFlushBuffers();
+        gfxSwapBuffers();
+        gspWaitForVBlank();
+        musicUpdate();
+    }
+}
+
 int main(void)
 {
-    PrintConsole top, bottom;
-    bool         isNew3DS = false;
-    int          found;
+    bool     isNew3DS = false;
+    int      found, rc;
+    YgoDisc  disc;
+    YgoUi    ui;
+    uint8_t* track = NULL;
+    uint32_t trackLen = 0;
+    char     err[128];
 
     gfxInitDefault();
-    consoleInit(GFX_TOP, &top);
-    consoleInit(GFX_BOTTOM, &bottom);
+    consoleInit(GFX_BOTTOM, &s_bottom);
 
     s_log = fopen(LOG_PATH, "w");
-    logPrintf("YGO-CMC-3DS boot\n");
+    logPrintf("YGO-CMC-3DS v%s boot\n", YGO_VERSION);
 
     // The port is for the New 3DS alone, as the NFSHP2 port is.
-    consoleSelect(&top);
     if (R_SUCCEEDED(APT_CheckNew3DS(&isNew3DS)) && !isNew3DS) {
         logPrintf("console: not a New 3DS, so the port stops here\n");
+        topConsole();
         printf("\nThis port needs a New 3DS, New 3DS XL\n");
         printf("or New 2DS XL.\n");
         waitForExit();
@@ -102,20 +254,72 @@ int main(void)
     logPrintf("console: New 3DS\n");
     osSetSpeedupEnable(true);
 
-    consoleSelect(&bottom);
+    consoleSelect(&s_bottom);
     found = checkFiles();
-
-    consoleSelect(&top);
-    printf("\n Yu-Gi-Oh! Capsule Monster Coliseum\n");
-    printf(" 3DS port, early work\n\n");
-    printf(" Disc files found: %d/%d\n", found, NUM_REQUIRED);
-    printf(" in %s\n\n", DATA_ROOT);
-    if (found < NUM_REQUIRED)
+    if (found < NUM_REQUIRED) {
+        topConsole();
+        printf("\n Yu-Gi-Oh! Capsule Monster Coliseum\n");
+        printf(" 3DS port v%s, early work\n\n", YGO_VERSION);
+        printf(" Disc files found: %d/%d\n", found, NUM_REQUIRED);
+        printf(" in %s\n\n", DATA_ROOT);
         printf(" Copy the disc's files there with\n"
                " tools/ygo_make_card.py.\n");
-    printf(" Log: %s\n", LOG_PATH);
-    waitForExit();
+        printf(" Log: %s\n", LOG_PATH);
+        waitForExit();
+        logPrintf("exit\n");
+        if (s_log) fclose(s_log);
+        gfxExit();
+        return 1;
+    }
 
+    printf("\nLoading the title screen...\n");
+    gfxFlushBuffers();
+    gfxSwapBuffers();
+    rc = ygoDiscOpen(&disc, DATA_ROOT);
+    if (rc) {
+        snprintf(err, sizeof err, "cannot read %sSLUS_209.40", DATA_ROOT);
+    } else {
+        u64 t0 = osGetTime();
+
+        rc = ygoUiLoad(&ui, &disc, err, sizeof err);
+        if (!rc)
+            logPrintf("ui: title and menu art decoded in %llu ms\n",
+                      (unsigned long long)(osGetTime() - t0));
+    }
+    if (rc) {
+        logPrintf("ui: %s\n", err);
+        topConsole();
+        printf("\n The title screen could not be loaded:\n %s\n", err);
+        printf(" Log: %s\n", LOG_PATH);
+        waitForExit();
+        ygoDiscClose(&disc);  // safe after a failed open too
+        if (s_log) fclose(s_log);
+        gfxExit();
+        return 1;
+    }
+
+    track = ygoDiscRead(&disc, "D_AUDIO.BIN", TITLE_TRACK, &trackLen);
+    ygoDiscClose(&disc);
+    if (!track) {
+        logPrintf("Sound: D_AUDIO.BIN track %d unreadable, running silent\n",
+                  TITLE_TRACK);
+    } else {
+        rc = musicStart(track, trackLen);
+        if (rc == -1)
+            logPrintf("Sound: ndsp unavailable, running silent\n");
+        else if (rc)
+            logPrintf("Sound: D_AUDIO.BIN track %d could not start, "
+                      "running silent\n", TITLE_TRACK);
+        else
+            logPrintf("Sound: D_AUDIO.BIN track %d, %lu bytes\n", TITLE_TRACK,
+                      (unsigned long)trackLen);
+    }
+
+    runUi(&ui);
+
+    musicStop();
+    free(track);
+    ygoUiFree(&ui);
     logPrintf("exit\n");
     if (s_log) fclose(s_log);
     gfxExit();

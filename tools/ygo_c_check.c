@@ -9,6 +9,10 @@
  *                                                "i w h" per line
  *   ygo_c_check ROOT/ audio ENTRY FRAMES OUT.raw  s16 L R, no looping;
  *                                                prints "loop end blocks"
+ *   ygo_c_check ROOT/ ui OUT/                    the title and menu as the
+ *                                                app draws them, OUT/NAME.rgb
+ *                                                (400x240 RGB8), one NAME
+ *                                                per line
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +21,21 @@
 #include "ygo_adpcm.h"
 #include "ygo_disc.h"
 #include "ygo_tex.h"
+#include "ygo_ui.h"
+
+static int writeFrame(const char* dir, const char* name, const uint8_t* rgb)
+{
+    char  path[512];
+    FILE* f;
+
+    snprintf(path, sizeof path, "%s/%s.rgb", dir, name);
+    f = fopen(path, "wb");
+    if (!f) return -1;
+    fwrite(rgb, 3, UI_W * UI_H, f);
+    fclose(f);
+    printf("%s\n", name);
+    return 0;
+}
 
 static int die(const char* msg)
 {
@@ -95,6 +114,23 @@ int main(int argc, char** argv)
         printf("%u %u %u %d\n", s.loopBlock, s.endBlock, s.blocks, s.hasLoop);
         free(pcm);
         free(b);
+    } else if (!strcmp(argv[2], "ui")) {
+        static uint8_t frame[UI_W * UI_H * 3];
+        YgoUi          ui;
+        char           err[128];
+
+        if (ygoUiLoad(&ui, &d, err, sizeof err)) return die(err);
+        ygoUiDrawTitle(&ui, frame, 0);
+        writeFrame(argv[3], "title", frame);
+        ygoUiDrawTitle(&ui, frame, 50);
+        writeFrame(argv[3], "title_blink", frame);
+        ygoUiDrawMenu(&ui, frame, 0, 0, 0);
+        writeFrame(argv[3], "menu_0", frame);
+        ygoUiDrawMenu(&ui, frame, 4, 32, 0);
+        writeFrame(argv[3], "menu_4", frame);
+        ygoUiDrawMenu(&ui, frame, 7, 0, 30);
+        writeFrame(argv[3], "menu_7_flash", frame);
+        ygoUiFree(&ui);
     } else
         return die("unknown command");
     ygoDiscClose(&d);

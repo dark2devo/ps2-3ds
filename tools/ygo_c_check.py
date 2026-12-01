@@ -13,9 +13,13 @@ ygo_adpcm.c using the host's cc, runs it on the local disc copy
   * D_AUDIO entry 0's loop points and its first AUDIO_BLOCKS stereo
     blocks of samples with ygo_audio.
 
-    python3 -I tools/ygo_c_check.py
+With --frames DIR it also renders the title screen and main menu with
+ygo3ds/source/ygo_ui.c, as the 3DS app draws them, to DIR/*.png.
+
+    python3 -I tools/ygo_c_check.py [--frames DIR]
 Exit status 0 when everything matches.
 """
+import argparse
 import os
 import struct
 import subprocess
@@ -36,6 +40,10 @@ AUDIO_BLOCKS = 20000
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--frames", help="write the UI's frames here as PNG")
+    a = ap.parse_args()
     disc = ygo_disc.Disc()
     root = disc.root.rstrip("/") + "/"
     fails = 0
@@ -45,7 +53,8 @@ def main():
             [os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra",
              "-I", SRC, "-o", exe, os.path.join(HERE, "ygo_c_check.c")] +
             [os.path.join(SRC, f) for f in
-             ("ygo_disc.c", "ygo_tex.c", "ygo_adpcm.c")])
+             ("ygo_disc.c", "ygo_tex.c", "ygo_adpcm.c", "ygo_ui.c")] +
+            ["-lm"])
 
         def run(*args):
             return subprocess.check_output([exe, root] + [str(a) for a in args],
@@ -116,6 +125,16 @@ def main():
         fails += not ok
         print("audio    D_AUDIO.BIN 0  %d stereo frames  %s" % (
             len(chans[0]), "ok" if ok else "MISMATCH"))
+        if a.frames:
+            os.makedirs(a.frames, exist_ok=True)
+            for ln in run("ui", tmp).splitlines():
+                with open(os.path.join(tmp, ln + ".rgb"), "rb") as f:
+                    rgb = f.read()
+                rgba = b"".join(rgb[i:i + 3] + b"\xff"
+                                for i in range(0, len(rgb), 3))
+                path = os.path.join(a.frames, ln + ".png")
+                ygo_tex.png(path, 400, 240, rgba)
+                print("frame    %s" % path)
     print("all match" if not fails else "%d check(s) failed" % fails)
     return 1 if fails else 0
 
