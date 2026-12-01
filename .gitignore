@@ -3,6 +3,9 @@
 
 # Build artifacts
 3DS Files/build/
+ygo3ds/build/
+ygo3ds/meta/banner.bnr
+ygo3ds/meta/icon.icn
 *.3dsx
 *.cia
 *.elf
