@@ -28,8 +28,9 @@ void rt_frame_end(void)
                         "path2_qw path3_qw\n");
         }
         if (index_f)
-            fprintf(index_f, "%u %u %u %u %u %u\n", rt.vsync_count - 1,
-                    rt.frame_steps, rt.flips, q[1], q[2], q[3]);
+            fprintf(index_f, "%u %u %u %u %u %u\n",
+                    (unsigned)(rt.vsync_count - 1), (unsigned)rt.frame_steps,
+                    (unsigned)rt.flips, q[1], q[2], q[3]);
     }
     last_flips = rt.flips;
     if (rt.on_frame)
