@@ -170,6 +170,14 @@ typedef struct Rt {
     uint64_t prof_vu, prof_gs, prof_gs_in_vu;
     uint64_t prof_snd;              /* the SPU2 mixer (sound.c) */
     int      prof_in_vu;
+
+    /* threaded GS side (Ps2rtConfig.gs_thread, NULL: serial). prof_vu,
+     * prof_gs and prof_gs_in_vu are then the GS thread's (VU0 programs
+     * count as EE time); prof_wait is the EE thread's time blocked on it,
+     * gs_syncs the waits for it to finish everything queued */
+    const struct Ps2rtThreadOps *gs_thread;
+    uint64_t prof_wait;
+    uint32_t gs_syncs;
 } Rt;
 
 extern Rt rt;
@@ -250,6 +258,8 @@ void rt_gs_priv_write(uint32_t off, uint64_t v);
 void rt_gs_vsync(void);
 void rt_gs_frame_stats(unsigned out[4]);
 void rt_vu1_start(uint32_t addr);
+uint64_t rt_gs_priv_read(uint32_t off);
+void rt_gsvu_sync(void);            /* threaded: wait for the GS side */
 
 /* sif.c / iop servers */
 void rt_sif_init(void);

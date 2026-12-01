@@ -6,6 +6,19 @@
 
 #include <stdint.h>
 
+/* host threads for the GS side (Ps2rtConfig.gs_thread), from the platform */
+typedef struct Ps2rtThreadOps {
+    /* run fn(arg) on a second host thread (on its own core, with the same
+     * FPU mode as the caller's); 0 on success */
+    int   (*start)(void (*fn)(void *arg), void *arg);
+    void  (*join)(void);
+    /* auto-reset events: a signal with nobody waiting is kept for the
+     * next wait */
+    void *(*event_new)(void);
+    void  (*event_signal)(void *ev);
+    void  (*event_wait)(void *ev);
+} Ps2rtThreadOps;
+
 typedef struct Ps2rtConfig {
     const char *disc_dir;       /* the extracted disc (SLUS_209.40 ...) */
     const char *elf_path;       /* default: disc_dir/SLUS_209.40 */
@@ -27,11 +40,24 @@ typedef struct Ps2rtConfig {
     /* a monotonic host clock (any unit), or NULL: with it the runtime adds
      * up the host time of VU programs and GS work (rt.prof_*) */
     uint64_t  (*clock)(void);
+    /* NULL: everything on the calling thread (serial, the default). Else
+     * VIF1, VU1, the GIF and the GS model run on a second thread fed
+     * through a queue; the EE waits for it only where it could see the
+     * difference (gsvu.c, docs/ygo/threads.md) */
+    const Ps2rtThreadOps *gs_thread;
 } Ps2rtConfig;
 
 /* "syscalls,rpc,dma,gs,irq,thread,hw,file,all" -> trace bits */
 unsigned ps2rt_parse_trace(const char *s);
 /* boot the ELF and run; returns the exit code */
 int ps2rt_run(const Ps2rtConfig *cfg);
+
+/* the GS side from the platform (in on_frame, say); in serial mode both
+ * act at once. ps2rt_gs_sync waits until the GS side has done all the work
+ * queued so far (before the platform reads the GS model); ps2rt_gs_call
+ * runs fn(a copy of data) on the GS side after that work (the present,
+ * which belongs to the thread that draws) */
+void ps2rt_gs_sync(void);
+void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len);
 
 #endif

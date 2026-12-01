@@ -69,7 +69,7 @@ recomp:
 # the generated sources are known only after the generators ran
 $(BIN): $(GEN_STAMP) $(VU_STAMP) $(RT_OBJ)
 	$(MAKE) gen-objs
-	$(CC) -o $@ $(RT_OBJ) $(GEN_OBJ) $(VU_OBJ) -lm
+	$(CC) -o $@ $(RT_OBJ) $(GEN_OBJ) $(VU_OBJ) -lm -lpthread
 
 gen-objs: $(GEN_OBJ) $(VU_OBJ)
 

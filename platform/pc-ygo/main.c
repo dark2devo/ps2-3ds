@@ -5,7 +5,7 @@
  *          [--input SCRIPT] [--trace syscalls,rpc,dma,gs,irq,thread,hw,file]
  *          [--dump-dir DIR] [--probe HEXADDR,...|all[@VSYNC]]
  *          [--savedir DIR] [--memcard DIR|none] [--wav FILE]
- *          [--profile N]
+ *          [--profile N] [--threads 1|2]
  *
  * --profile N: every N vsyncs, host milliseconds per vsync split into EE
  * code (with the rest of the runtime), VU programs, GS work and the SPU2
@@ -18,8 +18,14 @@
  * --wav FILE: the mixed sound (48 kHz stereo s16, one field of frames per
  * vblank in virtual time) as a WAV file; the header is kept valid after
  * every field, so a run that stops early still leaves a playable file.
+ *
+ * --threads 2: VIF1, VU1, the GIF and the GS model on a second (POSIX)
+ * thread, as on the 3DS (ps2rt/gsvu.c, docs/ygo/threads.md), to check that
+ * the threaded mode gives the serial mode's frames and to look for races.
+ * The default, --threads 1, is serial and deterministic.
  */
 #include <fenv.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +45,7 @@ static void on_frame(uint32_t vsync, void *user)
     static uint64_t last_hash;
     const char *dir = (const char *)user;
     int w = 0, h = 0;
+    ps2rt_gs_sync();
     if (!gs_readback_display(rgba, &w, &h))
         return;
     uint64_t hash = 1469598103934665603ull;
@@ -86,10 +93,76 @@ static void wav_sink(const int16_t *lr, uint32_t frames, void *user)
     wav_header(wav_f, wav_frames);
 }
 
+/* ---- --threads 2 ----------------------------------------------------------- */
+
+typedef struct PcEvent {
+    pthread_mutex_t m;
+    pthread_cond_t  c;
+    int             set;
+} PcEvent;
+
+static pthread_t gs_th;
+static void (*gs_fn)(void *arg);
+static void *gs_arg;
+
+static void *gs_entry(void *unused)
+{
+    (void)unused;
+    fesetround(FE_TOWARDZERO);
+    gs_fn(gs_arg);
+    return NULL;
+}
+
+static int th_start(void (*fn)(void *arg), void *arg)
+{
+    gs_fn = fn;
+    gs_arg = arg;
+    return pthread_create(&gs_th, NULL, gs_entry, NULL);
+}
+
+static void th_join(void)
+{
+    pthread_join(gs_th, NULL);
+}
+
+static void *ev_new(void)
+{
+    PcEvent *e = (PcEvent *)calloc(1, sizeof *e);
+    if (e) {
+        pthread_mutex_init(&e->m, NULL);
+        pthread_cond_init(&e->c, NULL);
+    }
+    return e;
+}
+
+static void ev_signal(void *p)
+{
+    PcEvent *e = (PcEvent *)p;
+    pthread_mutex_lock(&e->m);
+    e->set = 1;
+    pthread_cond_signal(&e->c);
+    pthread_mutex_unlock(&e->m);
+}
+
+static void ev_wait(void *p)
+{
+    PcEvent *e = (PcEvent *)p;
+    pthread_mutex_lock(&e->m);
+    while (!e->set)
+        pthread_cond_wait(&e->c, &e->m);
+    e->set = 0;
+    pthread_mutex_unlock(&e->m);
+}
+
+static const Ps2rtThreadOps pc_threads = {
+    th_start, th_join, ev_new, ev_signal, ev_wait
+};
+
 /* ---- --profile ----------------------------------------------------------- */
 
 static uint32_t prof_every;
-static struct { uint64_t t, vu, gs, gsvu, snd; uint32_t vsync, steps; } prof_last;
+static struct { uint64_t t, vu, gs, gsvu, snd, wait; uint32_t vsync, steps; }
+    prof_last;
 
 static uint64_t clock_ns(void)
 {
@@ -109,17 +182,33 @@ static void prof_report(void)
     double vu = (double)(rt.prof_vu - prof_last.vu) - gsvu;
     double gs = (double)(rt.prof_gs - prof_last.gs);
     double snd = (double)(rt.prof_snd - prof_last.snd);
-    double ee = wall - vu - gs - snd;
     double k = 1e-6 / n;
-    printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync = EE %.3f + "
-           "VU %.3f + GS %.3f + SND %.3f\n", (unsigned)prof_last.vsync,
-           (unsigned)rt.vsync_count, (unsigned)(rt.frame_steps - prof_last.steps),
-           wall * k, ee * k, vu * k, gs * k, snd * k);
+    if (rt.gs_thread) {
+        /* EE thread: EE code and runtime, sound, waits for the GS side;
+         * GS thread: VU1 and GS work, idle otherwise */
+        double wait = (double)(rt.prof_wait - prof_last.wait);
+        double ee = wall - wait - snd;
+        printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync; EE "
+               "thread: EE %.3f + SND %.3f + wait %.3f; GS thread: VU %.3f + "
+               "GS %.3f + idle %.3f\n", (unsigned)prof_last.vsync,
+               (unsigned)rt.vsync_count,
+               (unsigned)(rt.frame_steps - prof_last.steps), wall * k,
+               ee * k, snd * k, wait * k, vu * k, gs * k,
+               (wall - vu - gs) * k);
+    } else {
+        double ee = wall - vu - gs - snd;
+        printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync = EE "
+               "%.3f + VU %.3f + GS %.3f + SND %.3f\n",
+               (unsigned)prof_last.vsync, (unsigned)rt.vsync_count,
+               (unsigned)(rt.frame_steps - prof_last.steps), wall * k,
+               ee * k, vu * k, gs * k, snd * k);
+    }
     prof_last.t = now;
     prof_last.vu = rt.prof_vu;
     prof_last.gs = rt.prof_gs;
     prof_last.gsvu = rt.prof_gs_in_vu;
     prof_last.snd = rt.prof_snd;
+    prof_last.wait = rt.prof_wait;
     prof_last.vsync = rt.vsync_count;
     prof_last.steps = rt.frame_steps;
 }
@@ -185,6 +274,7 @@ static void usage(void)
             "              [--input SCRIPT] [--trace LIST] [--dump-dir DIR]\n"
             "              [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR]\n"
             "              [--memcard DIR|none] [--wav FILE] [--profile N]\n"
+            "              [--threads 1|2]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
     exit(64);
 }
@@ -213,6 +303,12 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--memcard") && v) memcard = argv[++i];
         else if (!strcmp(a, "--profile") && v)
             prof_every = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(a, "--threads") && v) {
+            int n = atoi(argv[++i]);
+            if (n != 1 && n != 2)
+                usage();
+            cfg.gs_thread = n == 2 ? &pc_threads : NULL;
+        }
         else if (!strcmp(a, "--wav") && v) {
             wav_f = fopen(argv[++i], "wb");
             if (!wav_f) {

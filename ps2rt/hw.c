@@ -200,7 +200,7 @@ static const char *gs_name(uint32_t off)
 uint64_t rt_gs_read(uint32_t addr)
 {
     uint32_t off = addr & 0x1ff0;
-    uint64_t v = gs_read_priv(off);
+    uint64_t v = rt_gs_priv_read(off);
     if (off == 0x1000)
         v = (v & 0x3fffu) | 0x4000u | (0x1bu << 16) | (0x55u << 24);
     return v;
@@ -213,7 +213,7 @@ void rt_gs_write(uint32_t addr, uint64_t v)
              (unsigned long long)v);
     if (off < 0x1000) {
         int i = (off >> 4) & 15;
-        if ((i == 7 || i == 9) && gs_read_priv(off) != v) {
+        if ((i == 7 || i == 9) && rt_gs_priv_read(off) != v) {
             rt.flips++;
             rt_trace(RT_T_GS, "flip %u: %s = %016llx (vsync %u)\n", rt.flips,
                      gs_name(off), (unsigned long long)v, rt.vsync_count);
