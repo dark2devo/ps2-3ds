@@ -85,7 +85,10 @@ static void advance(void)
         uint64_t n = target - mixed;
         if (n > OUT_CAP - outn)
             n = OUT_CAP - outn;
+        uint64_t t0 = rt.clock ? rt.clock() : 0;
         spu2_mix(spu, outbuf + 2 * outn, (uint32_t)n);
+        if (rt.clock)
+            rt.prof_snd += rt.clock() - t0;
         outn += (uint32_t)n;
         mixed += n;
         if (outn == OUT_CAP)

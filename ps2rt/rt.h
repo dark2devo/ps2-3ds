@@ -168,6 +168,7 @@ typedef struct Rt {
      * XGKICK), and the part of the GS work done inside VU programs */
     uint64_t (*clock)(void);
     uint64_t prof_vu, prof_gs, prof_gs_in_vu;
+    uint64_t prof_snd;              /* the SPU2 mixer (sound.c) */
     int      prof_in_vu;
 } Rt;
 

@@ -13,6 +13,13 @@
  * An input script (ps2rt/pad.c format) in sdmc:/ygocmc_input.txt is
  * played on top, for unattended runs.
  *
+ * Sound: ps2rt's SPU2 mixer hands over each field's 800/801 stereo frames
+ * at 48 kHz (sound_out.h); they are copied into a ring of ndsp wave
+ * buffers, one per field, queued at most SND_BUFS fields ahead (a field is
+ * dropped when the ring is full). Without the DSP firmware
+ * (sdmc:/3ds/dspfirm.cdc) the game runs silent. At a few percent of real
+ * speed the result is short bursts, not music.
+ *
  * Memory card: slot 1 is the directory sdmc:/ygocmc_save/mc0 (ps2rt/
  * memcard.c through rt_fs, created when missing; an empty card makes the
  * game offer to create its system save data -- A answers yes).
@@ -33,6 +40,7 @@
 #include "gs.h"
 #include "ps2rt.h"
 #include "rt.h"
+#include "sound_out.h"
 #include "ygo_game.h"
 
 #define INPUT_SCRIPT "sdmc:/ygocmc_input.txt"
@@ -63,11 +71,87 @@ static unsigned s_presents;
 
 /* the once-a-second report */
 typedef struct Snap {
-    uint64_t tick, vu, gs, gs_in_vu, readback, present;
+    uint64_t tick, vu, gs, gs_in_vu, readback, present, snd;
     uint32_t vsync, steps, flips;
     unsigned presents;
 } Snap;
 static Snap s_prev, s_first;
+
+/* ---- sound ------------------------------------------------------------ */
+
+#define SND_BUFS   4
+#define SND_FRAMES 801                  /* the most frames of one field */
+
+static ndspWaveBuf s_wave[SND_BUFS];
+static int16_t *s_pcm;                  /* linear memory, SND_BUFS fields */
+static int s_snd_on, s_snd_next;
+static uint64_t s_t_sink;
+static unsigned s_snd_drops;
+
+static void snd_sink(const int16_t *lr, uint32_t frames, void *user)
+{
+    (void)user;
+    uint64_t t0 = svcGetSystemTick();
+    while (frames) {
+        uint32_t n = frames > SND_FRAMES ? SND_FRAMES : frames;
+        ndspWaveBuf *w = &s_wave[s_snd_next];
+        if (w->status == NDSP_WBUF_QUEUED || w->status == NDSP_WBUF_PLAYING) {
+            s_snd_drops++;
+            break;
+        }
+        int16_t *dst = s_pcm + (size_t)s_snd_next * SND_FRAMES * 2;
+        memcpy(dst, lr, n * 4);
+        DSP_FlushDataCache(dst, n * 4);
+        w->data_pcm16 = dst;
+        w->nsamples = n;
+        ndspChnWaveBufAdd(0, w);
+        s_snd_next = (s_snd_next + 1) % SND_BUFS;
+        lr += 2 * n;
+        frames -= n;
+    }
+    s_t_sink += svcGetSystemTick() - t0;
+}
+
+static void snd_init(void)
+{
+    if (R_FAILED(ndspInit())) {
+        printf("sound: ndspInit failed (no sdmc:/3ds/dspfirm.cdc?), "
+               "running silent\n");
+        return;
+    }
+    s_pcm = (int16_t *)linearAlloc(SND_BUFS * SND_FRAMES * 4);
+    if (!s_pcm) {
+        printf("sound: no linear memory, running silent\n");
+        ndspExit();
+        return;
+    }
+    float mix[12] = { 1.0f, 1.0f };
+    ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+    ndspChnReset(0);
+    ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
+    ndspChnSetRate(0, (float)SND_OUT_RATE);
+    ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
+    ndspChnSetMix(0, mix);
+    memset(s_wave, 0, sizeof s_wave);
+    for (int i = 0; i < SND_BUFS; i++)
+        s_wave[i].status = NDSP_WBUF_DONE;
+    snd_out_set_sink(snd_sink, NULL);
+    s_snd_on = 1;
+    printf("sound: ndsp, %d Hz stereo, %d fields queued at most\n",
+           SND_OUT_RATE, SND_BUFS);
+}
+
+static void snd_exit(void)
+{
+    if (!s_snd_on)
+        return;
+    snd_out_set_sink(NULL, NULL);
+    ndspChnReset(0);
+    ndspExit();
+    linearFree(s_pcm);
+    s_snd_on = 0;
+    printf("sound: %u fields dropped (ring full)\n", s_snd_drops);
+}
 
 static uint64_t clock_ticks(void)
 {
@@ -198,6 +282,7 @@ static void snap(Snap *s)
     s->gs_in_vu = rt.prof_gs_in_vu;
     s->readback = s_t_readback;
     s->present = s_t_present;
+    s->snd = rt.prof_snd + s_t_sink;
     s->vsync = rt.vsync_count;
     s->steps = rt.frame_steps;
     s->flips = rt.flips;
@@ -216,21 +301,25 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
     double gs = (double)(b->gs - a->gs);
     double rb = (double)(b->readback - a->readback);
     double pr = (double)(b->present - a->present);
-    double ee = wall - vu - gs - rb - pr;
+    double snd = (double)(b->snd - a->snd);
+    double ee = wall - vu - gs - rb - pr - snd;
     double vps = (double)(b->vsync - a->vsync) / sec;
     printf("speed %s: %.2f s wall, vsyncs %u (%.2f/s, %.1f%% of 59.94), "
            "frame steps %u, flips %u, presents %u; time EE+runtime %.1f%% "
-           "VU %.1f%% GS %.1f%% readback %.1f%% present %.1f%%\n", what,
+           "VU %.1f%% GS %.1f%% readback %.1f%% present %.1f%% sound %.1f%%\n",
+           what,
            sec, (unsigned)(b->vsync - a->vsync), vps, vps * 100.0 / 59.94,
            (unsigned)(b->steps - a->steps), (unsigned)(b->flips - a->flips),
            b->presents - a->presents, ee * 100 / wall, vu * 100 / wall,
-           gs * 100 / wall, rb * 100 / wall, pr * 100 / wall);
+           gs * 100 / wall, rb * 100 / wall, pr * 100 / wall,
+           snd * 100 / wall);
     fflush(stdout);
     fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row, what,
             vps, vps * 100.0 / 59.94);
     fprintf(stderr, "\x1b[%d;1H\x1b[2K EE %2.0f VU %2.0f GS %2.0f RB %2.0f "
-            "PR %2.0f %%", row + 1, ee * 100 / wall, vu * 100 / wall,
-            gs * 100 / wall, rb * 100 / wall, pr * 100 / wall);
+            "PR %2.0f SND %2.0f %%", row + 1, ee * 100 / wall,
+            vu * 100 / wall, gs * 100 / wall, rb * 100 / wall,
+            pr * 100 / wall, snd * 100 / wall);
 }
 
 /* ---- each vblank ------------------------------------------------------- */
@@ -325,6 +414,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         printf("input script: %s\n", INPUT_SCRIPT);
     }
     set_fpscr();
+    snd_init();
     ygo_game_report_memory("before boot");
     printf("clock: %u ticks/s\n", (unsigned)TICKS_PER_SEC);
     snap(&s_prev);
@@ -333,6 +423,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     atexit(at_exit);
     int rc = ps2rt_run(&cfg);
     s_running = 0;
+    snd_exit();
     Snap end;
     snap(&end);
     report(&s_first, &end, "run", 10);
