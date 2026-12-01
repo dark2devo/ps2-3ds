@@ -7,7 +7,7 @@
 
 Writes into DIR (never commit it: it is derived from the game binary):
   recomp_funcs.h        prototypes of every f_XXXXXXXX
-  recomp_NNN.c          the functions, about --per-file instructions a file
+  recomp_NNN.c          the functions, about --per-file (10000) instructions a file
   recomp_dispatch.c     the sorted address table, ee_lookup_func and
                         ee_call_indirect
   functions.csv         address, confidence, size, calls, flags per function
@@ -78,7 +78,7 @@ def histogram(prog, cov):
     return h, sample
 
 
-def generate(prog, an, outdir, per_file=20000, comments=True, src_name="",
+def generate(prog, an, outdir, per_file=10000, comments=True, src_name="",
              log=print):
     os.makedirs(outdir, exist_ok=True)
     funcs = an.funcs
@@ -237,8 +237,8 @@ def main(argv=None):
     ap.add_argument("elf", nargs="?", default=None)
     ap.add_argument("-o", "--out", default=os.path.join(REPO, "build-ygo",
                                                         "recomp"))
-    ap.add_argument("--per-file", type=int, default=20000,
-                    help="instructions per generated .c file (default 20000)")
+    ap.add_argument("--per-file", type=int, default=10000,
+                    help="instructions per generated .c file (default 10000)")
     ap.add_argument("--no-comments", action="store_true",
                     help="leave out the per-instruction disassembly comments")
     ap.add_argument("--entries", help="file of extra function entries (hex)")

@@ -353,6 +353,13 @@ runs yet. What exists:
   `tools/ygo_make_banner.py` makes them from the disc's files into
   `ygo3ds/meta/ygo`, which is not committed. Without the disc the CIA
   gets plain placeholders.
+- `ps2recomp/` -- a static recompiler from the game's EE executable
+  (`SLUS_209.40`, R5900) to C: `python3 -I ps2recomp/ps2recomp.py` writes
+  the C for all 12 005 functions it finds (99.8% of the code) to
+  `build-ygo/recomp/`, which is never committed (it is derived from the
+  game), and `ps2recomp/compile_check.py` builds it with gcc and devkitARM.
+  The runtime that will host it is not written yet. Design, coverage and
+  tests: [docs/ygo/recomp.md](docs/ygo/recomp.md).
 - `tools/ygo_make_card.py` -- copies the disc's files to `<card>/YGOCMC/`.
 - `tools/build_ygo_cia.sh` -- builds the .3dsx and the CIA.
 - `tools/ygo_elf_scan.py` -- surveys the ELF for the HLE runtime a static
