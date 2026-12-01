@@ -5,6 +5,11 @@
  *          [--input SCRIPT] [--trace syscalls,rpc,dma,gs,irq,thread,hw,file]
  *          [--dump-dir DIR] [--probe HEXADDR,...|all[@VSYNC]]
  *          [--savedir DIR] [--memcard DIR|none] [--wav FILE]
+ *          [--profile N]
+ *
+ * --profile N: every N vsyncs, host milliseconds per vsync split into EE
+ * code (with the rest of the runtime), VU programs, GS work and the SPU2
+ * mixer (CLOCK_MONOTONIC, rt.prof_*; the 3DS host prints the same split).
  *
  * The memory card in slot 1 is the host directory --memcard, by default
  * <savedir>/mc0 (savedir default: "save" in the current directory);
@@ -19,7 +24,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include "ps2rt.h"
+#include "rt.h"
 #include "sound_out.h"
 #include "gs.h"
 #include "../../gs/tools/png_write.h"
@@ -78,13 +85,59 @@ static void wav_sink(const int16_t *lr, uint32_t frames, void *user)
     wav_header(wav_f, wav_frames);
 }
 
+/* ---- --profile ----------------------------------------------------------- */
+
+static uint32_t prof_every;
+static struct { uint64_t t, vu, gs, gsvu, snd; uint32_t vsync, steps; } prof_last;
+
+static uint64_t clock_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void prof_report(void)
+{
+    uint64_t now = clock_ns();
+    uint32_t n = rt.vsync_count - prof_last.vsync;
+    if (!n)
+        return;
+    double wall = (double)(now - prof_last.t);
+    double gsvu = (double)(rt.prof_gs_in_vu - prof_last.gsvu);
+    double vu = (double)(rt.prof_vu - prof_last.vu) - gsvu;
+    double gs = (double)(rt.prof_gs - prof_last.gs);
+    double snd = (double)(rt.prof_snd - prof_last.snd);
+    double ee = wall - vu - gs - snd;
+    double k = 1e-6 / n;
+    printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync = EE %.3f + "
+           "VU %.3f + GS %.3f + SND %.3f\n", (unsigned)prof_last.vsync,
+           (unsigned)rt.vsync_count, (unsigned)(rt.frame_steps - prof_last.steps),
+           wall * k, ee * k, vu * k, gs * k, snd * k);
+    prof_last.t = now;
+    prof_last.vu = rt.prof_vu;
+    prof_last.gs = rt.prof_gs;
+    prof_last.gsvu = rt.prof_gs_in_vu;
+    prof_last.snd = rt.prof_snd;
+    prof_last.vsync = rt.vsync_count;
+    prof_last.steps = rt.frame_steps;
+}
+
+static void on_frame_prof(uint32_t vsync, void *user)
+{
+    if (user)
+        on_frame(vsync, user);
+    if (rt.vsync_count - prof_last.vsync >= prof_every)
+        prof_report();
+}
+
 static void usage(void)
 {
     fprintf(stderr,
             "usage: ygo_pc --disc DIR [--elf FILE] [--frames N] [--vsyncs N]\n"
             "              [--input SCRIPT] [--trace LIST] [--dump-dir DIR]\n"
             "              [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR]\n"
-            "              [--memcard DIR|none] [--wav FILE]\n"
+            "              [--memcard DIR|none] [--wav FILE] [--profile N]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
     exit(64);
 }
@@ -111,6 +164,8 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--probe") && v) cfg.probe = argv[++i];
         else if (!strcmp(a, "--savedir") && v) savedir = argv[++i];
         else if (!strcmp(a, "--memcard") && v) memcard = argv[++i];
+        else if (!strcmp(a, "--profile") && v)
+            prof_every = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "--wav") && v) {
             wav_f = fopen(argv[++i], "wb");
             if (!wav_f) {
@@ -135,9 +190,16 @@ int main(int argc, char **argv)
         cfg.on_frame = on_frame;
         cfg.on_frame_user = (void *)cfg.dump_dir;
     }
+    if (prof_every) {
+        cfg.clock = clock_ns;
+        cfg.on_frame = on_frame_prof;
+        prof_last.t = clock_ns();
+    }
     /* the EE FPU chops: round toward zero for all host float code */
     fesetround(FE_TOWARDZERO);
     int rc = ps2rt_run(&cfg);
+    if (prof_every)
+        prof_report();
     if (wav_f)
         fclose(wav_f);
     return rc;
