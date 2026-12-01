@@ -59,6 +59,9 @@ static uint16_t buttons_now(void)
     return b;
 }
 
+/* right x, right y, left x, left y */
+static uint8_t sticks_now[4] = { 0x80, 0x80, 0x80, 0x80 };
+
 static void fill_frame(uint32_t a, uint16_t buttons)
 {
     uint8_t d[32];
@@ -68,7 +71,7 @@ static void fill_frame(uint32_t a, uint16_t buttons)
     uint16_t act = (uint16_t)~buttons;
     d[2] = (uint8_t)act;
     d[3] = (uint8_t)(act >> 8);
-    d[4] = d[5] = d[6] = d[7] = 0x80;  /* sticks centred */
+    memcpy(d + 4, sticks_now, 4);   /* sticks (0x80 centred) */
     rt_wrmem(a, d, 32);
     uint8_t *p = rt_ptr(a, 128);
     if (!p)
@@ -94,6 +97,11 @@ void rt_pad_vblank(void)
 {
     frame_no++;
     uint16_t b = buttons_now();
+    if (rt.pad_read) {
+        uint16_t live = 0;
+        rt.pad_read(&live, sticks_now, rt.pad_user);
+        b |= live;
+    }
     for (int i = 0; i < npads; i++) {
         fill_frame(pads[i].area, b);
         fill_frame(pads[i].area + 128, b);

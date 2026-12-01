@@ -46,6 +46,23 @@ static Vif vif[2];
 
 /* ---- GS --------------------------------------------------------------------- */
 
+/* host time of GS work (rt.prof_gs, and rt.prof_gs_in_vu inside VU
+ * programs); no clock -> nothing measured */
+static uint64_t prof_t0(void)
+{
+    return rt.clock ? rt.clock() : 0;
+}
+
+static void prof_gs_add(uint64_t t0)
+{
+    if (rt.clock) {
+        uint64_t d = rt.clock() - t0;
+        rt.prof_gs += d;
+        if (rt.prof_in_vu)
+            rt.prof_gs_in_vu += d;
+    }
+}
+
 static void gs_irq(void *user, uint32_t bits)
 {
     (void)user;
@@ -60,7 +77,9 @@ void rt_gif(int path, const uint8_t *p, uint32_t nqw)
     gif_qw[path & 3] += nqw;
     if (dump_f)
         gsdump_gif(dump_f, path, p, nqw);
+    uint64_t t0 = prof_t0();
     gs_gif_transfer(path, (const gs_u128 *)(const void *)p, nqw);
+    prof_gs_add(t0);
 }
 
 void rt_gs_priv_write(uint32_t off, uint64_t v)
@@ -73,8 +92,10 @@ void rt_gs_priv_write(uint32_t off, uint64_t v)
 void vu_xgkick(VUState *vu, uint16_t addr)
 {
     size_t start = addr & 0x3ffu;
+    uint64_t t0 = prof_t0();
     size_t n = gs_gif_kick(1, (const gs_u128 *)(const void *)vu->mem.b,
                            1024, start);
+    prof_gs_add(t0);
     gif_qw[1] += (unsigned)n;
     if (dump_f) {
         /* the packet as sent, unwrapped from the ring */
@@ -114,7 +135,12 @@ static void vu_run(int unit, uint32_t addr)
         vu->itop = v->itops;
     }
     vu->budget = VU_BUDGET;
+    uint64_t t0 = prof_t0();
+    rt.prof_in_vu++;
     int why = vu_exec(vu, addr);
+    rt.prof_in_vu--;
+    if (rt.clock)
+        rt.prof_vu += rt.clock() - t0;
     vu_runs++;
     rt_trace(RT_T_DMA, "VU%d exec %04x -> %d tpc %04x\n", unit, addr, why,
              vu->tpc);

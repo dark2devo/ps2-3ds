@@ -158,6 +158,17 @@ typedef struct Rt {
     /* per-frame callback (the platform writes images) */
     void   (*on_frame)(uint32_t vsync, void *user);
     void    *on_frame_user;
+
+    /* live pad input (Ps2rtConfig.pad_read) */
+    void   (*pad_read)(uint16_t *buttons, uint8_t sticks[4], void *user);
+    void    *pad_user;
+
+    /* host time split, with Ps2rtConfig.clock (else all zero): VU programs
+     * (including the GS work of their XGKICKs), all GS work (GIF paths,
+     * XGKICK), and the part of the GS work done inside VU programs */
+    uint64_t (*clock)(void);
+    uint64_t prof_vu, prof_gs, prof_gs_in_vu;
+    int      prof_in_vu;
 } Rt;
 
 extern Rt rt;

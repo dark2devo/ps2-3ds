@@ -212,6 +212,9 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.iop_ram = (uint8_t *)calloc(1, RT_IOP_RAM_SIZE);
     rt.on_frame = cfg->on_frame;
     rt.on_frame_user = cfg->on_frame_user;
+    rt.pad_read = cfg->pad_read;
+    rt.pad_user = cfg->pad_user;
+    rt.clock = cfg->clock;
     if (!rt.ram || !rt.spr || !rt.iop_ram) {
         rt_log("out of memory\n");
         return 1;
