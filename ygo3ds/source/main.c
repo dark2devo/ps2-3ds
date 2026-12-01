@@ -4,7 +4,7 @@
 // (copied from the disc's root by tools/ygo_make_card.py) and logs each one
 // with its size to sdmc:/ygocmc_log.txt. With every file there it shows the
 // game's own title screen and main menu, decoded at run time from
-// D_SYS.BIN (ygo_ui.c), with the title music, D_AUDIO.BIN track 0
+// D_SYS.BIN (ygo_ui.c), with the title music, D_AUDIO.BIN track 24
 // (music.c). None of the menu's items runs yet. With files missing it
 // lists them and waits for START.
 
@@ -26,10 +26,10 @@
 #define YGO_VERSION "dev"
 #endif
 
-// The title music. Which track the game plays there is not known yet
-// (docs/ygo/formats.md); track 0, stored three times on the disc, is the
-// best guess.
-#define TITLE_TRACK 0
+// The title music: the boot script's first music opcode starts D_AUDIO.BIN
+// track 24 (docs/ygo/sound.md, "Title track"; read from the script, not yet
+// confirmed in a running game).
+#define TITLE_TRACK 24
 
 // The disc's root files the port will read. MOVIE/ and IRX/ are copied too,
 // but nothing checks them yet.

@@ -5,8 +5,8 @@ from the disc's own files.
     banner.png  256x128  the title logo (D_SYS.BIN entry 24, keyed), cut to
                          its lettering (the copyright line below is left
                          out) and fitted over a dark purple vignette
-    banner.wav  3 s      the start of D_AUDIO.BIN track 0's loop (the best
-                         title-music candidate, see docs/ygo/formats.md),
+    banner.wav  3 s      the start of D_AUDIO.BIN track 24, the title music
+                         (the boot script starts it; docs/ygo/sound.md),
                          stereo 16-bit 32000 Hz with a fade-out, as
                          bannertool takes it
     icon.png    48x48    the Millennium Puzzle's eye, the bottom-left
@@ -35,7 +35,7 @@ import ygo_tex  # noqa: E402
 
 LOGO_ENTRY = 24
 ICON_ENTRY = 31
-MUSIC_ENTRY = 0
+MUSIC_ENTRY = 24
 BANNER_W, BANNER_H = 256, 128
 ICON_SIZE = 48
 WAV_RATE = 32000
@@ -165,8 +165,7 @@ def make_icon(disc):
 def make_wav(disc, path):
     data = disc.read("D_AUDIO.BIN", MUSIC_ENTRY)
     chans = ygo_audio.decode(data)
-    start, _ = ygo_audio.loop_points(data)
-    start = start or 0
+    start = 0
     n_out = int(WAV_SECONDS * WAV_RATE)
     step = ygo_audio.RATE / WAV_RATE
     fade = int(FADE_SECONDS * WAV_RATE)

@@ -338,7 +338,7 @@ runs yet. What exists:
   them and waits for START. With them all there it shows the game's own
   title screen (the logo and a blinking "Push the START button") and main
   menu (New Game, Continue, Load, Campaign/Free Battle/Versus/Sound Mode,
-  Options), decoded at run time from `D_SYS.BIN`, with D_AUDIO.BIN track 0
+  Options), decoded at run time from `D_SYS.BIN`, with D_AUDIO.BIN track 24 (the title music)
   looping as the music (silent if `ndsp` cannot start, e.g. without
   `sdmc:/3ds/dspfirm.cdc`). START/A leaves the title, Up/Down and A/B work
   the menu, whose items are not ported yet; START+SELECT or HOME exits.
@@ -349,7 +349,7 @@ runs yet. What exists:
   `0004000009AE9A00`, so it installs beside the NFSHP2 port's
   (`000400000EC54E00`). Its HOME Menu banner is the game's title logo,
   its icon the Millennium Puzzle's eye from the game's memory-card icon,
-  and its banner sound three seconds of the game's music:
+  and its banner sound the first three seconds of the title music:
   `tools/ygo_make_banner.py` makes them from the disc's files into
   `ygo3ds/meta/ygo`, which is not committed. Without the disc the CIA
   gets plain placeholders.
