@@ -17,3 +17,4 @@
 0028c860  # sceCdSearchFile (inner, with mode)
 002b6c80  # the game's frame step: counted, then the original runs
 0028bb18  # _InitSys: find the kernel's syscall table (FindAddress loop)
+003bb040  # the PSS movie player loop: movies are skipped (no IPU model)

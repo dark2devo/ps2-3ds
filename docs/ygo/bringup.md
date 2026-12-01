@@ -54,6 +54,7 @@ its own exact rounding and is unaffected).
 | 2026-12-01 | **first frame step** `0x002b6c80` at vsync 68; GS interrupt handler `0x0024d270` flipping DISPFB1/2 |
 | 2026-12-01 | **main loop running**: 118 frame steps in 300 vsyncs (the game waits 2 fields a frame), 236 flips, 3 165 VU1 programs (none failed), 91 PATH1 qwords a frame through XGKICK into the GS model; the displayed picture is black so far |
 | 2026-12-01 | **first rendered image** at vsync 238: the memory-card check screen ("MEMORY CARD slots 1 and 2 / Checking memory card...", hieroglyph background), then "Unable to find a memory card" from vsync ~450 (MCSERV answers zeros = no card); D_MOJI/D_MESS/D_SYS read through sceCdRead; 64 407 VU programs in 1 800 vsyncs, none failed; 1.9 s wall for 30 s of game time |
+| 2026-12-01 | **title screen** (with `--input`: CROSS at vsync 500, UP at 600, CROSS at 650 = "Start the game anyway? Yes" without a memory card): Konami logo from vsync ~990, the opening movie skipped at vsync 1246, "Yu-Gi-Oh! Capsule Monster Coliseum / Push the START button" fading in from vsync 1295; 1 465 frame steps and 208 507 VU programs in 3 000 vsyncs, none failed |
 
 ## Blockers
 
@@ -72,17 +73,18 @@ its own exact rounding and is unaffected).
 | 2026-12-01 | sound init: WinkySoundDriver/libsdr answered zeros | | `ps2rt/sound.c`: status words per docs/ygo/sound.md section 7 (silent) |
 | 2026-12-01 | libmc init answered zeros | sceMcInit checks MCSERV >= 0x20a and MCMAN >= 0x20e in reply words 1, 2 | 0x20e for both |
 | 2026-12-01 | unresolved call to 0 from `0x0033c078` in Alchemy's loader thread | `igThread` stores the **return of StartThread** as the thread's id (`0x0018b7f4`) and finds the current thread by GetThreadId later; StartThread returned 0 | StartThread (and Delete/Terminate/Suspend/Resume) return the thread id |
+| 2026-12-01 | buttons from `--input` ignored | scePadInfoMode (`0x0028ebe8`) answers only when the pad area's currentTask (byte 114) is 1 and modeConfig (byte 100) differs from it, so Alchemy's pad state machine never left mode setup | both set in the refreshed pad areas |
+| 2026-12-01 | the opening movie never ends (`0x003bbc94` polls the CD stream) | PSS playback needs CDVDSTM streaming (N-command 9) and the IPU | the player loop `0x003bb040` replaced (hle): the movie counts as played; init (`0x003baec0`) and cleanup (`0x003bad20`) still run |
 
 ## Next blockers
 
-* The picture stays black: check what the first frames draw (the title
-  path starts with the movies; `MOVIE\MOV000.PSS` through CDVDSTM -- the
-  N-command 9 stream calls are answered with zeros, and the IPU is not
-  modelled). Skipping the movies at `0x003bb040`'s caller is the planned
-  first step (ee-runtime.md 8(b) 14).
-* Sound: WinkySoundDriver `0x80006500` and libsdr `0x80000701` answer
-  zeros; docs/ygo/sound.md section 7 lists the status words the game's
-  polling needs.
+* The title's "Push the START button" sits on a black box: a GS
+  blending/alpha detail to check against the gs.gsdump of that frame
+  (gs/tools/gsdump_render).
+* Movies: libmpeg/IPU + CDVDSTM streaming (or a native PSS decoder) to
+  play them instead of skipping.
+* Sound: `ps2rt/sound.c` answers the status words silently; the mixer of
+  docs/ygo/sound.md section 7 replaces it.
 * Memory card: MCSERV `0x80000400` answers zeros after init (GetInfo
   fno 1 included), so the game reports no card; past that screen needs
   pad input (`--input`) or a memory-card model.

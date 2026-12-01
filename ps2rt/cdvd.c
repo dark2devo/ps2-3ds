@@ -249,3 +249,16 @@ int rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
     rt_unimpl(sid ^ (fno << 12), "CDVD server %08x fno %x\n", sid, fno);
     return 0;
 }
+
+/* ---- movies -------------------------------------------------------------- */
+
+/* The PSS player 0x003bb040(player, ?, flags) runs a whole movie with its
+ * own vsync waits (libmpeg + IPU + CDVD streaming). No IPU model yet: the
+ * movie is skipped, as if it had played to the end; the caller's cleanup
+ * (0x003bad20) still runs. */
+void hle_003bb040(EECtx *ctx)
+{
+    rt_log("movie skipped (player %08x) at vsync %u\n", RT_ARG(ctx, 0),
+           rt.vsync_count);
+    rt_ret(ctx, 0);
+}
