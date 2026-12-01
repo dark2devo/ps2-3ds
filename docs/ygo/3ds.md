@@ -95,6 +95,18 @@ states, 4 MB + n x 512 KB of coroutine stacks, the SPU2 (2 MB) and the
 display buffer; the GS's 4 MB of VRAM is in .bss; the decoded-texture cache
 is capped at 8 MB. About 45 MB of the heap stays free.
 
+## Running it in Azahar (from WSL)
+
+    azahar.exe -i 'C:\...\YGO-CMC-3DS.cia'        # installs title 0004000009AE9A00
+    azahar.exe 'C:\...\content\XXXXXXXX.app'       # boots the installed content
+
+Copy the CIA (and the content .app) to the Windows side first. The disc's
+files go to `sdmc/YGOCMC/`; the log appears as `sdmc/ygocmc_log.txt`.
+A `timeout` on the WSL side does not stop azahar.exe: end it with
+`taskkill.exe /PID n /F`. Azahar's per-title settings
+(`config/custom/0004000009AE9A00.ini`) can raise `cpu_clock_percentage`
+to get further within a time limit; it changes every speed number.
+
 ## What runs (Azahar 2127.0.1, New 3DS mode)
 
 Screenshots: `/tmp/claude-1000/ygo-3ds/` (not committed).
