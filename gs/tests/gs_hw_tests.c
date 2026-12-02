@@ -1,6 +1,7 @@
 /* gs_hw_tests.c -- the hardware front end (gs_hw.c) against a mock back
  * end: state mapping, vertices, the texture cache, readback detection and
  * the display circuits. */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,6 +87,21 @@ static GSHwOutVertex *c_batch(const GSHwState *s, int nv, int ni, uint16_t **idx
     return bbuf;
 }
 static void c_done(int nv, int ni) { int i; (void)nv; for (i = 0; i < ni; i++) cap[1][ncap[1]++ & 255] = bbuf[bidx[i] - 3]; }
+
+/* equal but for s, t (S/Q by one division in the batched path: rounding) */
+static int same_verts(const GSHwOutVertex *a, const GSHwOutVertex *b, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        GSHwOutVertex x = a[i], y = b[i];
+        if (fabsf(x.s - y.s) > 1e-6f * (1.0f + fabsf(x.s)) ||
+            fabsf(x.t - y.t) > 1e-6f * (1.0f + fabsf(x.t)))
+            return 0;
+        x.s = y.s; x.t = y.t;
+        if (memcmp(&x, &y, sizeof x)) return 0;
+    }
+    return 1;
+}
 
 static void packed_run(int k, uint64_t prim, int flat)
 {
@@ -250,8 +266,7 @@ int main(void)
             for (flat = 0; flat < 2; flat++) {
                 packed_run(0, prims[pi], flat);
                 packed_run(1, prims[pi], flat);
-                CHECK(ncap[0] > 0 && ncap[0] == ncap[1] &&
-                      !memcmp(cap[0], cap[1], sizeof(GSHwOutVertex) * (size_t)ncap[0]),
+                CHECK(ncap[0] > 0 && ncap[0] == ncap[1] && same_verts(cap[0], cap[1], ncap[0]),
                       "PACKED batch = draw(): prim %d flat %d, %d / %d vertices",
                       (int)prims[pi], flat, ncap[0], ncap[1]);
             }

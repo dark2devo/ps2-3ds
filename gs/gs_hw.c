@@ -846,21 +846,40 @@ static void batch_close(void)
     }
 }
 
-/* the back end's vertex of a converted one (as gs_pica.c's be_draw) */
-static inline void out(GSHwOutVertex *o, const GSHwVertex *v)
-{
-    float w = 1.0f / v->q;
-    o->x = (v->x * X.kx + X.bx) * w;
-    o->y = (v->y * X.ky + X.by) * w;
-    o->z = v->z * X.kz * w;
-    o->w = w;
-    o->r = v->r; o->g = v->g; o->b = v->b; o->a = v->a;
-    o->f = v->f;
-    o->s = v->u * X.ku;
-    o->t = v->v * X.kv;
-}
-
 static float f32b(u32 bits) { float f; memcpy(&f, &bits, 4); return f; }
+
+/* conv() then out() in one step: the same x, y, z, w, colour and F; for
+ * STQ, s = S/Q and t = T/Q as S*(1/Q) (one division per vertex instead
+ * of three: out()'s u*ku gives the same up to rounding) */
+static inline void conv_out(GSHwOutVertex *o, const GSVertex *g, const GSVertex *col)
+{
+    float x = (float)(g->x - S_ofx) * (1.0f / 16.0f);
+    float y = (float)(g->y - S_ofy) * (1.0f / 16.0f);
+    float z = (float)(g->z > S_zmax ? S_zmax : g->z) * S_zscale;
+    float w;
+    if (!S.tme) {
+        w = 1.0f;
+        o->s = 0.0f;
+        o->t = 0.0f;
+    } else if (S_fst) {
+        w = 1.0f;
+        o->s = (float)g->u * (1.0f / 16.0f) * X.ku;
+        o->t = (float)g->v * (1.0f / 16.0f) * X.kv;
+    } else {
+        float sv = g->s, tv = g->t, q = g->q;
+        if (q < 0.0f) { sv = -sv; tv = -tv; q = -q; }
+        if (!(q > 1e-20f)) { q = 1.0f; }
+        w = 1.0f / q;
+        o->s = sv * w;
+        o->t = tv * w;
+    }
+    o->x = (x * X.kx + X.bx) * w;
+    o->y = (y * X.ky + X.by) * w;
+    o->z = z * X.kz * w;
+    o->w = w;
+    o->r = col->r; o->g = col->g; o->b = col->b; o->a = col->a;
+    o->f = S.fog ? g->f : 255;
+}
 
 /* loop j of a PACKED ST, RGBAQ, XYZ run as the register path's vertex()
  * would queue it (u, v from UV and F from FOG as they are: the run does
@@ -916,10 +935,8 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
         idx[nq] = -1;
         if (B_v && S_iip && B_nv < B_cv) {
             /* converted once, as it arrives */
-            GSHwVertex h;
             decode(&tmp, l, xyz);
-            conv(&h, &tmp, &tmp);
-            out(&B_v[B_nv], &h);
+            conv_out(&B_v[B_nv], &tmp, &tmp);
             idx[nq] = (int)(B_base + (u32)B_nv++);
         }
         if (++nq < 3) continue;
@@ -952,10 +969,8 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
             if (S_iip) {
                 for (k = 0; k < 3; k++) {
                     if (idx[k] < 0) {
-                        GSHwVertex h;
                         const GSVertex *g = qv(src[k], &tmp, q, xyz, vid0);
-                        conv(&h, g, g);
-                        out(&B_v[B_nv], &h);
+                        conv_out(&B_v[B_nv], g, g);
                         idx[k] = (int)(B_base + (u32)B_nv++);
                     }
                     B_i[B_ni++] = (u16)idx[k];
@@ -965,10 +980,8 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
                 GSVertex lg;
                 lastg = qv(src[2], &lg, q, xyz, vid0);
                 for (k = 0; k < 3; k++) {
-                    GSHwVertex h;
                     const GSVertex *g = k == 2 ? lastg : qv(src[k], &tmp, q, xyz, vid0);
-                    conv(&h, g, lastg);
-                    out(&B_v[B_nv], &h);
+                    conv_out(&B_v[B_nv], g, lastg);
                     B_i[B_ni++] = (u16)(B_base + (u32)B_nv++);
                 }
             }
