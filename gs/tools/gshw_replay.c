@@ -3,7 +3,11 @@
  * end alone and to check that a change to it is exact.
  *
  *   gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch]
- *               [--budget KB]
+ *               [--budget KB] [--tex-content]
+ *
+ * --tex-content: a texture is hashed as its contents wherever it is bound
+ * (not at creation, not by handle), so texture caches that bind the same
+ * pictures give the same hash however often they decode.
  *
  * The dump is decoded into memory first, so the timing (process CPU time,
  * the best of R replays) covers only gs_gif_transfer, the front end and
@@ -57,10 +61,28 @@ static uint64_t ntris, nstates, ndraws;
 
 static void *m_target(uint32_t fbp, uint32_t fbw, int psm) { hash(&fbp, 4); hash(&fbw, 4); hash(&psm, 4); return handle(); }
 static void *m_depth(uint32_t zbp, uint32_t fbw, int psm) { hash(&zbp, 4); hash(&fbw, 4); hash(&psm, 4); return handle(); }
+/* --tex-content: textures stand for their contents, not their handles,
+ * so two texture caches that bind the same pictures hash the same */
+static int tex_content;
+static uint64_t *tex_sum;
+static size_t tex_sum_n;
+static uint64_t sum64(const uint32_t *p, size_t n)
+{
+    uint64_t x = 1469598103934665603ull;
+    while (n--) { x ^= *p++; x *= 1099511628211ull; }
+    return x;
+}
+
 static void m_state(const GSHwState *s)
 {
-    if (!have_s || memcmp(last_s, s, sizeof last_s)) {
-        memcpy(last_s, s, sizeof last_s);
+    GSHwState c = *s;
+    if (tex_content) {
+        size_t k = (size_t)c.tex / 16;
+        uint64_t v = c.tex && k < tex_sum_n ? tex_sum[k] : 0;
+        memcpy(&c.tex, &v, sizeof c.tex < sizeof v ? sizeof c.tex : sizeof v);
+    }
+    if (!have_s || memcmp(last_s, &c, sizeof last_s)) {
+        memcpy(last_s, &c, sizeof last_s);
         have_s = 1;
         nstates++;
         hash(last_s, sizeof last_s);
@@ -95,10 +117,21 @@ static void m_draw(const GSHwState *s, const GSHwVertex *v, int n)
 }
 static void *m_tex(const uint32_t *rgba, int w, int h_)
 {
-    hash(rgba, (size_t)w * (size_t)h_ * 4);
-    return handle();
+    void *t;
+    if (!tex_content) {
+        hash(rgba, (size_t)w * (size_t)h_ * 4);
+        return handle();
+    }
+    t = handle();
+    if (handles >= tex_sum_n) {
+        tex_sum_n = handles * 2 + 1024;
+        tex_sum = (uint64_t *)realloc(tex_sum, tex_sum_n * sizeof *tex_sum);
+        if (!tex_sum) exit(1);
+    }
+    tex_sum[handles] = sum64(rgba, (size_t)w * (size_t)h_) ^ (uint64_t)w << 48 ^ (uint64_t)h_ << 32;
+    return t;
 }
-static void m_free(void *t) { hash(&t, sizeof t); }
+static void m_free(void *t) { if (!tex_content) hash(&t, sizeof t); }
 static int m_down(void *t, int x, int y, int w, int h_, uint32_t *rgba)
 {
     (void)t; (void)x; (void)y;
@@ -268,6 +301,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--fields") && i + 1 < argc) fields = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tags")) want_tags = 1;
+        else if (!strcmp(argv[i], "--tex-content")) tex_content = 1;
         else if (!strcmp(argv[i], "--budget") && i + 1 < argc)
             gs_hw_set_tex_budget((uint32_t)atoi(argv[++i]) << 10);   /* the 3DS: 6144 */
         else if (!strcmp(argv[i], "--no-batch")) mock.batch = NULL, mock.batch_done = NULL;
@@ -275,7 +309,7 @@ int main(int argc, char **argv)
         else in = NULL, i = argc;
     }
     if (!in) {
-        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB]\n");
+        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content]\n");
         return 2;
     }
     fp = fopen(in, "rb");

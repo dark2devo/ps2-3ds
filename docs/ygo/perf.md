@@ -411,23 +411,153 @@ build's in both modes; PC frames, `index.txt` and the `--wav` output
 byte-identical (title/menu 2 000 vsyncs, campaign 3 000), serial and
 `--threads 2`.
 
+## VIF1 on the main thread
+
+With threads=2 core 2 was the limit (VU1 74-75 %, the VIF1 parser and
+the queues 14 %, idle 10 %) while the main thread idled 30 %. The VIF1
+parser now runs on the main thread for VIF1 as well (`threads.md`): it
+parses each DMA chunk as it is handed over and queues finished work --
+an UNPACK's vectors with ROW/COL, STMOD and MASK applied and the lanes
+each writes (`R_UNP`), MPG pieces, VU1 starts with their TOP/ITOP, DIRECT
+data as GIF data. Core 2 only stores the vectors and runs VU1 (and walks
+and copies the XGKICK packets: the walk now skips a GIFtag's data in one
+step). MARK and the EE cycles per VU1 program come from that parser, as
+in serial mode, so the length-only scan is gone.
+
+Azahar, 100 % clock, `prof=1`, the user's save on the card (START at
+vsync 1500), title (1300-1500) / menu (1550-2000), vsync/s:
+
+| build | serial | threads=2 |
+|---|---|---|
+| before (0e90a0f) | 28.4 / 28.2 | 42.0 / 42.0 |
+| VIF1 on the main thread | 28.2 / 28.2 | **45.6 / 46.0** |
+
+| threads=2, menu | main: EE + runtime | sound | GS stage | present | other wait | idle | core 2: VU1 | VIF + other | idle |
+|---|---|---|---|---|---|---|---|---|---|
+| before | 32.4 | 9.3 | 25.1 | 1.2 | 1.8 | 30.3 | 75.3 | 14.5 | 10.2 |
+| after | 45.9 | 10.2 | 27.3 | 1.3 | 1.5 | 13.8 | 78.3 | 9.3 | 12.3 |
+
+The parser costs the main thread ~13 points, core 2 saves ~5 and the
+two are now about equally busy (86-88 %); neither is saturated, so what
+is left is the hand-off itself (core 2 waits for the next frame's data
+while the main thread finishes its own work). PC frames, `index.txt` and
+`--wav` byte-identical (title/menu 2000, campaign 3000, the Free Battle
+script to 3500; serial and `--threads 2`), Azahar screenshots at 1400
+and 1900 byte-identical in both modes.
+
+**gs_pica: only the state that changed.** `apply()` re-set scissor,
+depth, alpha test, blend and the texture at every state change (citro3d
+then re-emits all of it); it now keeps what it last applied and sets
+only the groups that differ. No measurable change at the title (few
+state changes), screenshots byte-identical.
+
+## Free Battle on the 3DS: the heavy screens
+
+With the user's save (`3ds.md`, "Importing a PS2 save") and
+`platform/pc-ygo/scripts/freebattle_psv.txt` as the input script, the
+first run stopped at vsync 3384 with a libctru panic: the loading screen
+after Load Data (NOW LOADING over the rotating hieroglyph rings, vsync
+~3330-4200) draws ~5 500 batches a game frame, and `need()` only ended
+the citro3d frame when the vertex arena filled, so the 1 MB GPU command
+buffer overflowed first (`svcBreak` in `GPUCMD_AddInternal`; PC
+0x015E7E50 / LR 0x015DF448 in that build). Now the frame also ends when
+less than 64 KB of the command buffer is left, and `__wrap_svcBreak`
+logs any libctru panic (reason, caller, command buffer fill, vsync)
+before it breaks. On the PC the same screen shows no growth: the draws
+rise as the screen builds up and then stay at the same count per frame.
+
+That screen ran at 1.5 vsync/s with the GS stage ~92 % of the main
+thread. `prof=2` (`3ds.md`) split it: the back end's texture creation
+~20 %, batches ~9 %, the rest the GS front end. Per game frame the game
+uploads ~1.5 MB of PSMT8/PSMT4 textures (PATH3) and draws ~120 000
+PATH1 qwords; on `gshw_replay` of its dump (`--budget 6144`) 98 % of the
+texture misses were contents decoded before, cycling through ~20 MB of
+RGBA8 -- so the cache, keyed by place and generation with a 6 MB budget,
+decoded and created ~16 MB of textures a frame. Fixes:
+
+* **Textures found again by content** (`gs_hw.c`): an entry is valid at
+  its place while no page there is newer than its stamp; indexed
+  textures keep a copy of their VRAM pages (8 MB in all), and on a miss
+  the pages are hashed (every 16th word) and compared, so the same
+  contents anywhere reuse the decoded GPU texture.
+* **Texture uploads by rows** (`gs_mem.c`): PSMCT32/PSMT8/PSMT4
+  host->local transfers store a row's run with the swizzle row looked up
+  once and the transfer state in locals (a byte store no longer forces
+  its fields to be reloaded), touching each page once per run.
+* **3DS texture budget 24 MB**, the linear heap 16 -> 40 MB (from the
+  ~40 MB libctru left unallocated; the normal heap is capped by its
+  address space and keeps its 96 MB).
+
+`gshw_replay`, fields 3330-3500 of that dump, desktop x86, budget 24 MB:
+9.7 -> 3.0 ms a field; 1 355 -> 24 MB of textures decoded.
+
+Azahar, 100 % clock, threads=2, `prof=1`, vsync/s (the GS stage's share
+of the main thread in brackets):
+
+| screen (vsyncs) | before | content cache, 24 MB | + uploads by rows |
+|---|---|---|---|
+| NOW LOADING (3340-3480) | 1.56 (92 %) | 3.21 (74 %) | 3.72 (70 %) |
+| NOW LOADING (3600-4100) | -- | 3.65 (76 %) | 4.16 (72 %) |
+| Select Area (4220-4400) | -- | 3.95 (66 %) | 4.49 (60 %) |
+| Area 1, opponent screens (4400-5100) | -- | 2.4-2.8 (75-79 %) | 3.1-3.4 (70-72 %) |
+| opponent's NOW LOADING (5400-6300) | -- | -- | 8.97 (51 %) |
+
+A 590 s run now gets to vsync 5 855 (the opponent's loading screen);
+the first one stopped at 3 384, the second (crash fixed) reached 3 526.
+With `prof=2` at the NOW LOADING screen the back end is ~21 % of the
+time (batches 16 %, their draw calls 3.5 %, textures 1 %): the rest of
+the GS stage is the front end, for ~120 000 PATH1 qwords (~38 000
+vertices) and 30-100 000 PATH3 qwords a frame on these screens (the duel
+arena: ~46 000 and 80-108 000).
+
+## Status (open bug: missing ground on the 3D screens)
+
+On Azahar the Free Battle 3D screens miss large ground geometry: the
+Select Area island's terrain (only the tower, buildings, trees and the
+waterfall show, over the purple sky) and the duel arena's stone floor
+and lion-head wall (sky and clouds show instead; vsync 6300-8400 with
+`cpu_clock_percentage=400`, the intro dialogue reached with CROSS). The
+PC runner draws them. Ruled out so far: the texture cache (a
+`gshw_replay --tex-content` of the Free Battle dump to vsync 6600 binds
+the same texture contents with the content cache as without), the
+`apply()` state diff (same screenshot with it off), fog (same screenshot
+with the fog stage off), texture creation failures and states without a
+texture (logged by `gs_pica.c`: none), the trees/tower class (128x128,
+fog) with depth and alpha tests off. On one Select Area frame the
+terrain is probably the 256x256 fogged class drawn as single triangles,
+one batch each (its fog F changes per triangle: ~1 400 draws a frame);
+vertex alpha 0x80, texture alpha 0x80, clip coordinates like the
+buildings'. Next: a 3DS build that turns the alpha test, then the depth
+test, off for that class only, to see which drops it; then look at what
+differs for one-triangle batches (index alignment, `flush()` between
+`be_batch` and `be_batch_done`).
+
 ## What is left, and the next steps
 
-After the steps above, Azahar at a 100 % clock, title and menu: serial
+**After VIF1 on the main thread and the texture work** (Azahar, 100 %):
+title and menu threads=2 45.6-46.0 vsync/s, serial 28.2; Free Battle's
+3D screens 3-4.5 vsync/s with threads=2, the GS stage 60-72 % of the
+main thread and core 2 half idle. In order of payoff:
+
+* **The GS front end on the 3D screens**: ~38 000 vertices and 0.5-1.6
+  MB of texture uploads a frame. Profile it on the 3DS (`prof=2` covers
+  only the back end); candidates: the per-vertex PACKED path, the
+  render-target uploads (`do_upload`, per pixel through `gs_mem_read`),
+  the content hash of streamed textures.
+* **Batches**: ~11 000 a vsync at the loading screen (16 % in
+  `be_batch`): fewer, larger draws (state changes merged where the
+  GS state differs only in ways the PICA state does not).
+* **VU1** (core 2) and **EE register caching**, as below.
+
+Before (0e90a0f): Azahar at a 100 % clock, title and menu: serial
 28.5-28.6 vsync/s (16.2 before all this), threads=2 42.3 (18.1). With
 threads=2 core 2 is the limit again: VU1 74-75 % and the VIF1 parser
 with the queues 14 %, idle 10-11 %, while the main thread idles 30 % (EE
 code and runtime 31-33 %, the SPU2 mixer and ndsp 9 %, the GS front end
 and citro3d 25-26 %, present 1 %). Next, in order of payoff:
 
-* **Work off core 2.** Moving the SPU2 mixer there (the earlier plan)
-  would now slow threads=2 down: core 2 is ~89 % busy, the main thread
-  70 %. The other way round pays: the VIF1 UNPACK and the XGKICK packet
-  walk/copy (14 % of core 2) on the main thread -- e.g. the EE side
-  decoding unmasked UNPACKs into finished VU1 data in the q1 record, so
-  the VU thread only copies it (masked lanes keep VU memory, so those
-  stay on core 2) -- would leave core 2 ~75 % busy (~50 vsync/s if the
-  pipeline keeps up).
+* **Work off core 2.** Done ("VIF1 on the main thread"): 42.0 -> 45.6-46.0
+  vsync/s; both threads now 86-88 % busy at the title.
 * **The PACKED fast path covers 97 % of the title's primitives**; the
   rest (sprites, A+D lists, other register lists) still goes through
   `gs_hw_kick` one primitive at a time; the GS front end is now ~26 % of

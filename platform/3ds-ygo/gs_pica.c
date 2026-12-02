@@ -417,6 +417,12 @@ static void apply(const GSHwState *s)
     }
 
     set_combiner(s);
+    if (s->tme && !s->tex) {
+        static unsigned nulls;
+        if (nulls++ < 8)
+            printf("gspica: textured state without a texture (TEX %ux%u)\n",
+                   (unsigned)s->tex_w, (unsigned)s->tex_h);
+    }
     if (s->tme && s->tex &&
         (!o || !o->tme || o->tex != s->tex || o->linear != s->linear ||
          o->clamp_s != s->clamp_s || o->clamp_t != s->clamp_t)) {
@@ -529,6 +535,10 @@ static void *be_tex_create(const uint32_t *rgba, int w, int h)
     if (!x)
         return NULL;
     if (!C3D_TexInit(&x->tex, (u16)pw, (u16)ph, GPU_RGBA8)) {
+        static unsigned fails;
+        if (fails++ < 8)
+            printf("gspica: no %dx%d texture (linear %u KB free)\n", pw, ph,
+                   (unsigned)(linearSpaceFree() >> 10));
         free(x);
         return NULL;
     }
