@@ -84,7 +84,8 @@ static Vif vif[2];
 /* ---- threaded mode: state on the EE side ----------------------------- */
 
 static int threaded;                /* the GS side runs on its own thread */
-static uint32_t pend_irq;           /* SIGNAL/FINISH raised on the GS side */
+static uint32_t pend_irq;           /* SIGNAL/FINISH raised: by the VU
+                                     * thread's register shadow (vs_*) */
 
 /* the privileged registers only the EE writes, as gs_read_priv returns them */
 static uint64_t sh_priv[(GS_SIGLBLID >> 4) + 1];
@@ -113,11 +114,9 @@ static void gs_irq(void *user, uint32_t bits)
 {
     (void)user;
     if (threaded) {
-        /* on the GS side: VSINT is raised by the EE side (rt_gs_vsync),
-         * the rest when the EE has waited for this work (rt_gsvu_sync) */
-        bits &= ~GS_CSR_VSINT;
-        if (bits)
-            __atomic_fetch_or(&pend_irq, bits, __ATOMIC_SEQ_CST);
+        /* the GS stage: VSINT is raised by the EE side (rt_gs_vsync),
+         * SIGNAL and FINISH from the VU thread's shadow (vs_raise), which
+         * sees the same stream earlier */
         return;
     }
     rt_trace(RT_T_GS, "GS irq %x\n", bits);
@@ -237,8 +236,72 @@ typedef struct GifWalk {
     uint64_t regs;
 } GifWalk;
 static GifWalk p1s, p2s, p3s;
-/* XGKICK packets queued in q2 that write SIGNAL or FINISH (VU thread) */
-static uint32_t vu_sig_n, ee_sig_seen;
+/* the VU thread's copies of PATH2 and PATH3 (for the register shadow) */
+static GifWalk v2s, v3s;
+
+/* CSR (SIGNAL, FINISH, VSINT, FIELD), IMR and SIGLBLID as the GS model
+ * will have them, kept by the VU thread: q1's order is the order the GS
+ * stage sees the stream in, and the VU thread walks every GIFtag of it
+ * (PATH1 for the packet lengths; PATH2/PATH3 here), so when it has
+ * consumed q1 up to a point, these are the GS's registers at that point.
+ * The EE reads CSR and SIGLBLID, and takes the SIGNAL/FINISH interrupts,
+ * from here: it waits for VU1, not for the GS stage. Written by the VU
+ * thread only, read by the EE after q1's tail has passed (seq_cst). */
+static uint64_t vs_csr, vs_siglblid;
+static uint32_t vs_imr;
+
+/* as gs_raise: SIGNAL/FINISH unmasked in IMR interrupt the EE */
+static void vs_raise(uint32_t bits)
+{
+    uint32_t fire = 0;
+    vs_csr |= bits;
+    if ((bits & GS_CSR_SIGNAL) && !(vs_imr & (1u << 8)))
+        fire |= GS_CSR_SIGNAL;
+    if ((bits & GS_CSR_FINISH) && !(vs_imr & (1u << 9)))
+        fire |= GS_CSR_FINISH;
+    if (fire)
+        __atomic_fetch_or(&pend_irq, fire, __ATOMIC_SEQ_CST);
+}
+
+/* an A+D write to SIGNAL, FINISH or LABEL, as gs_write_reg does it */
+static void vs_reg(uint32_t a, uint64_t v)
+{
+    uint32_t id = (uint32_t)v, msk = (uint32_t)(v >> 32), cur;
+    switch (a) {
+    case GS_SIGNAL:
+        cur = (uint32_t)vs_siglblid;
+        vs_siglblid = (vs_siglblid & ~0xffffffffull) |
+                      ((cur & ~msk) | (id & msk));
+        vs_raise(GS_CSR_SIGNAL);
+        break;
+    case GS_FINISH: vs_raise(GS_CSR_FINISH); break;
+    case GS_LABEL:
+        cur = (uint32_t)(vs_siglblid >> 32);
+        vs_siglblid = (vs_siglblid & 0xffffffffull) |
+                      (uint64_t)((cur & ~msk) | (id & msk)) << 32;
+        break;
+    default: break;
+    }
+}
+
+/* a privileged write reaching the GS, as gs_write_priv does it */
+static void vs_priv(uint32_t off, uint64_t v)
+{
+    switch (off) {
+    case GS_CSR:
+        vs_csr &= ~(v & 0x1f);
+        if (v & GS_CSR_RESET) {
+            vs_csr &= ~(uint64_t)0x1f;
+            memset(&p1s, 0, sizeof p1s);    /* as the GS's paths */
+            memset(&v2s, 0, sizeof v2s);
+            memset(&v3s, 0, sizeof v3s);
+        }
+        break;
+    case GS_IMR: vs_imr = (uint32_t)v & 0x7f00; break;
+    case GS_SIGLBLID: vs_siglblid = v; break;
+    default: break;
+    }
+}
 
 static void vu_go(int unit, uint32_t addr, uint32_t top, uint32_t itop);
 static void unp_apply(const QHdr *h);
@@ -431,9 +494,10 @@ static void q2_commit(uint32_t size)
  * qwords): a GIFtag, or as much of the current tag's data as there is up
  * to limit qwords (skipped in one step unless the tag has an A+D). Returns
  * the qwords taken; *sig is set if an A+D among them writes SIGNAL or
- * FINISH. */
+ * FINISH; apply (VU thread): the A+D writes to SIGNAL, FINISH and LABEL
+ * go to the register shadow. */
 static uint32_t gif_walk_step(GifWalk *w, const uint8_t *mem, uint32_t mask,
-                              uint32_t i, uint32_t limit, int *sig)
+                              uint32_t i, uint32_t limit, int *sig, int apply)
 {
     if (!w->active) {
         uint64_t lo, hi;
@@ -466,9 +530,15 @@ static uint32_t gif_walk_step(GifWalk *w, const uint8_t *mem, uint32_t mask,
         uint32_t r = (uint32_t)w->reg;
         for (uint32_t j = 0; j < c && j < left; j++) {
             if (((w->regs >> (4 * r)) & 15) == 0xe) {
-                uint8_t a = mem[((i + j) & mask) * 16 + 8];
+                const uint8_t *q = mem + ((i + j) & mask) * 16;
+                uint8_t a = q[8];
                 if (a == GS_SIGNAL || a == GS_FINISH)
                     *sig = 1;
+                if (apply && a >= GS_SIGNAL && a <= GS_LABEL) {
+                    uint64_t v;
+                    memcpy(&v, q, 8);
+                    vs_reg(a, v);
+                }
             }
             if (++r == nreg)
                 r = 0;
@@ -490,13 +560,15 @@ static uint32_t gif_walk_step(GifWalk *w, const uint8_t *mem, uint32_t mask,
 }
 
 /* the length of the PATH1 packet at start, as gs_gif_kick will take it
- * (its loop, without the registers); *sig: it writes SIGNAL or FINISH */
-static size_t kick_len(const uint8_t *mem, size_t start, int *sig)
+ * (its loop, without the registers); its SIGNAL/FINISH/LABEL writes go to
+ * the register shadow */
+static size_t kick_len(const uint8_t *mem, size_t start)
 {
     uint32_t i = 0;
+    int sig = 0;
     while (i < 1024) {
         i += gif_walk_step(&p1s, mem, 0x3ffu, (uint32_t)start + i, 1024 - i,
-                           sig);
+                           &sig, 1);
         if (!p1s.active && p1s.eop)
             return i;
     }
@@ -511,15 +583,24 @@ static int gif_data_sig(int path, const uint8_t *p, uint32_t nqw)
     uint32_t i = 0;
     int sig = 0;
     while (i < nqw)
-        i += gif_walk_step(w, p, ~0u, i, nqw - i, &sig);
+        i += gif_walk_step(w, p, ~0u, i, nqw - i, &sig, 0);
     return sig;
+}
+
+/* GIF data reaching the GS (VU thread): its part in the register shadow */
+static void gif_data_apply(int path, const uint8_t *p, uint32_t nqw)
+{
+    GifWalk *w = path == 2 ? &v2s : &v3s;
+    uint32_t i = 0;
+    int sig = 0;
+    while (i < nqw)
+        i += gif_walk_step(w, p, ~0u, i, nqw - i, &sig, 1);
 }
 
 /* XGKICK on the VU thread: the packet, copied out of VU1 memory */
 static void kick_queue(const VUState *vu, size_t start)
 {
-    int sig = 0;
-    uint32_t n = (uint32_t)kick_len(vu->mem.b, start, &sig);
+    uint32_t n = (uint32_t)kick_len(vu->mem.b, start);
     uint32_t size = 16u + n * 16u, first = 1024u - (uint32_t)start;
     uint8_t *p = q2_reserve(size);
     QHdr *h = (QHdr *)(void *)p;
@@ -533,8 +614,6 @@ static void kick_queue(const VUState *vu, size_t start)
         memcpy(p + 16, vu->mem.b + start * 16, first * 16u);
         memcpy(p + 16 + first * 16u, vu->mem.b, (n - first) * 16u);
     }
-    if (sig)        /* seen by the EE once q1's tail moves past this */
-        __atomic_store_n(&vu_sig_n, vu_sig_n + 1, __ATOMIC_SEQ_CST);
     q2_commit(size);
     rt_trace(RT_T_GS, "XGKICK %03x: %u qwords\n", (unsigned)start,
              (unsigned)n);
@@ -583,11 +662,18 @@ static void gs_thread_main(void *arg)
         case R_PRIV: {
             uint64_t v;
             memcpy(&v, d, 8);
-            if (h->a == GS_CSR && (v & GS_CSR_RESET))
-                memset(&p1s, 0, sizeof p1s);    /* as the GS's paths */
+            vs_priv(h->a, v);
+            goto pass;
         }
-        /* fall through */
-        case R_GIF: case R_VSYNC: case R_CALL: {
+        case R_GIF:
+            gif_data_apply((int)h->a, d, h->b);
+            goto pass;
+        case R_VSYNC:
+            vs_csr ^= GS_CSR_FIELD;
+            vs_csr |= GS_CSR_VSINT;     /* its interrupt: the EE's side */
+            goto pass;
+        case R_CALL:
+        pass: {
             /* on to the GS stage, as it is */
             uint8_t *p = q2_reserve(h->size);
             memcpy(p, h, h->size);
@@ -609,18 +695,38 @@ static void gs_thread_main(void *arg)
     }
 }
 
-void rt_gsvu_sync(void)
+/* the EE waits until the VU thread has consumed everything queued (full:
+ * and the GS stage has run all of it), then takes the SIGNAL/FINISH
+ * interrupts the register shadow recorded */
+static void side_sync(int full)
 {
-    if (!threaded)
-        return;
     rt.gs_syncs++;
-    ee_wait(q1.head, 1);
-    ee_sig_seen = __atomic_load_n(&vu_sig_n, __ATOMIC_SEQ_CST);
+    ee_wait(q1.head, full);
     uint32_t bits = __atomic_exchange_n(&pend_irq, 0, __ATOMIC_SEQ_CST);
     if (bits) {
         rt_trace(RT_T_GS, "GS irq %x\n", bits);
         rt_intc_raise(0);
     }
+    if (full && (vs_csr != gs_read_priv(GS_CSR) ||
+                 vs_siglblid != gs_read_priv(GS_SIGLBLID)))
+        rt_unimpl(0x7d000000u, "GS register shadow: CSR %llx/%llx "
+                  "SIGLBLID %llx/%llx\n", (unsigned long long)vs_csr,
+                  (unsigned long long)gs_read_priv(GS_CSR),
+                  (unsigned long long)vs_siglblid,
+                  (unsigned long long)gs_read_priv(GS_SIGLBLID));
+}
+
+void rt_gsvu_sync(void)
+{
+    if (threaded)
+        side_sync(1);
+}
+
+/* VU1's memories: the VU thread done is enough */
+void rt_gsvu_vu_sync(void)
+{
+    if (threaded)
+        side_sync(0);
 }
 
 void ps2rt_gs_sync(void)
@@ -657,25 +763,20 @@ static int irq_due_sig, irq_due_vu;
 
 /* after queueing work that can raise SIGNAL or FINISH: with either
  * unmasked, serial mode would have raised the interrupt by now. Only work
- * that writes SIGNAL or FINISH can raise one, so the EE waits for the
- * whole GS side only if the GIF data it queued does, or if VU1 kicked a
- * packet that does (it waits for the VU thread to find out); otherwise
- * the GS stage runs the work later and raises nothing, as serial mode
- * would have raised nothing. */
+ * that writes SIGNAL or FINISH can raise one: GIF data the EE's walk
+ * found it in, or VU1 programs (whose packets only the VU thread sees).
+ * For those the EE waits until the VU thread has consumed the work: its
+ * register shadow then holds the interrupts the GS will raise for it.
+ * The GS stage runs the work later. Otherwise there is nothing to wait
+ * for: serial mode would have raised nothing. */
 static void irq_check(void)
 {
     int sig = irq_due_sig, vu = irq_due_vu;
     irq_due_sig = irq_due_vu = 0;
     if ((sh_priv[GS_IMR >> 4] & 0x300u) == 0x300u)
         return;
-    if (!sig && vu) {
-        ee_wait(q1.head, 0);
-        uint32_t n = __atomic_load_n(&vu_sig_n, __ATOMIC_SEQ_CST);
-        sig = n != ee_sig_seen;
-        ee_sig_seen = n;
-    }
-    if (sig)
-        rt_gsvu_sync();
+    if (sig || vu)
+        side_sync(0);
 }
 
 /* VIF1/GIF data queued since the last rt_gsvu_irq_check */
@@ -740,8 +841,9 @@ uint64_t rt_gs_priv_read(uint32_t off)
     off &= 0x1ff0;
     switch (off) {
     case GS_CSR: case GS_SIGLBLID:
-        rt_gsvu_sync();
-        return gs_read_priv(off);
+        /* the shadow, once the VU thread has caught up */
+        side_sync(0);
+        return off == GS_CSR ? vs_csr : vs_siglblid;
     /* the registers gs_read_priv returns that only the EE writes */
     case GS_PMODE: case GS_SMODE1: case GS_SMODE2: case GS_DISPFB1:
     case GS_DISPLAY1: case GS_DISPFB2: case GS_DISPLAY2: case GS_BGCOLOR:
@@ -1540,7 +1642,11 @@ static int gs_thread_start(void)
     memset(&p1s, 0, sizeof p1s);
     memset(&p2s, 0, sizeof p2s);
     memset(&p3s, 0, sizeof p3s);
-    vu_sig_n = ee_sig_seen = 0;
+    memset(&v2s, 0, sizeof v2s);
+    memset(&v3s, 0, sizeof v3s);
+    vs_csr = gs_read_priv(GS_CSR);
+    vs_imr = (uint32_t)gs_read_priv(GS_IMR);
+    vs_siglblid = gs_read_priv(GS_SIGLBLID);
     irq_due_sig = irq_due_vu = 0;
     vu_sleeping = vu_space = vu_space_target = 0;
     ee_waiting = ee_target = pend_irq = 0;

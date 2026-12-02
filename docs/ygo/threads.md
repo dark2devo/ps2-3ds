@@ -99,19 +99,38 @@ So that the common reads cost no wait:
 * VIF1 STAT/FBRST/ERR, GIF_STAT and VPU_STAT are constants or EE-only
   state already.
 
-## Synchronisation points (the EE waits for the GS side to finish all queued work)
+## Synchronisation points
+
+Waits for the **VU thread** (`ee_wait` until q1 is consumed: VU1 done; the
+GS stage runs meanwhile on the EE thread, but its tail is left for later):
 
 | when | why |
 |---|---|
-| read of GS CSR or SIGLBLID (the game's GS interrupt handler every vblank, `SetVSyncFlag`'s CSR copy) | the GS stream sets SIGNAL, FINISH and LABEL |
+| read of GS CSR or SIGLBLID (the game's GS interrupt handler every vblank, `SetVSyncFlag`'s CSR copy) | the GS stream sets SIGNAL, FINISH and LABEL: the value comes from the VU thread's register shadow (below) |
 | EE load/store to VU1 data or micro memory (0x1100_8000..0x1100_FFFF) | the VU thread owns it (VU0's memories are the EE's) |
-| the end of a DMA kick (or VIF1/GIF FIFO write) that queued GIF data writing SIGNAL or FINISH, or a VU1 start whose XGKICK packets do, while SIGNAL or FINISH is unmasked in (shadow) IMR (below, "Which kicks wait") | in serial mode the interrupt would be raised inside the same DMA kick, before `rt_update_next_event`; after the wait the EE raises what the GS side recorded (`rt_gsvu_irq_check`, called by `dma.c` just before `rt_update_next_event`) |
-| `ps2rt_gs_sync()`: the PC runner's frame PNGs, the 3DS `on_frame` before `aptMainLoop` (citro3d's APT hook saves GPU state on HOME/sleep) | the platform reads or touches GS-side state |
+| the end of a DMA kick (or VIF1/GIF FIFO write) that queued GIF data writing SIGNAL or FINISH, or a VU1 start, while SIGNAL or FINISH is unmasked in (shadow) IMR (below, "Which kicks wait") | in serial mode the interrupt would be raised inside the same DMA kick, before `rt_update_next_event`; after the wait the EE raises what the shadow recorded (`rt_gsvu_irq_check`, called by `dma.c` just before `rt_update_next_event`) |
+
+Waits for the **whole GS side** ("all of q1, then q2 empty": the VU
+thread's work and the GS stage's both done):
+
+| when | why |
+|---|---|
+| `ps2rt_gs_sync()`: the PC runner's frame PNGs; the 3DS `on_frame` before `aptMainLoop` only when APT has something to do (HOME, close, not active: citro3d's APT hook saves GPU state) | the platform reads or touches GS-side state |
 | per-field GIF counters, only with `--dump-dir` | `index.txt` |
 | end of the run | q1's QUIT record, q2 emptied, then join |
 
-A wait for the GS side is `ee_wait` with "all of q1, then q2 empty": the
-VU thread's work and the GS stage's both done.
+**The register shadow.** CSR (SIGNAL, FINISH, VSINT, FIELD), IMR and
+SIGLBLID as the GS model will have them, kept by the VU thread
+(`vs_csr`, `vs_imr`, `vs_siglblid`): q1's order is the order the GS stage
+sees the stream in, and the VU thread walks every GIFtag of it anyway
+(PATH1 for the packet lengths, PATH2/PATH3 in `gif_data_apply`, with its
+own copies `v2s`, `v3s` of the tag state), applying the A+D writes to
+SIGNAL, FINISH and LABEL, the EE's CSR/IMR/SIGLBLID writes and the vsyncs
+as `gs_write_reg`/`gs_write_priv`/`gs_vsync` do. When q1 is consumed up to
+a point, the shadow is the GS's registers at that point; SIGNAL/FINISH
+unmasked in the shadow's IMR are recorded for the EE (`pend_irq`). A full
+wait compares the shadow with the GS model and reports a difference
+(`rt_unimpl`, "GS register shadow"): none in any run so far.
 
 Not sync points: DMA channel completion (virtual time, computed on the EE
 side from the chain length), D_STAT/CHCR polling, VIF1 STAT/FBRST, GIF
@@ -119,12 +138,13 @@ STAT, VPU_STAT, MARK, the display registers, vsync itself, the frame
 buffer (nothing reads it back: the 3DS presents in the GS stage; local ->
 host transfers land in the GS model, not in EE memory).
 
-Interrupts: SIGNAL and FINISH reach the GS model's callback in the GS
-stage, which only records them (VSINT is ignored there). The EE raises
-INTC 0 after a wait. Because work queued with either interrupt unmasked is
-waited for at once, and IMR writes are queued in order (the GS side sees
-the same IMR for each piece of work as the EE's shadow did when queueing
-it), the interrupt is raised at the same point as in serial mode.
+Interrupts: SIGNAL and FINISH are taken from the register shadow (the GS
+model's callback ignores everything in threaded mode; VSINT is raised by
+the EE at vblank). The EE raises INTC 0 after a wait. Because work queued
+with either interrupt unmasked is waited for at once, and IMR writes are
+queued in order (the shadow sees the same IMR for each piece of work as
+the EE's shadow did when queueing it), the interrupt is raised at the
+same point as in serial mode.
 
 ## Which kicks wait
 
@@ -142,15 +162,15 @@ of the kick; it is done later, and still in order.
   data in one step unless the tag is PACKED with an A+D descriptor, and
   then reading the address byte of each A+D qword. Known before the wait.
 * **PATH1** (XGKICK): the packets are built by VU1 on the VU thread, so
-  nothing on the EE side can tell. The VU thread's walk of each packet
-  (`kick_len`, the same step function) counts the packets that write
-  SIGNAL or FINISH (`vu_sig_n`, stored before q1's tail moves past the
-  VU1 start). After a kick with a VU1 start the EE waits only until the
-  VU thread has consumed q1 (VU1 done; the GS stage runs meanwhile, as in
-  any wait), and waits for the GS stage's tail only if the count moved.
+  nothing on the EE side can tell. After a kick with a VU1 start the EE
+  waits until the VU thread has consumed q1 (VU1 done; the GS stage runs
+  meanwhile, as in any wait): the register shadow then holds whatever its
+  packets raised (`kick_len`'s walk, the same step function).
 
 So the wait is exact: every record that may raise SIGNAL or FINISH is
-still followed by a full wait at the end of its kick, and only those.
+still followed by a wait for the VU thread at the end of its kick, and
+only those. (Before the register shadow, a raise also waited for the GS
+stage's tail.)
 Free Battle, PC runner, threads=2, vsyncs 3330-4349 (NOW LOADING and
 Select Area): of 23 552 checks with SIGNAL unmasked, 19 578 need no wait
 (no VU1 start, no SIGNAL/FINISH in the GIF data), 894 wait for VU1 only,

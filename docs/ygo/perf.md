@@ -845,23 +845,47 @@ and citro3d 25-26 %, present 1 %). Next, in order of payoff:
 * Measure on a New 3DS: Azahar models a second core as a full-speed
   parallel core and charges nothing for the GPU (see "The second core").
 
+## Select Area: why it is serial; the GS registers from the VU thread
+
+Measured from here on at Azahar's **100 % clock** (global setting, no
+per-title override), threads=2, `prof=1`, the user's save, a short input
+script (Free Battle, Load Data, then nothing: the island map stays up from
+vsync ~4220), `vsyncs=4700`, the window 4250-4700. Baseline (5188717):
+**5.94 vsync/s** (168 ms a vsync). Main thread: EE and runtime (with the
+VIF1 parser) 32.7 %, sound 1.3, GS stage 31.4, other waits 4.6, idle
+29.9; VU thread: VU1 67.6, VIF1 records and the rest 8.8, idle 23.6.
+
+**What the waits are for.** A PC trace (serial, every XGKICK packet that
+writes SIGNAL or FINISH, vsyncs 4250-4320): all of them come from one VU1
+program, the one at micro address 0x230 (the end of the render list), and
+are 2-3 qword packets the EE prepared: a SIGNAL (id `0x4eb`, mask all) or
+a LABEL (an incrementing id, `0x1798`, `0x1799`, ...) followed by FINISH.
+About three a vsync, each in its own DMA kick with SIGNAL/FINISH unmasked:
+the game's GS interrupt handler reads SIGLBLID to learn how far the GS
+has got with the render list (buffers it may reuse). So after each such
+kick the EE must know whether VU1's packets of that kick raised SIGNAL or
+FINISH, which only running VU1 to the end of the kick tells: the EE's work
+and VU1's are serial. EE side + VU thread = 33 + 76 % of the time, nearly
+all of it one after the other.
+
+**The GS registers from the VU thread** (exact): the VU thread keeps CSR,
+IMR and SIGLBLID as the GS will have them (`threads.md`, "The register
+shadow"), so the EE's CSR/SIGLBLID reads and the interrupt checks wait for
+VU1 only, never for the GS stage's tail, and the 3DS no longer drains the
+GS stage at every vblank (only when APT has something to do). PC frames,
+`index.txt` and `--wav` byte-identical (title/menu 2 000, campaign 3 000,
+threads=2); no shadow mismatch at any full wait; Azahar screenshots at
+1400, 1900 and 4600 byte-identical. Speed: **5.94 -> 5.94** vsync/s: the
+GS stage was not on the critical path (it runs while the EE waits for
+VU1). It is the ground for anything that lets the GS stage run behind
+the EE.
+
 ## Where I am
 
-Done: the missing ground on the 3D screens (above: the depth buffer's
-read/write enables); Azahar wrote the per-title 400 % clock into
-qt-config.ini again on that run (`cpu_clock_percentage\default=false`,
-`=400`): left for the user to set back. Before that:
-per-kick waits only for kicks that can raise SIGNAL or FINISH;
-the front end split (`prof=2` "gsfe" line); PSMT8/PSMT4 uploads a word
-at a time; texture page compares by words; no `vu_xz` on the 3DS. Free
-Battle at 100 % (from 400 % runs / 4): NOW LOADING 5.4-5.7, Select Area
-5.8, Area 1 6.7, opponent's loading 10.5, arena 9.3, dialogue 5.1
-vsync/s (from 4.9-5.2 / 5.4 / 5.2 / 10.5 / 7.6 / 4.5). Azahar's global
-clock: the user had not set 400; it was found at 400 again after these
-runs (Azahar writes its config back), and setting it back was refused
-to me: check `cpu_clock_percentage` in qt-config.ini.
-Next: the loading screens and Select Area are serial (both threads
-idle ~30 %: ~3 real SIGNAL waits a vsync and the GS handler's CSR
-read); on the arena and dialogue the main thread: EE ~40 %, the PACKED
-vertex path (`stq`), texture misses on the dialogue, the VIF1 parser
-(10-13 %). VU1's exponent-255 test: see `vu-microcode.md` (plan).
+Working on Free Battle's Select Area (the island map) only, at Azahar's
+100 % clock (global `cpu_clock_percentage=100`, default; the per-title
+file uses the global setting): 5.94 vsync/s. Done: the GS registers
+(CSR, IMR, SIGLBLID) kept by the VU thread, so no wait is for the GS
+stage's tail (no speed change: EE and VU1 are serial there, see "Select
+Area: why it is serial"). Next: VU1's code (67 % of the VU thread, all
+on the critical path), then the EE side.

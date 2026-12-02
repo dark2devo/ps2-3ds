@@ -31,7 +31,7 @@ static uint8_t *vu_ptr(uint32_t a)
 {
     /* VU1's memories belong to the GS side in threaded mode */
     if (a & 0x8000u)
-        rt_gsvu_sync();
+        rt_gsvu_vu_sync();
     switch (a & 0xF000u) {
     case 0x0000: return rt.vu0code + (a & 0xfff);
     case 0x4000: return rt.vu0mem + (a & 0xfff);

@@ -550,11 +550,14 @@ static void on_frame(uint32_t vsync, void *user)
     (void)user;
     read_input();
     /* aptMainLoop runs APT hooks on this thread (citro3d's saves the GPU
-     * state on HOME or sleep): no GS work may be pending then (it would
-     * run on this thread later, with the GPU state saved). In this game
-     * the EE waits for the GS side at each vblank anyway (the GS interrupt
-     * handler reads CSR), so this costs next to nothing */
-    ps2rt_gs_sync();
+     * state on HOME or sleep): the GS work queued so far is done first
+     * when APT has something to do. Not every vblank: the EE no longer
+     * waits for the GS stage there (the GS registers it reads come from
+     * the VU thread), and the GS stage may run behind the EE. The GS stage
+     * runs on this thread only, so nothing of it runs while APT has the
+     * application suspended either way. */
+    if (aptShouldJumpToHome() || aptShouldClose() || !aptIsActive())
+        ps2rt_gs_sync();
     if (!aptMainLoop()) {
         printf("APT: exit requested at vsync %u\n", (unsigned)vsync);
         rt.quit = 1;
