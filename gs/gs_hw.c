@@ -345,14 +345,21 @@ static u64 content_hash(const u32 *pg, u32 n)
     return (u64)a << 32 | b;
 }
 
+/* (word compares, 8 at a time: the C library's memcmp is slow on the
+ * 3DS's ARM11, and only equality matters) */
 static int content_equal(const HwTex *e, const u32 *pg, u32 n)
 {
-    u32 i;
+    u32 i, j;
     if (e->npages != n) return 0;
-    for (i = 0; i < n; i++)
-        if (memcmp(e->copy + (size_t)i * PAGE_BYTES, gs_mem.b + (size_t)pg[i] * PAGE_BYTES,
-                   PAGE_BYTES))
-            return 0;
+    for (i = 0; i < n; i++) {
+        const u32 *a = (const u32 *)(const void *)(e->copy + (size_t)i * PAGE_BYTES);
+        const u32 *b = gs_mem.w + (size_t)pg[i] * (PAGE_BYTES / 4);
+        for (j = 0; j < PAGE_BYTES / 4; j += 8)
+            if ((a[j] ^ b[j]) | (a[j + 1] ^ b[j + 1]) | (a[j + 2] ^ b[j + 2]) |
+                (a[j + 3] ^ b[j + 3]) | (a[j + 4] ^ b[j + 4]) | (a[j + 5] ^ b[j + 5]) |
+                (a[j + 6] ^ b[j + 6]) | (a[j + 7] ^ b[j + 7]))
+                return 0;
+    }
     return 1;
 }
 
