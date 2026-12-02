@@ -56,8 +56,9 @@ static unsigned vu_runs[2], vu_fail[2];
 
 typedef struct Vif {
     int      unit;
-    int      scanned;               /* threaded VIF1: MARK and the EE
-                                     * cycles are done by vif1_scan */
+    int      rec;                   /* threaded VIF1: parsed on the EE
+                                     * thread into q1 records (R_UNP,
+                                     * R_MPG*, R_VU1, R_GIF) */
     uint32_t cycle, mask, mode, row[4], col[4];
     uint32_t base, ofst, tops, itop, itops, dbf, mark;
     /* the command whose data is being received */
@@ -72,6 +73,8 @@ typedef struct Vif {
     uint32_t u_fmt, u_usn, u_msk, u_vsz, u_left;
     uint32_t u_n, u_i, u_wl, u_cl, u_pos, u_qa, u_qmask;
     uint32_t u_dsel[4][8], u_cval[4][4];    /* masked: per row */
+    uint8_t  u_en[4];               /* masked, rec: the lanes written, per
+                                     * row */
     uint8_t  ucarry[16];            /* a vector split between chunks */
     uint32_t nucarry;
 } Vif;
@@ -85,9 +88,6 @@ static uint32_t pend_irq;           /* SIGNAL/FINISH raised on the GS side */
 
 /* the privileged registers only the EE writes, as gs_read_priv returns them */
 static uint64_t sh_priv[(GS_SIGLBLID >> 4) + 1];
-
-/* the VIF1 stream's command lengths (vif_exec's), for MARK and the cycles */
-static struct { uint32_t cycle, need; } vscan;
 
 /* ---- GS --------------------------------------------------------------------- */
 
@@ -198,8 +198,8 @@ void vu_xgkick(VUState *vu, uint16_t addr)
 #define Q_CHUNK  (64u << 10)        /* the most data in one record */
 #define Q2_BATCH (8u << 10)         /* q2 data published at least this often */
 
-enum { R_PAD, R_VIF1, R_GIF, R_PRIV, R_VSYNC, R_VU1, R_CALL, R_QUIT,
-       R_KICK };
+enum { R_PAD, R_UNP, R_MPGMAP, R_MPGCOPY, R_GIF, R_PRIV, R_VSYNC, R_VU1,
+       R_CALL, R_QUIT, R_KICK };
 
 typedef struct QHdr {
     uint32_t type, size;            /* size: the whole record */
@@ -229,8 +229,8 @@ static uint32_t ee_waiting, ee_target;  /* the EE waits for q1 tail >= target
  * XGKICK packet (the VU thread's copy of gs_gif_kick's walk) */
 static struct { int active, flg, nreg, eop, reg; uint32_t nloop; } p1s;
 
-static void vu_run(int unit, uint32_t addr);
-static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee);
+static void vu_go(int unit, uint32_t addr, uint32_t top, uint32_t itop);
+static void unp_apply(const QHdr *h);
 
 static int reached(const Queue *q, uint32_t target)
 {
@@ -332,10 +332,10 @@ static void q1_publish(uint32_t head)
         rt.gs_thread->event_signal(ev_work);
 }
 
-static void q1_put(uint32_t type, uint32_t a, uint32_t b, const void *d,
-                   uint32_t n)
+/* room for a record of up to size bytes in q1: where to write it (it is
+ * published with q1_publish(q1.head + its size)) */
+static uint8_t *q1_reserve(uint32_t size)
 {
-    uint32_t size = (16u + n + 15u) & ~15u;
     uint32_t off = q1.head & (q1.size - 1);
     if (off + size > q1.size) {
         uint32_t pad = q1.size - off;
@@ -346,7 +346,14 @@ static void q1_put(uint32_t type, uint32_t a, uint32_t b, const void *d,
         q1_publish(q1.head + pad);
     }
     ee_wait(q1.head + size - q1.size, 0);
-    uint8_t *p = q1.buf + (q1.head & (q1.size - 1));
+    return q1.buf + (q1.head & (q1.size - 1));
+}
+
+static void q1_put(uint32_t type, uint32_t a, uint32_t b, const void *d,
+                   uint32_t n)
+{
+    uint32_t size = (16u + n + 15u) & ~15u;
+    uint8_t *p = q1_reserve(size);
     QHdr *h = (QHdr *)(void *)p;
     h->type = type;
     h->size = size;
@@ -409,39 +416,14 @@ static void q2_commit(uint32_t size)
         q2_publish();
 }
 
-static void q2_put(uint32_t type, uint32_t a, uint32_t b, const void *d,
-                   uint32_t n)
-{
-    uint32_t size = (16u + n + 15u) & ~15u;
-    uint8_t *p = q2_reserve(size);
-    QHdr *h = (QHdr *)(void *)p;
-    h->type = type;
-    h->size = size;
-    h->a = a;
-    h->b = b;
-    if (n)
-        memcpy(p + 16, d, n);
-    q2_commit(size);
-}
-
-/* GIF data on the VU thread (VIF1 DIRECT): to the GS stage */
-static void gif_queue(int path, const uint8_t *p, uint32_t nqw)
-{
-    while (nqw) {
-        uint32_t k = nqw < Q_CHUNK / 16 ? nqw : Q_CHUNK / 16;
-        q2_put(R_GIF, (uint32_t)path, k, p, k * 16);
-        p += k * 16;
-        nqw -= k;
-    }
-}
-
 /* the length of the PATH1 packet at start, as gs_gif_kick will take it
- * (its loop, without the registers) */
+ * (its loop, without the registers; a tag's data is skipped in one step) */
 static size_t kick_len(const uint8_t *mem, size_t start)
 {
-    for (size_t i = 0; i < 1024; i++) {
-        const uint8_t *q = mem + ((start + i) & 0x3ffu) * 16;
+    size_t i = 0;
+    while (i < 1024) {
         if (!p1s.active) {
+            const uint8_t *q = mem + ((start + i) & 0x3ffu) * 16;
             uint64_t lo;
             int nreg;
             memcpy(&lo, q, 8);
@@ -452,24 +434,31 @@ static size_t kick_len(const uint8_t *mem, size_t start)
             p1s.nreg = nreg ? nreg : 16;
             p1s.reg = 0;
             p1s.active = p1s.nloop > 0;
+            i++;
         } else {
-            switch (p1s.flg) {
-            case 0:
-                if (++p1s.reg == p1s.nreg) { p1s.reg = 0; p1s.nloop--; }
-                break;
-            case 1:
-                for (int h = 0; h < 2 && p1s.nloop; h++)
-                    if (++p1s.reg == p1s.nreg) { p1s.reg = 0; p1s.nloop--; }
-                break;
-            default:
-                p1s.nloop--;
-                break;
-            }
-            if (p1s.nloop == 0)
+            /* the tag's qwords still to come: PACKED one register each,
+             * REGLIST two, IMAGE one loop each */
+            uint32_t nreg = (uint32_t)p1s.nreg;
+            uint32_t regs = p1s.nloop * nreg - (uint32_t)p1s.reg;
+            uint32_t left = p1s.flg == 0 ? regs
+                          : p1s.flg == 1 ? (regs + 1) / 2 : p1s.nloop;
+            uint32_t c = (uint32_t)(1024 - i);
+            if (left <= c) {
+                c = left;
+                p1s.nloop = 0;
+                p1s.reg = 0;
                 p1s.active = 0;
+            } else if (p1s.flg <= 1) {
+                uint32_t done = (uint32_t)p1s.reg + c * (p1s.flg ? 2u : 1u);
+                p1s.nloop -= done / nreg;
+                p1s.reg = (int)(done % nreg);
+            } else {
+                p1s.nloop -= c;
+            }
+            i += c;
         }
         if (!p1s.active && p1s.eop)
-            return i + 1;
+            return i;
     }
     return 1024;
 }
@@ -521,8 +510,21 @@ static void gs_thread_main(void *arg)
         const uint8_t *d = (const uint8_t *)(h + 1);
         int quit = 0;
         switch (h->type) {
-        case R_VIF1: vif_exec(&vif[1], d, h->b, h->a); break;
-        case R_VU1: vu_run(1, h->a); break;
+        case R_UNP: unp_apply(h); break;
+        case R_MPGMAP: {
+            uint32_t off;
+            memcpy(&off, d, 4);
+            vu_map_code(vus[1], h->a, off, h->b, rt.ram + VU_LIB_ADDR);
+            break;
+        }
+        case R_MPGCOPY:
+            memcpy(vus[1]->micro + h->a, d, h->b);
+            vu_unmap_code(vus[1], h->a, h->b);
+            break;
+        case R_VU1:
+            vu_go(1, h->a == ~0u ? vus[1]->tpc : h->a, h->b & 0xffffu,
+                  h->b >> 16);
+            break;
         case R_PRIV: {
             uint64_t v;
             memcpy(&v, d, 8);
@@ -578,12 +580,18 @@ void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len)
     }
     if (len > Q_CHUNK)
         rt_fatal("ps2rt_gs_call: %u bytes\n", len);
-    static uint8_t buf[16 + Q_CHUNK];
-    memset(buf, 0, 16);
-    memcpy(buf, &fn, sizeof fn);
+    /* the record: the function in 16 bytes, then the data */
+    uint32_t size = 32u + ((len + 15u) & ~15u);
+    uint8_t *p = q1_reserve(size);
+    QHdr *h = (QHdr *)(void *)p;
+    h->type = R_CALL;
+    h->size = size;
+    h->a = h->b = 0;
+    memset(p + 16, 0, 16);
+    memcpy(p + 16, &fn, sizeof fn);
     if (len)
-        memcpy(buf + 16, data, len);
-    q1_put(R_CALL, 0, 0, buf, 16 + len);
+        memcpy(p + 32, data, len);
+    q1_publish(q1.head + size);
 }
 
 /* after queueing work that can raise SIGNAL or FINISH: with either
@@ -610,39 +618,6 @@ void rt_gsvu_irq_check(void)
         return;
     irq_check_due = 0;
     irq_check();
-}
-
-/* the lengths of the VIF1 commands as vif_exec takes them (unpack_words) */
-static uint32_t unpack_words_c(uint32_t cycle, uint32_t code);
-
-static void vif1_scan(const uint8_t *p, uint32_t nbytes)
-{
-    uint32_t nw = nbytes / 4, i = 0;
-    while (i < nw) {
-        if (vscan.need) {
-            uint32_t k = vscan.need < nw - i ? vscan.need : nw - i;
-            vscan.need -= k;
-            i += k;
-            continue;
-        }
-        uint32_t code;
-        memcpy(&code, p + i * 4, 4);
-        i++;
-        uint32_t cmd = (code >> 24) & 0x7f, imm = code & 0xffff;
-        uint32_t num = (code >> 16) & 0xff;
-        switch (cmd) {
-        case 0x01: vscan.cycle = imm; break;
-        case 0x07: rt.vif_mark[1] = imm; break;
-        case 0x14: case 0x15: case 0x17: rt_cycles += VU_RUN_CYCLES; break;
-        case 0x20: vscan.need = 1; break;
-        case 0x30: case 0x31: vscan.need = 4; break;
-        case 0x4a: vscan.need = (num ? num : 256) * 2; break;
-        case 0x50: case 0x51: vscan.need = (imm ? imm : 65536) * 4; break;
-        default:
-            if ((cmd & 0x60) == 0x60)
-                vscan.need = unpack_words_c(vscan.cycle, code);
-        }
-    }
 }
 
 /* ---- the GS side's entry points (from the EE) ------------------------- */
@@ -788,19 +763,13 @@ static void vu_record(int unit, uint32_t addr, const VUState *vu)
 }
 #endif
 
-static void vu_run(int unit, uint32_t addr)
+/* a VU program with TOP and ITOP as the VIF gave them (VU0: ITOP only) */
+static void vu_go(int unit, uint32_t addr, uint32_t top, uint32_t itop)
 {
     VUState *vu = vus[unit];
-    Vif *v = &vif[unit];
-    if (unit == 1) {
-        vu->top = v->tops;
-        vu->itop = v->itops;
-        /* double buffering: the next TOPS is the other half */
-        v->dbf ^= 1;
-        v->tops = v->base + (v->dbf ? v->ofst : 0);
-    } else {
-        vu->itop = v->itops;
-    }
+    if (unit == 1)
+        vu->top = top;
+    vu->itop = itop;
     vu->budget = VU_BUDGET;
 #ifdef VU_PROFILE
     vu_record(unit, addr, vu);
@@ -824,6 +793,25 @@ static void vu_run(int unit, uint32_t addr)
                   "VU%d program at %04x stopped (%d) at %04x\n", unit, addr,
                   why, vu->tpc);
     }
+}
+
+/* the VIF starts a VU program at addr (~0: MSCNT, where it stopped). The
+ * VIF's side -- TOP, ITOP, VU1's double buffering -- is done here, on the
+ * EE thread when VIF1 is threaded; VU1 then runs on the VU thread */
+static void vu_run(int unit, uint32_t addr)
+{
+    Vif *v = &vif[unit];
+    uint32_t top = v->tops, itop = v->itops;
+    if (unit == 1) {
+        /* double buffering: the next TOPS is the other half */
+        v->dbf ^= 1;
+        v->tops = v->base + (v->dbf ? v->ofst : 0);
+        if (threaded) {
+            q1_put(R_VU1, addr, top | itop << 16, NULL, 0);
+            return;
+        }
+    }
+    vu_go(unit, addr == ~0u ? vus[unit]->tpc : addr, top, itop);
 }
 
 /* ---- UNPACK ------------------------------------------------------------- */
@@ -905,31 +893,130 @@ static inline uint32_t rd16(const uint8_t *s)
 
 typedef void (*UnpFn)(Vif *v, uint32_t *mem, const uint8_t *s, uint32_t k);
 
+/*
+ * Threaded VIF1 (v->rec): the parser runs on the EE thread and an UNPACK's
+ * vectors go into an R_UNP record of q1, finished -- row/column, STMOD and
+ * masks applied -- with the lanes each one writes; the VU thread only
+ * stores them (unp_apply). The lanes a vector leaves alone (write protect,
+ * V3's w) are the only part that depends on VU memory, so the result is
+ * the same. Record: QHdr {R_UNP, size, a = n vectors}, UnpRec, n qwords,
+ * n lane-mask bytes. One record per UNPACK and DMA chunk.
+ */
+typedef struct UnpRec {
+    uint32_t qa, pos, wl, skip;     /* the first vector's address and
+                                     * position in its WL cycle; the step */
+} UnpRec;
+
+#define UR_MAX (16u + 16u + 256u * 16u + 256u)
+static uint8_t *ur_base;            /* the record being filled, or NULL */
+static uint32_t *ur_out;            /* its next vector */
+static uint32_t ur_n;
+static uint8_t ur_en[256];          /* the lanes written, per vector */
+
+static void ur_open(const Vif *v)
+{
+    if (ur_base)
+        return;
+    ur_base = q1_reserve(UR_MAX);
+    UnpRec *r = (UnpRec *)(void *)(ur_base + 16);
+    r->qa = v->u_qa;
+    r->pos = v->u_pos;
+    r->wl = v->u_wl;
+    r->skip = v->u_wl <= v->u_cl ? v->u_cl - v->u_wl : 0;
+    ur_out = (uint32_t *)(void *)(ur_base + 32);
+    ur_n = 0;
+}
+
+static void ur_close(void)
+{
+    if (!ur_base)
+        return;
+    if (ur_n) {
+        uint32_t size = 32u + ur_n * 16u + ((ur_n + 15u) & ~15u);
+        QHdr *h = (QHdr *)(void *)ur_base;
+        memcpy(ur_base + 32 + ur_n * 16u, ur_en, ur_n);
+        h->type = R_UNP;
+        h->size = size;
+        h->a = ur_n;
+        h->b = 0;
+        q1_publish(q1.head + size);
+    }
+    ur_base = NULL;
+}
+
+/* the VU thread: an R_UNP record into VU1 data memory */
+static void unp_apply(const QHdr *h)
+{
+    const UnpRec *r = (const UnpRec *)(const void *)(h + 1);
+    const uint32_t *d = (const uint32_t *)(const void *)(r + 1);
+    uint32_t n = h->a;
+    const uint8_t *en = (const uint8_t *)(d + n * 4);
+    uint32_t *mem = vus[1]->mem.w, qm = vus[1]->data_mask >> 4;
+    uint32_t qa = r->qa, pos = r->pos, wl = r->wl, skip = r->skip;
+    for (uint32_t i = 0; i < n; i++, d += 4) {
+        uint32_t *q = mem + (qa & qm) * 4, e = en[i];
+        if (e == 15) {
+            q[0] = d[0];
+            q[1] = d[1];
+            q[2] = d[2];
+            q[3] = d[3];
+        } else if (e == 7) {
+            q[0] = d[0];
+            q[1] = d[1];
+            q[2] = d[2];
+        } else {
+            for (int l = 0; l < 4; l++)
+                if (e >> l & 1)
+                    q[l] = d[l];
+        }
+        qa++;
+        if (++pos == wl) {
+            pos = 0;
+            qa += skip;
+        }
+    }
+}
+
 /* k whole vectors from s, STMOD 0, WL <= CL. W3: the format writes w (all
- * but V3); MASKED: each lane through the row's select masks */
-#define UNP_FN(NAME, VSZ, DECODE, W3, MASKED)                                \
+ * but V3); MASKED: each lane through the row's select masks; REC: into the
+ * open R_UNP record (mem = its next vector) instead of VU memory */
+#define UNP_FN(NAME, VSZ, DECODE, W3, MASKED, REC)                           \
 static void NAME(Vif *v, uint32_t *mem, const uint8_t *s, uint32_t k)        \
 {                                                                            \
     uint32_t qa = v->u_qa, pos = v->u_pos, wl = v->u_wl;                     \
     uint32_t skip = v->u_cl - wl, qm = v->u_qmask;                           \
+    uint8_t *en = ur_en + ur_n;                                              \
+    (void)en; (void)qm;                                                      \
     for (; k; k--, s += (VSZ)) {                                             \
         uint32_t x, y, z, w;                                                 \
-        uint32_t *q = mem + (qa & qm) * 4;                                   \
+        uint32_t *q = (REC) ? mem : mem + (qa & qm) * 4;                     \
         DECODE;                                                              \
         if (MASKED) {                                                        \
             uint32_t r = pos < 3 ? pos : 3;                                  \
             const uint32_t *ds = v->u_dsel[r], *cv = v->u_cval[r];           \
-            q[0] = (q[0] & ds[4]) | (x & ds[0]) | cv[0];                     \
-            q[1] = (q[1] & ds[5]) | (y & ds[1]) | cv[1];                     \
-            q[2] = (q[2] & ds[6]) | (z & ds[2]) | cv[2];                     \
-            q[3] = (q[3] & ds[7]) | (w & ds[3]) | cv[3];                     \
+            if (REC) {                                                       \
+                q[0] = (x & ds[0]) | cv[0];                                  \
+                q[1] = (y & ds[1]) | cv[1];                                  \
+                q[2] = (z & ds[2]) | cv[2];                                  \
+                q[3] = (w & ds[3]) | cv[3];                                  \
+                *en++ = v->u_en[r];                                          \
+            } else {                                                         \
+                q[0] = (q[0] & ds[4]) | (x & ds[0]) | cv[0];                 \
+                q[1] = (q[1] & ds[5]) | (y & ds[1]) | cv[1];                 \
+                q[2] = (q[2] & ds[6]) | (z & ds[2]) | cv[2];                 \
+                q[3] = (q[3] & ds[7]) | (w & ds[3]) | cv[3];                 \
+            }                                                                \
         } else {                                                             \
             q[0] = x;                                                        \
             q[1] = y;                                                        \
             q[2] = z;                                                        \
-            if (W3)                                                          \
+            if ((W3) || (REC))                                               \
                 q[3] = w;                                                    \
+            if (REC)                                                         \
+                *en++ = (W3) ? 15 : 7;                                       \
         }                                                                    \
+        if (REC)                                                             \
+            mem += 4;                                                        \
         qa++;                                                                \
         if (++pos == wl) {                                                   \
             pos = 0;                                                         \
@@ -941,8 +1028,10 @@ static void NAME(Vif *v, uint32_t *mem, const uint8_t *s, uint32_t k)        \
 }
 
 #define UNP_FNS(NAME, VSZ, DECODE, W3)                                       \
-    UNP_FN(NAME, VSZ, DECODE, W3, 0)                                         \
-    UNP_FN(NAME##_m, VSZ, DECODE, W3, 1)
+    UNP_FN(NAME, VSZ, DECODE, W3, 0, 0)                                      \
+    UNP_FN(NAME##_m, VSZ, DECODE, W3, 1, 0)                                  \
+    UNP_FN(NAME##_r, VSZ, DECODE, W3, 0, 1)                                  \
+    UNP_FN(NAME##_m_r, VSZ, DECODE, W3, 1, 1)
 
 UNP_FNS(unp_s32, 4, UNP_S32, 1)
 UNP_FNS(unp_v2_32, 8, UNP_V2_32, 1)
@@ -966,22 +1055,25 @@ UNP_FNS(unp_v4_8s, 4, UNP_V4_8(int8_t), 1)
 UNP_FNS(unp_v4_8u, 4, UNP_V4_8(uint8_t), 1)
 UNP_FNS(unp_v45, 2, UNP_V45, 1)
 
-/* by format (vn * 3 + vl, 12 = V4-5), USN, mask */
-static const UnpFn unp_fns[13][2][2] = {
-    {{unp_s32, unp_s32_m}, {unp_s32, unp_s32_m}},
-    {{unp_s16s, unp_s16s_m}, {unp_s16u, unp_s16u_m}},
-    {{unp_s8s, unp_s8s_m}, {unp_s8u, unp_s8u_m}},
-    {{unp_v2_32, unp_v2_32_m}, {unp_v2_32, unp_v2_32_m}},
-    {{unp_v2_16s, unp_v2_16s_m}, {unp_v2_16u, unp_v2_16u_m}},
-    {{unp_v2_8s, unp_v2_8s_m}, {unp_v2_8u, unp_v2_8u_m}},
-    {{unp_v3_32, unp_v3_32_m}, {unp_v3_32, unp_v3_32_m}},
-    {{unp_v3_16s, unp_v3_16s_m}, {unp_v3_16u, unp_v3_16u_m}},
-    {{unp_v3_8s, unp_v3_8s_m}, {unp_v3_8u, unp_v3_8u_m}},
-    {{unp_v4_32, unp_v4_32_m}, {unp_v4_32, unp_v4_32_m}},
-    {{unp_v4_16s, unp_v4_16s_m}, {unp_v4_16u, unp_v4_16u_m}},
-    {{unp_v4_8s, unp_v4_8s_m}, {unp_v4_8u, unp_v4_8u_m}},
-    {{unp_v45, unp_v45_m}, {unp_v45, unp_v45_m}},
-};
+/* by REC, format (vn * 3 + vl, 12 = V4-5), USN, mask */
+#define UNP_ROW(A, B, S)                                                     \
+    {{A##S, A##_m##S}, {B##S, B##_m##S}}
+#define UNP_TABLE(S) {                                                       \
+    UNP_ROW(unp_s32, unp_s32, S),                                            \
+    UNP_ROW(unp_s16s, unp_s16u, S),                                          \
+    UNP_ROW(unp_s8s, unp_s8u, S),                                            \
+    UNP_ROW(unp_v2_32, unp_v2_32, S),                                        \
+    UNP_ROW(unp_v2_16s, unp_v2_16u, S),                                      \
+    UNP_ROW(unp_v2_8s, unp_v2_8u, S),                                        \
+    UNP_ROW(unp_v3_32, unp_v3_32, S),                                        \
+    UNP_ROW(unp_v3_16s, unp_v3_16u, S),                                      \
+    UNP_ROW(unp_v3_8s, unp_v3_8u, S),                                        \
+    UNP_ROW(unp_v4_32, unp_v4_32, S),                                        \
+    UNP_ROW(unp_v4_16s, unp_v4_16u, S),                                      \
+    UNP_ROW(unp_v4_8s, unp_v4_8u, S),                                        \
+    UNP_ROW(unp_v45, unp_v45, S) }
+
+static const UnpFn unp_fns[2][13][2][2] = { UNP_TABLE(), UNP_TABLE(_r) };
 
 /* one vector of the current format (the slow path) */
 static void unp_decode(const Vif *v, const uint8_t *s, uint32_t d[4])
@@ -1015,17 +1107,19 @@ static void unp_decode(const Vif *v, const uint8_t *s, uint32_t d[4])
 /* one vector by the per-lane rules (any STMOD, filling writes) */
 static void unp_store_slow(Vif *v, const uint32_t data[4], int from_stream)
 {
-    VUState *vu = vus[v->unit];
-    uint32_t *q = &vu->mem.w[(v->u_qa & v->u_qmask) * 4];
-    uint32_t row = v->u_pos < 3 ? v->u_pos : 3;
+    uint32_t *q = v->rec ? ur_out
+                         : &vus[v->unit]->mem.w[(v->u_qa & v->u_qmask) * 4];
+    uint32_t row = v->u_pos < 3 ? v->u_pos : 3, en = 0xf;
     int v3 = v->u_fmt >= 6 && v->u_fmt <= 8;
     for (int lane = 0; lane < 4; lane++) {
         uint32_t m = v->u_msk ? (v->mask >> (row * 8 + (uint32_t)lane * 2)) & 3
                               : 0;
         if (!from_stream && m == 0)
             m = 2;      /* filling write without a mask: the column */
-        if (v3 && lane == 3 && m == 0)
+        if (v3 && lane == 3 && m == 0) {
+            en &= ~(1u << lane);
             continue;   /* V3 leaves w alone */
+        }
         switch (m) {
         case 0: {
             uint32_t d = data[lane];
@@ -1040,8 +1134,12 @@ static void unp_store_slow(Vif *v, const uint32_t data[4], int from_stream)
         }
         case 1: q[lane] = v->row[lane]; break;
         case 2: q[lane] = v->col[row]; break;
-        default: break;     /* write protect */
+        default: en &= ~(1u << lane); break;   /* write protect */
         }
+    }
+    if (v->rec) {
+        ur_en[ur_n++] = (uint8_t)en;
+        ur_out += 4;
     }
     v->u_i++;
     v->u_qa++;
@@ -1065,7 +1163,13 @@ static void unp_fill(Vif *v)
 static void unp_vectors(Vif *v, const uint8_t *s, uint32_t k)
 {
     if (v->u_fast) {
-        v->u_fast(v, vus[v->unit]->mem.w, s, k);
+        if (v->rec) {
+            v->u_fast(v, ur_out, s, k);
+            ur_out += 4 * k;
+            ur_n += k;
+        } else {
+            v->u_fast(v, vus[v->unit]->mem.w, s, k);
+        }
         return;
     }
     for (; k; k--, s += v->u_vsz) {
@@ -1081,7 +1185,7 @@ static void unp_vectors(Vif *v, const uint8_t *s, uint32_t k)
 /* an UNPACK command (v->code) starts */
 static void unpack_begin(Vif *v)
 {
-    VUState *vu = vus[v->unit];
+    const VUState *vu = vus[v->unit];
     uint32_t code = v->code, cmd = (code >> 24) & 0x7f;
     uint32_t num = (code >> 16) & 0xff, imm = code & 0xffff;
     uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3;
@@ -1104,20 +1208,23 @@ static void unpack_begin(Vif *v)
     v->u_fast = NULL;
     if (v->mode != 0 || v->u_wl > v->u_cl)
         return;
-    v->u_fast = unp_fns[v->u_fmt][v->u_usn][v->u_msk];
+    v->u_fast = unp_fns[v->rec][v->u_fmt][v->u_usn][v->u_msk];
     if (v->u_msk) {
         /* per row: ds[0..3] the lanes from the data, ds[4..7] the lanes
          * kept, cv the row/column values */
         int v3 = v->u_fmt >= 6 && v->u_fmt <= 8;
         for (uint32_t r = 0; r < 4; r++) {
-            uint32_t *ds = v->u_dsel[r], *cv = v->u_cval[r];
+            uint32_t *ds = v->u_dsel[r], *cv = v->u_cval[r], en = 0xf;
             for (uint32_t lane = 0; lane < 4; lane++) {
                 uint32_t m = (v->mask >> (r * 8 + lane * 2)) & 3;
                 int keep = m == 3 || (m == 0 && v3 && lane == 3);
                 ds[lane] = m == 0 && !keep ? ~0u : 0;
                 ds[4 + lane] = keep ? ~0u : 0;
                 cv[lane] = m == 1 ? v->row[lane] : m == 2 ? v->col[r] : 0;
+                if (keep)
+                    en &= ~(1u << lane);
             }
+            v->u_en[r] = (uint8_t)en;
         }
     }
 }
@@ -1129,6 +1236,8 @@ static void unpack_data(Vif *v, const uint8_t *d, uint32_t nbytes)
     if (nbytes > v->u_left)
         nbytes = v->u_left;
     v->u_left -= nbytes;
+    if (v->rec)
+        ur_open(v);
     if (v->nucarry) {
         uint32_t t = v->u_vsz - v->nucarry;
         if (t > nbytes)
@@ -1152,16 +1261,38 @@ static void unpack_data(Vif *v, const uint8_t *d, uint32_t nbytes)
 /* the UNPACK's data is complete: a filling write's trailing vectors */
 static void unpack_end(Vif *v)
 {
+    if (v->rec)
+        ur_open(v);
     if (!v->u_fast)
         unp_fill(v);
+    if (v->rec)
+        ur_close();
 }
 
 /* ---- the VIF code stream ------------------------------------------------- */
 
-static void mpg_data(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
+/* k bytes of microcode at ua: copied from p (lib_off ~0) or mapped from
+ * the VU library; threaded VIF1, by the VU thread */
+static void mpg_store(const Vif *v, uint32_t ua, const uint8_t *p, uint32_t k,
+                      uint32_t lib_off)
 {
     VUState *vu = vus[v->unit];
-    const uint8_t *lib = rt.ram + VU_LIB_ADDR;
+    if (v->rec) {
+        if (lib_off != ~0u)
+            q1_put(R_MPGMAP, ua, k, &lib_off, 4);
+        else
+            q1_put(R_MPGCOPY, ua, k, p, k);
+    } else if (lib_off != ~0u) {
+        vu_map_code(vu, ua, lib_off, k, rt.ram + VU_LIB_ADDR);
+    } else {
+        memcpy(vu->micro + ua, p, k);
+        vu_unmap_code(vu, ua, k);
+    }
+}
+
+static void mpg_data(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
+{
+    const VUState *vu = vus[v->unit];
     /* whole pairs only; a split pair waits in carry */
     while (nbytes) {
         if (v->ncarry || nbytes < 8) {
@@ -1171,9 +1302,7 @@ static void mpg_data(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
             v->ncarry += k;
             p += k; nbytes -= k; ee += k;
             if (v->ncarry == 8) {
-                uint32_t ua = v->mpg_addr & vu->micro_mask;
-                memcpy(vu->micro + ua, v->carry, 8);
-                vu_unmap_code(vu, ua, 8);
+                mpg_store(v, v->mpg_addr & vu->micro_mask, v->carry, 8, ~0u);
                 v->mpg_addr += 8;
                 v->ncarry = 0;
             }
@@ -1185,10 +1314,9 @@ static void mpg_data(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
             k = vu->micro_mask + 1 - ua;
         if (ee >= VU_LIB_ADDR && ee + k <= VU_LIB_ADDR + VU_LIB_SIZE &&
             !((ee - VU_LIB_ADDR) & 7)) {
-            vu_map_code(vu, ua, ee - VU_LIB_ADDR, k, lib);
+            mpg_store(v, ua, p, k, ee - VU_LIB_ADDR);
         } else {
-            memcpy(vu->micro + ua, p, k);
-            vu_unmap_code(vu, ua, k);
+            mpg_store(v, ua, p, k, ~0u);
             rt_unimpl(0x7d000000u ^ ee, "VIF%d MPG of code outside the VU "
                       "library (EE %08x)\n", v->unit, ee);
         }
@@ -1209,13 +1337,9 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
             if (cmd == 0x4a) {
                 mpg_data(v, d, k * 4, ee + i * 4);
             } else if (cmd == 0x50 || cmd == 0x51) {
-                /* whole qwords to PATH2 (DIRECT data is qword aligned) */
-                if (unit != 1)
-                    rt_gif(2, d, k / 4);
-                else if (threaded)
-                    gif_queue(2, d, k / 4);     /* on the VU thread */
-                else
-                    gif_exec(2, d, k / 4);
+                /* whole qwords to PATH2 (DIRECT data is qword aligned);
+                 * threaded, VIF1's go through q1 like GIF data */
+                rt_gif(2, d, k / 4);
             } else if ((cmd & 0x60) == 0x60) {
                 unpack_data(v, d, k * 4);
             } else if (cmd == 0x20) {
@@ -1250,19 +1374,16 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
         case 0x06: break;                                   /* MSKPATH3 */
         case 0x07:                                          /* MARK */
             v->mark = imm;
-            if (!v->scanned)
-                rt.vif_mark[unit] = imm;
+            rt.vif_mark[unit] = imm;
             break;
         case 0x10: case 0x11: case 0x13: break;             /* FLUSH* */
         case 0x14: case 0x15:                               /* MSCAL(F) */
             vu_run(unit, imm * 8u);
-            if (!v->scanned)
-                rt_cycles += VU_RUN_CYCLES;
+            rt_cycles += VU_RUN_CYCLES;
             break;
         case 0x17:                                          /* MSCNT */
-            vu_run(unit, vus[unit]->tpc);
-            if (!v->scanned)
-                rt_cycles += VU_RUN_CYCLES;
+            vu_run(unit, ~0u);
+            rt_cycles += VU_RUN_CYCLES;
             break;
         case 0x20: v->need = 1; break;                      /* STMASK */
         case 0x30: case 0x31: v->need = 4; break;           /* STROW/COL */
@@ -1290,31 +1411,20 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 
 void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 {
-    if (unit != 1 || !threaded) {
-        vif_exec(&vif[unit], p, nbytes, ee);
-        return;
+    vif_exec(&vif[unit], p, nbytes, ee);
+    if (unit == 1 && threaded) {
+        ur_close();         /* an UNPACK that goes on in the next chunk */
+        irq_check_due = 1;
     }
-    vif1_scan(p, nbytes);
-    while (nbytes) {
-        uint32_t k = nbytes < Q_CHUNK ? nbytes : Q_CHUNK;
-        q1_put(R_VIF1, ee, k, p, k);
-        p += k;
-        ee += k;
-        nbytes -= k;
-    }
-    irq_check_due = 1;
 }
 
 /* ctc2 vi31 (CMSAR1): the EE starts VU1 directly */
 void rt_vu1_start(uint32_t addr)
 {
     rt_cycles += VU_RUN_CYCLES;
-    if (!threaded) {
-        vu_run(1, addr);
-        return;
-    }
-    q1_put(R_VU1, addr, 0, NULL, 0);
-    irq_check();
+    vu_run(1, addr);
+    if (threaded)
+        irq_check();
 }
 
 static int q_init(Queue *q, uint32_t size)
@@ -1351,12 +1461,11 @@ static int gs_thread_start(void)
     memset(sh_priv, 0, sizeof sh_priv);
     for (uint32_t off = 0; off <= GS_SIGLBLID; off += 0x10)
         sh_priv[off >> 4] = gs_read_priv(off);
-    memset(&vscan, 0, sizeof vscan);
-    vif[1].scanned = 1;
+    vif[1].rec = 1;
     threaded = 1;
     if (th->start(gs_thread_main, NULL) != 0) {
         threaded = 0;
-        vif[1].scanned = 0;
+        vif[1].rec = 0;
         return 0;
     }
     return 1;
@@ -1403,7 +1512,7 @@ void rt_gsvu_close(void)
         ee_wait(q1.head, 1);
         rt.gs_thread->join();
         threaded = 0;
-        vif[1].scanned = 0;
+        vif[1].rec = 0;
         rt_log("GS side: the EE waited for it %u times\n", rt.gs_syncs);
     }
 #ifdef VU_PROFILE

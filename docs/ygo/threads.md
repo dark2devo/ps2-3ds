@@ -31,17 +31,22 @@ CSR/IMR/SIGLBLID, VRAM, the PICA200 front end `gs_hw.c`) and, on the 3DS,
 every citro3d call (draws, render targets, the present). So citro3d is
 used from one thread only, the one that ran `gs_pica_init`.
 
-The **VU thread** owns VIF1's state and VU1 (data and micro memory, the
-recompiled microcode).
+The **VU thread** owns VU1 (data and micro memory, the recompiled
+microcode). VIF1's state (STCYCL, MASK, ROW/COL, STMOD, BASE/OFFSET/TOPS,
+ITOP, MARK) and its parser stay on the main thread: it parses each VIF1
+chunk as the DMA hands it over and queues only finished work -- the
+vectors an UNPACK writes, MPG pieces, VU1 starts with their TOP/ITOP,
+DIRECT data.
 
 Two single-producer single-consumer rings of 16-byte aligned records (at
 most 64 KB of data each) connect them. **q1** (4 MB), main -> VU thread:
 
 | record | from | VU thread does |
 |---|---|---|
-| VIF1 data (+ EE address, for MPG of the VU library) | DMA ch1 (also each TTE tag), VIF1 FIFO | the VIF parser: UNPACK, MPG, MSCAL/MSCNT (VU1 runs; each XGKICK copies its packet into q2), DIRECT data into q2 |
-| VU1 start | `ctc2 vi31` (CMSAR1) | `vu_exec` |
-| GIF data (+ path) | DMA ch2, GIF FIFO | passes it on to q2 |
+| UNPACK (`R_UNP`): the first vector's address and position in the WL/CL cycle, then each vector, finished (ROW/COL, STMOD, MASK applied), and the lanes it writes | the main thread's VIF1 parser | stores the lanes into VU1 data memory (`unp_apply`; write-protected lanes and V3's w are left alone, the only part that needs VU memory) |
+| MPG (`R_MPGMAP`: VU library offset; `R_MPGCOPY`: the code) | the parser | `vu_map_code` / copy and `vu_unmap_code` |
+| VU1 start (`R_VU1`: address or "where it stopped", TOP, ITOP) | MSCAL/MSCALF/MSCNT in the parser, `ctc2 vi31` (CMSAR1) | `vu_exec` (each XGKICK copies its packet into q2) |
+| GIF data (+ path) | DMA ch2, GIF FIFO, VIF1 DIRECT/DIRECTHL | passes it on to q2 |
 | privileged register write | `rt_gs_write`, GsPutIMR, cdvd's display setup | passes it on |
 | vsync | vblank start | passes it on |
 | call (function + copied data) | the platform (`ps2rt_gs_call`) | passes it on |
@@ -51,7 +56,8 @@ it serially: XGKICK packets (PATH1), DIRECT data (PATH2), GIF data
 (PATH3), privileged writes (`gs_write_priv`), vsyncs (FIELD, VSINT), calls
 (the 3DS present and screenshots). An XGKICK packet's length is found on
 the VU thread by walking its GIFtags as `gs_gif_kick` will (a copy of the
-PATH1 tag state, reset with the GS's paths by a CSR RESET write); the GS
+PATH1 tag state, reset with the GS's paths by a CSR RESET write; a tag's
+data is skipped in one step, not qword by qword); the GS
 stage then runs `gs_gif_kick` on the copy, which takes exactly that many
 qwords.
 
@@ -86,12 +92,10 @@ So that the common reads cost no wait:
   `gs_read_priv` returns them (IMR masked to 0x7f00, unreadable ones 0).
   DISPFB flips are counted from it.
 * **VSINT**: raised at vblank from the shadow IMR, as `gs_raise` would.
-* **VIF1 MARK and the EE cycles of VU1 programs**: a length-only scan of
-  every VIF1 chunk (STCYCL and the command lengths, the same
-  `unpack_words` as the parser) sets `rt.vif_mark[1]` and adds 2 000 EE
-  cycles per MSCAL/MSCALF/MSCNT when the data is queued -- exactly where
-  serial mode adds them, so DMA completion times and all virtual time stay
-  the same. The GS side's parser skips both.
+* **VIF1 MARK and the EE cycles of VU1 programs**: the parser runs on the
+  main thread, so it sets `rt.vif_mark[1]` and adds 2 000 EE cycles per
+  MSCAL/MSCALF/MSCNT exactly where serial mode does; DMA completion
+  times and all virtual time stay the same.
 * VIF1 STAT/FBRST/ERR, GIF_STAT and VPU_STAT are constants or EE-only
   state already.
 
