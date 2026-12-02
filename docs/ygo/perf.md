@@ -414,24 +414,24 @@ byte-identical (title/menu 2 000 vsyncs, campaign 3 000), serial and
 ## What is left, and the next steps
 
 After the steps above, Azahar at a 100 % clock, title and menu: serial
-23.6-23.8 vsync/s (16.2 before), threads=2 40.9-42.4 (18.1 before). With
-threads=2 the main thread is now the busy one (idle 0.4-4 %): EE code and
-runtime 30-32 %, the SPU2 mixer and ndsp 9 %, the GS front end and citro3d
-55-56 %, present 1 %; core 2 runs VU1 (72-74 %) and the VIF1 parser
-(13 %) and idles 12-15 %. Next, in order of payoff:
+28.5-28.6 vsync/s (16.2 before all this), threads=2 42.3 (18.1). With
+threads=2 core 2 is the limit again: VU1 74-75 % and the VIF1 parser
+with the queues 14 %, idle 10-11 %, while the main thread idles 30 % (EE
+code and runtime 31-33 %, the SPU2 mixer and ndsp 9 %, the GS front end
+and citro3d 25-26 %, present 1 %). Next, in order of payoff:
 
-* **The GS front end on the main thread** (~56 %, ~6.7 ms of emulated
-  time a vsync for ~3 300 primitives): what is left is per primitive --
-  the GIF tag and register walk, `vertex()` and the vertex queue's struct
-  copies (a strip shifts two 44-byte vertices per vertex), `gs_hw_kick`
-  and the call into `be_draw` per triangle. Batching a whole strip into
-  one back-end call, a ring index instead of the queue shifts, and a
-  PACKED fast path for the game's fixed register lists (ST, RGBAQ, XYZ2)
-  are the next steps; on the PC replay of the title/menu dump (gs_hw with
-  a mock of `be_draw`) the front end costs ~0.4 ms a field.
-* **Sound off the main thread**: the SPU2 mixer and ndsp take 9 % of the
-  main thread and core 2 idles 12-15 %; the mixer could run there if what
-  it writes back (SPU2 status, IRQ) is kept on the EE side.
+* **Work off core 2.** Moving the SPU2 mixer there (the earlier plan)
+  would now slow threads=2 down: core 2 is ~89 % busy, the main thread
+  70 %. The other way round pays: the VIF1 UNPACK and the XGKICK packet
+  walk/copy (14 % of core 2) on the main thread -- e.g. the EE side
+  decoding unmasked UNPACKs into finished VU1 data in the q1 record, so
+  the VU thread only copies it (masked lanes keep VU memory, so those
+  stay on core 2) -- would leave core 2 ~75 % busy (~50 vsync/s if the
+  pipeline keeps up).
+* **The PACKED fast path covers 97 % of the title's primitives**; the
+  rest (sprites, A+D lists, other register lists) still goes through
+  `gs_hw_kick` one primitive at a time; the GS front end is now ~26 % of
+  the main thread (~3 ms of emulated time a vsync).
 * **VU1** (core 2, 72-74 %): the hot chains as PICA200 vertex shaders
   (`vu-microcode.md`, section 6) would remove both VU1 and most of the GS
   front end's per-vertex work; a cheaper CLIP/Q pipeline in the fast mode.
