@@ -176,6 +176,7 @@ typedef struct Snap {
     uint64_t wait, idle, ee_idle;
     uint32_t vsync, steps, flips;
     unsigned presents;
+    GSPicaStats pica;
 } Snap;
 static Snap s_prev, s_first;
 
@@ -435,7 +436,29 @@ static void snap(Snap *s)
         gs_pica_stats(&ps);
         s->gpu_wait = ps.wait_ticks;
         s->draws = ps.draws;
+        s->pica = ps;
     }
+}
+
+/* prof=2, GPU GS: the PICA back end's callbacks (gs_pica.c), % of wall
+ * time and calls; the GS stage's rest is the front end */
+static void report_pica(const Snap *a, const Snap *b, const char *what,
+                        double wall)
+{
+    static const char *const name[GSPICA_NCB] = {
+        "targets", "draw", "textures", "download", "upload", "present",
+        "batch", "batch_done" };
+    if (!s_hw || !(b->pica.cb_calls[5] - a->pica.cb_calls[5]) &&
+        !(b->pica.cb_calls[7] - a->pica.cb_calls[7]))
+        return;     /* not timed (prof=2) or nothing presented */
+    printf("  pica %s: frames ended early %u;", what,
+           (unsigned)(b->pica.splits - a->pica.splits));
+    for (int k = 0; k < GSPICA_NCB; k++)
+        printf(" %s %.1f%% (%u)", name[k],
+               (double)(b->pica.cb_ticks[k] - a->pica.cb_ticks[k]) * 100 /
+                   wall,
+               (unsigned)(b->pica.cb_calls[k] - a->pica.cb_calls[k]));
+    printf("\n");
 }
 
 /* the split of a stretch of wall time a..b, to the log and (row) bottom */
@@ -479,6 +502,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                (wall - busy) * 100 / wall);
         printf("  gpu %s: %u draw calls\n", what,
                (unsigned)(b->draws - a->draws));
+        report_pica(a, b, what, wall);
         fflush(stdout);
         fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row,
                 what, vps, vps * 100.0 / 59.94);
@@ -501,6 +525,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
         printf("  gpu %s: %u draw calls, GPU wait %.1f%% (in GS/present)\n", what,
                (unsigned)(b->draws - a->draws),
                (double)(b->gpu_wait - a->gpu_wait) * 100 / wall);
+    report_pica(a, b, what, wall);
     fflush(stdout);
     fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row, what,
             vps, vps * 100.0 / 59.94);
@@ -610,8 +635,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     /* sdmc:/ygocmc_config.txt: "gs=sw" (software GS), "vsyncs=N" (stop
      * after N vsyncs), "shots=V1,V2,..." (screenshots at those vsyncs),
      * "prof=1" (the VU/GS split in the speed lines: two clock reads per VU
-     * program, GIF transfer and XGKICK, which cost a few per cent) */
-    int want_hw = 1, want_threads = 1;
+     * program, GIF transfer and XGKICK, which cost a few per cent);
+     * "prof=2" also times the PICA back end's callbacks (a "pica" line;
+     * two clock reads per batch, several per cent more) */
+    int want_hw = 1, want_threads = 1, want_pica_prof = 0;
     FILE *cf = fopen(CONFIG_FILE, "r");
     if (cf) {
         char line[256];
@@ -622,6 +649,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_threads = atoi(line + 8) == 2 ? 2 : 1;
             else if (!strncmp(line, "prof=1", 6))
                 cfg.prof_detail = 1;
+            else if (!strncmp(line, "prof=2", 6))
+                cfg.prof_detail = want_pica_prof = 1;
             else if (!strncmp(line, "vsyncs=", 7))
                 cfg.max_vsyncs = strtoull(line + 7, NULL, 10);
             else if (!strncmp(line, "shots=", 6)) {
@@ -645,6 +674,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     if (hidKeysHeld() & KEY_R)
         want_hw = 0;
     s_hw = want_hw && gs_pica_init();
+    if (s_hw && want_pica_prof)
+        gs_pica_set_prof(1);
     printf("GS: %s\n", s_hw ? "PICA200 (gs_pica.c)" : "software (gs/)");
     fprintf(stderr, "\x1b[5;1H\x1b[2KGS: %s", s_hw ? "GPU" : "software (R held)");
     /* VIF1/VU1 on a second core: with the GPU back end only (the

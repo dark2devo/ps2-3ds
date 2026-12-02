@@ -73,10 +73,14 @@ static int s_iused, s_ifirst;          /* indices; the batch's first */
 static int s_in_frame;
 static GSHwState s_cur;
 static int s_cur_ok;
+/* the state apply() last set up in citro3d (s_app_ok): only what changed
+ * is set again */
+static GSHwState s_app;
+static int s_app_ok;
 static PTarget *s_cur_t;
 static PTex *s_free[MAX_TEX_FREE];
 static int s_nfree;
-static u64 s_wait_ticks, s_frames, s_draws;
+static u64 s_wait_ticks, s_frames, s_draws, s_splits;
 static int s_shot_pending;
 static char s_shot_path[96];
 static u32 s_combiner_key[8];
@@ -127,7 +131,7 @@ static void frame_begin(void)
     s_wait_ticks += svcGetSystemTick() - t0;
     s_in_frame = 1;
     s_used = s_iused = s_ifirst = 0;
-    s_cur_ok = 0;
+    s_cur_ok = s_app_ok = 0;
     s_cur_t = NULL;
     s_combiner_ok = 0;
     free_deferred();
@@ -172,6 +176,7 @@ static void need(int nv, int ni)
     if (s_used + nv <= MAX_V && s_iused + ni + 8 <= MAX_I &&
         gpuCmdBufOffset + CMD_SLACK_WORDS <= gpuCmdBufSize)
         return;
+    s_splits++;
     frame_end();
     frame_begin();
 }
@@ -363,44 +368,58 @@ static void bind_target(PTarget *t, PDepth *d)
 static void apply(const GSHwState *s)
 {
     PTarget *t = s->target;
+    const GSHwState *o = s_app_ok ? &s_app : NULL;
     bind_target(t, s->depth);
 
     /* scissor, in target pixels */
-    int x0 = (int)(s->sc_x0 * t->sx), y0 = (int)(s->sc_y0 * t->sy);
-    int x1 = (int)((s->sc_x1 + 1) * t->sx + 0.5f), y1 = (int)((s->sc_y1 + 1) * t->sy + 0.5f);
-    if (x1 > RT_W) x1 = RT_W;
-    if (y1 > RT_H) y1 = RT_H;
-    if (x0 <= 0 && y0 <= 0 && x1 >= RT_W && y1 >= RT_H)
-        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
-    else
-        C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)x0, (u32)y0, (u32)x1, (u32)y1);
-
-    GPU_WRITEMASK wm = (GPU_WRITEMASK)(s->color_mask & 15);
-    if (s->depth) {
-        if (s->zwrite)
-            wm = (GPU_WRITEMASK)(wm | GPU_WRITE_DEPTH);
-        C3D_DepthTest(true, test_func(s->ztest), wm);
-    } else {
-        C3D_DepthTest(false, GPU_ALWAYS, wm);
+    if (!o || o->target != s->target || o->sc_x0 != s->sc_x0 || o->sc_y0 != s->sc_y0 ||
+        o->sc_x1 != s->sc_x1 || o->sc_y1 != s->sc_y1) {
+        int x0 = (int)(s->sc_x0 * t->sx), y0 = (int)(s->sc_y0 * t->sy);
+        int x1 = (int)((s->sc_x1 + 1) * t->sx + 0.5f), y1 = (int)((s->sc_y1 + 1) * t->sy + 0.5f);
+        if (x1 > RT_W) x1 = RT_W;
+        if (y1 > RT_H) y1 = RT_H;
+        if (x0 <= 0 && y0 <= 0 && x1 >= RT_W && y1 >= RT_H)
+            C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+        else
+            C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)x0, (u32)y0, (u32)x1, (u32)y1);
     }
-    if (s->atest == GSHW_ALWAYS)
-        C3D_AlphaTest(false, GPU_ALWAYS, 0);
-    else
-        C3D_AlphaTest(true, test_func(s->atest), (int)dbl(s->aref));
+
+    if (!o || !o->depth != !s->depth || o->zwrite != s->zwrite || o->ztest != s->ztest ||
+        o->color_mask != s->color_mask) {
+        GPU_WRITEMASK wm = (GPU_WRITEMASK)(s->color_mask & 15);
+        if (s->depth) {
+            if (s->zwrite)
+                wm = (GPU_WRITEMASK)(wm | GPU_WRITE_DEPTH);
+            C3D_DepthTest(true, test_func(s->ztest), wm);
+        } else {
+            C3D_DepthTest(false, GPU_ALWAYS, wm);
+        }
+    }
+    if (!o || o->atest != s->atest || o->aref != s->aref) {
+        if (s->atest == GSHW_ALWAYS)
+            C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        else
+            C3D_AlphaTest(true, test_func(s->atest), (int)dbl(s->aref));
+    }
 
     static const GPU_BLENDEQUATION eq[3] = { GPU_BLEND_ADD, GPU_BLEND_SUBTRACT,
                                              GPU_BLEND_REVERSE_SUBTRACT };
-    if (s->blend) {
-        C3D_AlphaBlend(eq[s->bop % 3], GPU_BLEND_ADD, blend_factor(s->bsrc),
-                       blend_factor(s->bdst), GPU_ONE, GPU_ZERO);
-        u32 a = dbl(s->bfix);
-        C3D_BlendingColor(a | a << 8 | a << 16 | a << 24);
-    } else {
-        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    if (!o || o->blend != s->blend || o->bop != s->bop || o->bsrc != s->bsrc ||
+        o->bdst != s->bdst || o->bfix != s->bfix) {
+        if (s->blend) {
+            C3D_AlphaBlend(eq[s->bop % 3], GPU_BLEND_ADD, blend_factor(s->bsrc),
+                           blend_factor(s->bdst), GPU_ONE, GPU_ZERO);
+            u32 a = dbl(s->bfix);
+            C3D_BlendingColor(a | a << 8 | a << 16 | a << 24);
+        } else {
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+        }
     }
 
     set_combiner(s);
-    if (s->tme && s->tex) {
+    if (s->tme && s->tex &&
+        (!o || !o->tme || o->tex != s->tex || o->linear != s->linear ||
+         o->clamp_s != s->clamp_s || o->clamp_t != s->clamp_t)) {
         PTex *x = s->tex;
         C3D_TexSetFilter(&x->tex, (s->linear & 1) ? GPU_LINEAR : GPU_NEAREST,
                          (s->linear & 2) ? GPU_LINEAR : GPU_NEAREST);
@@ -408,6 +427,8 @@ static void apply(const GSHwState *s)
                        s->clamp_t ? GPU_CLAMP_TO_EDGE : GPU_REPEAT);
         C3D_TexBind(0, &x->tex);
     }
+    s_app = *s;
+    s_app_ok = 1;
 }
 
 /* the vertex conversion for one state (s_pv_serial): the scale to clip
@@ -615,7 +636,7 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
             (float)w / pw, (float)h / ph, RT_W, RT_H);
     seq(6);
     flush();
-    s_cur_ok = 0;
+    s_cur_ok = s_app_ok = 0;
     be_tex_free(x2);
 }
 
@@ -633,7 +654,7 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
     C3D_RenderTargetClear(s_top, C3D_CLEAR_ALL, clr, 0);
     C3D_FrameDrawOn(s_top);
     s_cur_t = NULL;
-    s_cur_ok = 0;
+    s_cur_ok = s_app_ok = 0;
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
@@ -717,6 +738,47 @@ static const GSHwBackend s_be = {
     be_download, be_upload, be_present, be_batch, be_batch_done,
 };
 
+/* prof=1: the back end's time by callback (GSPicaStats.cb_ticks/cb_calls);
+ * the rest of the GS stage's time is the front end (gs/, gs_hw.c) */
+static int s_prof;
+static u64 s_cb_ticks[GSPICA_NCB], s_cb_calls[GSPICA_NCB];
+#define PROF_BEGIN(k) u64 t0_ = s_prof ? svcGetSystemTick() : 0
+#define PROF_END(k) do { if (s_prof) { s_cb_ticks[k] += svcGetSystemTick() - t0_; \
+                                        s_cb_calls[k]++; } } while (0)
+
+static void *pf_target_create(uint32_t fbp, uint32_t fbw, int psm)
+{ PROF_BEGIN(0); void *r = be_target_create(fbp, fbw, psm); PROF_END(0); return r; }
+static void *pf_depth_create(uint32_t zbp, uint32_t fbw, int psm)
+{ PROF_BEGIN(0); void *r = be_depth_create(zbp, fbw, psm); PROF_END(0); return r; }
+static void pf_draw(const GSHwState *st, const GSHwVertex *v, int n)
+{ PROF_BEGIN(1); be_draw(st, v, n); PROF_END(1); }
+static void *pf_tex_create(const uint32_t *rgba, int w, int h)
+{ PROF_BEGIN(2); void *r = be_tex_create(rgba, w, h); PROF_END(2); return r; }
+static void pf_tex_free(void *t)
+{ PROF_BEGIN(2); be_tex_free(t); PROF_END(2); }
+static int pf_download(void *t, int x, int y, int w, int h, uint32_t *rgba)
+{ PROF_BEGIN(3); int r = be_download(t, x, y, w, h, rgba); PROF_END(3); return r; }
+static void pf_upload(void *t, int x, int y, int w, int h, const uint32_t *rgba)
+{ PROF_BEGIN(4); be_upload(t, x, y, w, h, rgba); PROF_END(4); }
+static void pf_present(const GSHwCircuit *c, int n, uint32_t bg)
+{ PROF_BEGIN(5); be_present(c, n, bg); PROF_END(5); }
+static GSHwOutVertex *pf_batch(const GSHwState *st, int nv, int ni, uint16_t **idx,
+                               uint32_t *base, GSHwXform *xf)
+{ PROF_BEGIN(6); GSHwOutVertex *r = be_batch(st, nv, ni, idx, base, xf); PROF_END(6); return r; }
+static void pf_batch_done(int nv, int ni)
+{ PROF_BEGIN(7); be_batch_done(nv, ni); PROF_END(7); }
+
+static const GSHwBackend s_be_prof = {
+    pf_target_create, pf_depth_create, pf_draw, pf_tex_create, pf_tex_free,
+    pf_download, pf_upload, pf_present, pf_batch, pf_batch_done,
+};
+
+void gs_pica_set_prof(int on)
+{
+    s_prof = on;
+    gs_hw_set_backend(on ? &s_be_prof : &s_be);
+}
+
 static void hw_log(const char *line)
 {
     printf("%s\n", line);
@@ -769,6 +831,9 @@ void gs_pica_stats(GSPicaStats *s)
     s->wait_ticks = s_wait_ticks;
     s->frames = s_frames;
     s->draws = s_draws;
+    s->splits = s_splits;
+    memcpy(s->cb_ticks, s_cb_ticks, sizeof s_cb_ticks);
+    memcpy(s->cb_calls, s_cb_calls, sizeof s_cb_calls);
 }
 
 void gs_pica_exit(void)
