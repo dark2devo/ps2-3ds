@@ -21,7 +21,14 @@ typedef struct GSPicaStats {
     uint64_t frames, draws;
     uint64_t splits;       /* frames ended early: arena or command buffer full */
     uint64_t cb_ticks[GSPICA_NCB], cb_calls[GSPICA_NCB];
+    /* citro3d's per-frame timers, in microseconds, summed over frames:
+     * GPU drawing time (C3D_GetDrawingTime) and the CPU time between
+     * C3D_FrameBegin and C3D_FrameEnd (C3D_GetProcessingTime) */
+    uint64_t gpu_draw_us, gpu_cpu_us, gpu_timed;
+    uint32_t gpu_draw_max_us;   /* the slowest frame since the last
+                                   gs_pica_stats_reset_max() */
 } GSPicaStats;
+void gs_pica_stats_reset_max(void);
 void gs_pica_set_prof(int on);
 void gs_pica_stats(GSPicaStats *s);
 void gs_pica_exit(void);

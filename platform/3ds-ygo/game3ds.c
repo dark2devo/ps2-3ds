@@ -321,6 +321,15 @@ static void read_input(void)
     s_sticks[1] = axis(-cs.dy, 156);
     s_sticks[2] = axis(cp.dx, 156);
     s_sticks[3] = axis(-cp.dy, 156);
+    /* the PS2 game has no touch screen: a tap on the bottom screen writes
+     * a numbered marker to the log, to tie the numbers to a scene */
+    if (hidKeysDown() & KEY_TOUCH) {
+        static unsigned marks;
+        printf("MARK %u at vsync %u (bottom screen tapped)\n", ++marks,
+               (unsigned)rt.vsync_count);
+        fflush(stdout);
+        fprintf(stderr, "\x1b[14;1H\x1b[2Kmark %u logged", marks);
+    }
     if ((held & (KEY_START | KEY_SELECT)) == (KEY_START | KEY_SELECT)) {
         printf("user exit (START+SELECT) at vsync %u\n", (unsigned)rt.vsync_count);
         rt.quit = 1;
@@ -470,6 +479,30 @@ static void report_pica(const Snap *a, const Snap *b, const char *what,
 }
 
 /* the split of a stretch of wall time a..b, to the log and (row) bottom */
+/* GPU time from citro3d's frame timers (real hardware: Azahar reports
+ * its own host timing here, so read these numbers on a console only):
+ * per GPU frame, the drawing time (avg, max) and the CPU time citro3d saw
+ * between frame begin and end; "GPU busy" is drawing time over wall time */
+static void report_gpu(const Snap *a, const Snap *b, const char *what,
+                       double wall)
+{
+    if (!s_hw)
+        return;
+    uint64_t n = b->pica.gpu_timed - a->pica.gpu_timed;
+    if (!n)
+        return;
+    double draw = (double)(b->pica.gpu_draw_us - a->pica.gpu_draw_us);
+    double cpu = (double)(b->pica.gpu_cpu_us - a->pica.gpu_cpu_us);
+    double wall_us = wall * 1e6 / (double)TICKS_PER_SEC;
+    /* the max is reset after every once-a-second report */
+    double mx = what[0] == 'l' ? b->pica.gpu_draw_max_us / 1000.0 : 0.0;
+    printf("  gpu time %s: %llu frames, draw avg %.2f ms max %.2f ms, "
+           "cpu-in-frame avg %.2f ms, GPU busy %.1f%%, splits %llu\n", what,
+           (unsigned long long)n, draw / n / 1000.0, mx, cpu / n / 1000.0,
+           draw * 100.0 / wall_us,
+           (unsigned long long)(b->pica.splits - a->pica.splits));
+}
+
 static void report(const Snap *a, const Snap *b, const char *what, int row)
 {
     double wall = (double)(b->tick - a->tick);
@@ -510,6 +543,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                (wall - busy) * 100 / wall);
         printf("  gpu %s: %u draw calls\n", what,
                (unsigned)(b->draws - a->draws));
+        report_gpu(a, b, what, wall);
         report_pica(a, b, what, wall);
         fflush(stdout);
         fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row,
@@ -533,6 +567,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
         printf("  gpu %s: %u draw calls, GPU wait %.1f%% (in GS/present)\n", what,
                (unsigned)(b->draws - a->draws),
                (double)(b->gpu_wait - a->gpu_wait) * 100 / wall);
+    report_gpu(a, b, what, wall);
     report_pica(a, b, what, wall);
     fflush(stdout);
     fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row, what,
@@ -580,6 +615,8 @@ static void on_frame(uint32_t vsync, void *user)
         snap(&cur);
         report(&s_prev, &cur, "last s", 7);
         report(&s_first, &cur, "run", 10);
+        if (s_hw)
+            gs_pica_stats_reset_max();
         fprintf(stderr, "\x1b[13;1H\x1b[2Kvsync %u  steps %u  flips %u",
                 (unsigned)cur.vsync, (unsigned)cur.steps, (unsigned)cur.flips);
         s_prev = cur;
@@ -689,6 +726,17 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                want_hw ? "hw" : "sw", want_threads,
                (unsigned long long)cfg.max_vsyncs, s_nshots, cfg.prof_detail,
                cfg.frameskip);
+    }
+    {
+        /* the console, for logs from real hardware */
+        bool n3ds = false;
+        APT_CheckNew3DS(&n3ds);
+        printf("hw: %s, app memory free %lu KB, linear free %lu KB, "
+               "VRAM free %lu KB, build %s %s\n",
+               n3ds ? "New 3DS" : "Old 3DS",
+               (unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) >> 10),
+               (unsigned long)(linearSpaceFree() >> 10),
+               (unsigned long)(vramSpaceFree() >> 10), __DATE__, __TIME__);
     }
     hidScanInput();
     if (hidKeysHeld() & KEY_R)

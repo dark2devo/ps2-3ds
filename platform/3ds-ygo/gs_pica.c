@@ -83,6 +83,8 @@ static PTarget *s_cur_t;
 static PTex *s_free[MAX_TEX_FREE];
 static int s_nfree;
 static u64 s_wait_ticks, s_frames, s_draws, s_splits;
+static u64 s_gpu_draw_us, s_gpu_cpu_us, s_gpu_timed;
+static u32 s_gpu_draw_max_us;
 static int s_shot_pending;
 static char s_shot_path[96];
 static u32 s_combiner_key[8];
@@ -166,6 +168,16 @@ static void frame_end(void)
     C3D_FrameEnd(0);
     s_in_frame = 0;
     s_frames++;
+    /* citro3d times the frame before this one (ms, floats) */
+    float dr = C3D_GetDrawingTime(), pr = C3D_GetProcessingTime();
+    if (dr > 0.0f) {
+        u32 us = (u32)(dr * 1000.0f);
+        s_gpu_draw_us += us;
+        s_gpu_cpu_us += (u64)(pr * 1000.0f);
+        s_gpu_timed++;
+        if (us > s_gpu_draw_max_us)
+            s_gpu_draw_max_us = us;
+    }
 }
 
 /* room for nv more vertices and ni indices, and for the next batch's
@@ -860,8 +872,17 @@ void gs_pica_stats(GSPicaStats *s)
     s->frames = s_frames;
     s->draws = s_draws;
     s->splits = s_splits;
+    s->gpu_draw_us = s_gpu_draw_us;
+    s->gpu_cpu_us = s_gpu_cpu_us;
+    s->gpu_timed = s_gpu_timed;
+    s->gpu_draw_max_us = s_gpu_draw_max_us;
     memcpy(s->cb_ticks, s_cb_ticks, sizeof s_cb_ticks);
     memcpy(s->cb_calls, s_cb_calls, sizeof s_cb_calls);
+}
+
+void gs_pica_stats_reset_max(void)
+{
+    s_gpu_draw_max_us = 0;
 }
 
 void gs_pica_exit(void)

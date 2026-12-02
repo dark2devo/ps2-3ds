@@ -275,3 +275,16 @@ ARM11 time. In order of payoff:
    fixed-point interpolation (not bit-exact against the PC model, so
    behind a switch), span functions specialised per state, a second core
    splitting scanlines.
+
+## Testing on a real New 3DS (speed logs)
+
+Put `threads=2` and `prof=1` in `sdmc:/ygocmc_config.txt`. Every second
+`sdmc:/ygocmc_log.txt` gets a `speed last s` line (vsync/s, the main
+thread's and the VU thread's time split), a `gpu last s` line (draw
+calls) and a `gpu time last s` line from citro3d's frame timers: GPU
+drawing time per frame (average and the slowest), the CPU time between
+frame begin and end, and "GPU busy" (drawing time over wall time). On
+Azahar the GPU numbers are the emulator's own timing; read them on a
+console only. A `hw:` line at the start names the console and its free
+memory. Tapping the bottom screen writes `MARK n at vsync v`, to tie the
+numbers to what was on screen; the game does not use the touch screen.
