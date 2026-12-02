@@ -77,6 +77,9 @@ YGO_LIB	:= $(abspath $(TOPDIR)/../build-ygo/3ds/libygo.a)
 ifneq ($(wildcard $(YGO_LIB)),)
 CFLAGS	+=	-DYGO_HAVE_GAME -I$(TOPDIR)/../platform/3ds-ygo
 LIBS	:= $(YGO_LIB) -lcitro3d -lctru -lm
+# libctru's panics (svcBreak, e.g. a full GPU command buffer) are logged
+# first by __wrap_svcBreak (platform/3ds-ygo/game3ds.c)
+LDFLAGS	+=	-Wl,--wrap=svcBreak
 endif
 
 #---------------------------------------------------------------------------------

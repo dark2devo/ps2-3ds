@@ -160,11 +160,17 @@ static void frame_end(void)
     s_frames++;
 }
 
-/* room for nv more vertices and ni indices: when the arena is full the
- * frame is submitted and the next one waits for it */
+/* room for nv more vertices and ni indices, and for the next batch's
+ * commands: when the arena or the GPU command buffer is nearly full the
+ * frame is submitted and the next one waits for it. A screen with many
+ * small batches and state changes (the Free Battle loading, ~1 400 draws
+ * a field) fills C3D_Init's command buffer before the arena; a full one
+ * is a libctru panic (svcBreak in GPUCMD_AddInternal) */
+#define CMD_SLACK_WORDS 0x4000u     /* 64 KB */
 static void need(int nv, int ni)
 {
-    if (s_used + nv <= MAX_V && s_iused + ni + 8 <= MAX_I)
+    if (s_used + nv <= MAX_V && s_iused + ni + 8 <= MAX_I &&
+        gpuCmdBufOffset + CMD_SLACK_WORDS <= gpuCmdBufSize)
         return;
     frame_end();
     frame_begin();

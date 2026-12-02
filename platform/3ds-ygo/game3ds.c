@@ -54,6 +54,22 @@
 #include "gs_pica.h"
 
 #define INPUT_SCRIPT "sdmc:/ygocmc_input.txt"
+
+/* libctru panics with svcBreak (GPUCMD_AddInternal on a full GPU command
+ * buffer, ...): the app links with --wrap=svcBreak (ygo3ds/Makefile), so
+ * the reason and the caller reach the log before the break */
+void __real_svcBreak(UserBreakType reason);
+void __wrap_svcBreak(UserBreakType reason)
+{
+    u32 *buf, size = 0, off = 0;
+    GPUCMD_GetBuffer(&buf, &size, &off);
+    printf("svcBreak(%d) called from %p (GPU command buffer %lu of %lu "
+           "words); vsync %u\n", (int)reason, __builtin_return_address(0),
+           (unsigned long)off, (unsigned long)size,
+           (unsigned)rt.vsync_count);
+    fflush(stdout);
+    __real_svcBreak(reason);
+}
 /* the memory card in slot 1 (ps2rt/memcard.c, created when missing):
  * beside the disc folder, not in it -- cdvd.c maps every file under
  * sdmc:/YGOCMC/ onto the virtual disc */
