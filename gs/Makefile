@@ -5,7 +5,8 @@ BUILD ?= build
 CORE = gs_mem.c gs_gif.c gs_draw.c gs_display.c gs_hw.c
 OBJ = $(CORE:%.c=$(BUILD)/%.o)
 
-all: $(BUILD)/libgs.a $(BUILD)/gs_tests $(BUILD)/gs_hw_tests $(BUILD)/gsdump_render $(BUILD)/gs_addr_dump $(BUILD)/gs_bench
+all: $(BUILD)/libgs.a $(BUILD)/gs_tests $(BUILD)/gs_hw_tests $(BUILD)/gsdump_render $(BUILD)/gs_addr_dump $(BUILD)/gs_bench \
+     $(BUILD)/gshw_replay
 
 $(BUILD)/%.o: %.c gs.h gs_internal.h gs_hw.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -26,6 +27,9 @@ $(BUILD)/gs_bench: tests/gs_bench.c $(BUILD)/libgs.a
 	$(CC) $(CFLAGS) $< $(BUILD)/libgs.a -lm -o $@
 
 $(BUILD)/gsdump_render: tools/gsdump_render.c tools/png_write.h gs_dump.h $(BUILD)/libgs.a
+	$(CC) $(CFLAGS) $< $(BUILD)/libgs.a -lm -o $@
+
+$(BUILD)/gshw_replay: tools/gshw_replay.c gs_dump.h $(BUILD)/libgs.a
 	$(CC) $(CFLAGS) $< $(BUILD)/libgs.a -lm -o $@
 
 $(BUILD):

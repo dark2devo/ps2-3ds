@@ -1,0 +1,292 @@
+/* gshw_replay.c -- replay a GS stream dump (gs/gs_dump.h) through the
+ * hardware front end (gs_hw.c) with a mock back end, to time the front
+ * end alone and to check that a change to it is exact.
+ *
+ *   gshw_replay DUMP [--fields N] [--repeat R] [--tags]
+ *
+ * The dump is decoded into memory first, so the timing (process CPU time,
+ * the best of R replays) covers only gs_gif_transfer, the front end and
+ * the mock: GIF parsing, registers, state builds, vertex conversion,
+ * texture decoding, downloads and uploads, the per-field present.
+ *
+ * The mock back end hashes everything the front end hands it: the
+ * triangles (each vertex as gs_pica.c would give it to the GPU), the state they are drawn with (the bytes before
+ * GSHwState.serial, hashed again whenever they change), textures,
+ * uploads and the presented circuits. Two front ends that give the same
+ * hash give the back end the same work in the same order, whatever their
+ * batching. --tags prints the PACKED register lists of the stream's
+ * GIFtags by count (what a fast path should cover).
+ */
+#define _POSIX_C_SOURCE 199309L
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "../gs.h"
+#include "../gs_hw.h"
+#include "../gs_dump.h"
+
+typedef struct Rec { int type, path; size_t n; gs_u128 *q; uint32_t reg; uint64_t v; } Rec;
+static Rec *recs;
+static size_t nrec, caprec;
+
+static uint64_t h = 1469598103934665603ull;
+static void hash(const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    while (n--) { h ^= *b++; h *= 1099511628211ull; }
+}
+
+static size_t handles;
+static void *handle(void) { return (void *)(size_t)(16 * ++handles); }
+static unsigned char last_s[offsetof(GSHwState, serial)];
+static int have_s;
+static uint64_t ntris, nstates, ndraws;
+
+static void *m_target(uint32_t fbp, uint32_t fbw, int psm) { hash(&fbp, 4); hash(&fbw, 4); hash(&psm, 4); return handle(); }
+static void *m_depth(uint32_t zbp, uint32_t fbw, int psm) { hash(&zbp, 4); hash(&fbw, 4); hash(&psm, 4); return handle(); }
+static void m_state(const GSHwState *s)
+{
+    if (!have_s || memcmp(last_s, s, sizeof last_s)) {
+        memcpy(last_s, s, sizeof last_s);
+        have_s = 1;
+        nstates++;
+        hash(last_s, sizeof last_s);
+    }
+}
+/* the vertex as platform/3ds-ygo/gs_pica.c hands it to the GPU (clip
+ * coordinates times w), for a target scaled by 0.8 x 1.0 into 512x512 */
+typedef struct PV { float x, y, z, w; uint8_t r, g, b, a; float s, t; } PV;
+static const float kx = 2.0f * 0.8f / 512, ky = 2.0f * 1.0f / 512,
+                   bx = (0.5f * 0.8f) * (2.0f / 512) - 1.0f, by = (0.5f * 1.0f) * (2.0f / 512) - 1.0f;
+static void m_vert(const GSHwState *s, const GSHwVertex *v)
+{
+    PV o;
+    float iu = s->tme ? 1.0f / s->tex_w : 0.0f, iv = s->tme ? 1.0f / s->tex_h : 0.0f;
+    float w = 1.0f / v->q;
+    o.x = (v->x * kx + bx) * w;
+    o.y = (v->y * ky + by) * w;
+    o.z = -v->z * w;
+    o.w = w;
+    o.r = v->r; o.g = v->g; o.b = v->b; o.a = v->a;
+    o.s = v->u * iu;
+    o.t = v->v * iv;
+    hash(&o, sizeof o);
+}
+static void m_draw(const GSHwState *s, const GSHwVertex *v, int n)
+{
+    int i;
+    m_state(s);
+    ndraws++;
+    for (i = 0; i < n; i++) m_vert(s, &v[i]);
+    ntris += (uint64_t)(n / 3);
+}
+static void *m_tex(const uint32_t *rgba, int w, int h_)
+{
+    hash(rgba, (size_t)w * (size_t)h_ * 4);
+    return handle();
+}
+static void m_free(void *t) { hash(&t, sizeof t); }
+static int m_down(void *t, int x, int y, int w, int h_, uint32_t *rgba)
+{
+    (void)t; (void)x; (void)y;
+    memset(rgba, 0, (size_t)w * (size_t)h_ * 4);
+    return 1;
+}
+static void m_up(void *t, int x, int y, int w, int h_, const uint32_t *rgba)
+{
+    hash(&t, sizeof t); hash(&x, 4); hash(&y, 4);
+    hash(rgba, (size_t)w * (size_t)h_ * 4);
+}
+static void m_present(const GSHwCircuit *c, int n, uint32_t bg)
+{
+    int i;
+    for (i = 0; i < n; i++)   /* field by field: the struct has padding */
+        hash(&c[i], offsetof(GSHwCircuit, alpha) + sizeof c[i].alpha);
+    hash(&bg, 4);
+}
+
+static const GSHwBackend mock = { m_target, m_depth, m_draw, m_tex, m_free, m_down, m_up, m_present };
+
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static int replay(int fields)
+{
+    size_t i;
+    int f = 0;
+    gs_init();
+    gs_hw_set_backend(&mock);   /* drops the last replay's textures */
+    h = 1469598103934665603ull;
+    handles = 0;
+    have_s = 0;
+    ntris = nstates = ndraws = 0;
+    for (i = 0; i < nrec && f < fields; i++) {
+        const Rec *r = &recs[i];
+        switch (r->type) {
+        case GSDUMP_PRIV: gs_write_priv(r->reg, r->v); break;
+        case GSDUMP_REG: gs_write_reg((int)r->reg, r->v); break;
+        case GSDUMP_GIF: gs_gif_transfer(r->path ? r->path : 3, r->q, r->n); break;
+        case GSDUMP_VRAM: memcpy(gs_vram(), r->q, GS_VRAM_SIZE); break;
+        case GSDUMP_VSYNC:
+            gs_hw_present();
+            gs_vsync();
+            f++;
+            break;
+        }
+    }
+    return f;
+}
+
+/* ---- --tags: PACKED register lists by count ---- */
+
+typedef struct Tag { uint64_t regs; int nreg, prim; uint64_t tags, loops; } Tag;
+static Tag tags[256];
+static int ntags;
+
+static void tag_seen(uint64_t regs, int nreg, int prim, uint32_t nloop)
+{
+    int i;
+    for (i = 0; i < ntags; i++)
+        if (tags[i].regs == regs && tags[i].nreg == nreg && tags[i].prim == prim) break;
+    if (i == ntags) {
+        if (ntags == 256) return;
+        ntags++;
+        tags[i].regs = regs; tags[i].nreg = nreg; tags[i].prim = prim;
+    }
+    tags[i].tags++;
+    tags[i].loops += nloop;
+}
+
+static int cmp_tag(const void *a, const void *b)
+{
+    uint64_t x = ((const Tag *)a)->loops, y = ((const Tag *)b)->loops;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static void tag_stats(void)
+{
+    /* per path: qwords left in the current tag's data */
+    uint64_t left[4] = { 0 }, prim[4] = { 0 };
+    size_t i, k;
+    int t;
+    for (i = 0; i < nrec; i++) {
+        const Rec *r = &recs[i];
+        int p = r->path & 3;
+        if (r->type == GSDUMP_REG && r->reg == GS_PRIM) prim[1] = prim[2] = prim[3] = r->v;
+        if (r->type != GSDUMP_GIF) continue;
+        for (k = 0; k < r->n; k++) {
+            uint64_t lo = r->q[k].lo, hi = r->q[k].hi;
+            uint32_t nloop;
+            int flg, nreg;
+            if (left[p]) { left[p]--; continue; }
+            nloop = (uint32_t)(lo & 0x7fff);
+            flg = (int)(lo >> 58) & 3;
+            nreg = (int)(lo >> 60) & 15;
+            if (!nreg) nreg = 16;
+            if ((lo >> 46) & 1) prim[p] = (lo >> 47) & 0x7ff;
+            if (flg == 0) {
+                left[p] = (uint64_t)nloop * (uint64_t)nreg;
+                tag_seen(hi & (nreg == 16 ? ~0ull : (1ull << (4 * nreg)) - 1), nreg,
+                         (lo >> 46) & 1 ? (int)prim[p] : -1, nloop);
+            } else if (flg == 1) {
+                left[p] = ((uint64_t)nloop * (uint64_t)nreg + 1) / 2;
+            } else {
+                left[p] = nloop;
+            }
+        }
+    }
+    qsort(tags, (size_t)ntags, sizeof *tags, cmp_tag);
+    printf("PACKED tags: regs (first in the low digit), nreg, PRIM (-1: no PRE), tags, loops\n");
+    for (t = 0; t < ntags && t < 24; t++)
+        printf("  %0*llx %2d %4d %10llu %10llu\n", tags[t].nreg, (unsigned long long)tags[t].regs,
+               tags[t].nreg, tags[t].prim, (unsigned long long)tags[t].tags,
+               (unsigned long long)tags[t].loops);
+}
+
+int main(int argc, char **argv)
+{
+    const char *in = NULL;
+    int fields = 1 << 30, repeat = 3, want_tags = 0, i, f = 0;
+    FILE *fp;
+    gsdump_rec r;
+    uint8_t *buf = NULL;
+    size_t cap = 0;
+    double best = 1e30;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--fields") && i + 1 < argc) fields = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--tags")) want_tags = 1;
+        else if (!in) in = argv[i];
+        else in = NULL, i = argc;
+    }
+    if (!in) {
+        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags]\n");
+        return 2;
+    }
+    fp = fopen(in, "rb");
+    if (!fp || gsdump_check_header(fp)) { fprintf(stderr, "%s: not a GS dump\n", in); return 1; }
+    while (gsdump_read(fp, &r, &buf, &cap) == 1) {
+        Rec *o;
+        size_t k;
+        if (nrec == caprec) {
+            caprec = caprec ? caprec * 2 : 4096;
+            recs = (Rec *)realloc(recs, caprec * sizeof *recs);
+            if (!recs) return 1;
+        }
+        o = &recs[nrec];
+        memset(o, 0, sizeof *o);
+        o->type = r.type;
+        o->path = r.path;
+        switch (r.type) {
+        case GSDUMP_PRIV: case GSDUMP_REG:
+            if (r.len < 16) continue;
+            o->reg = gsdump_get32(buf);
+            o->v = gsdump_get64(buf + 8);
+            break;
+        case GSDUMP_GIF:
+            o->n = r.len / 16;
+            o->q = (gs_u128 *)malloc(o->n * sizeof *o->q + 1);
+            if (!o->q) return 1;
+            for (k = 0; k < o->n; k++) {
+                o->q[k].lo = gsdump_get64(buf + k * 16);
+                o->q[k].hi = gsdump_get64(buf + k * 16 + 8);
+            }
+            break;
+        case GSDUMP_VRAM:
+            if (r.len != GS_VRAM_SIZE) continue;
+            o->q = (gs_u128 *)malloc(GS_VRAM_SIZE);
+            if (!o->q) return 1;
+            memcpy(o->q, buf, GS_VRAM_SIZE);
+            break;
+        case GSDUMP_VSYNC: break;
+        default: continue;
+        }
+        nrec++;
+    }
+    fclose(fp);
+    free(buf);
+    if (want_tags) tag_stats();
+    for (i = 0; i < repeat; i++) {
+        double t = now(), d;
+        f = replay(fields);
+        d = now() - t;
+        if (d < best) best = d;
+    }
+    {
+        const GSHwStats *s = gs_hw_stats();
+        printf("%d field(s), %llu prims, %llu triangles in %llu draw calls, %llu states, "
+               "%llu state builds; best of %d: %.3f s, %.4f ms/field; hash %016llx\n",
+               f, (unsigned long long)s->prims, (unsigned long long)ntris,
+               (unsigned long long)ndraws, (unsigned long long)nstates,
+               (unsigned long long)s->state_builds, repeat, best,
+               f ? best * 1000.0 / f : 0.0, (unsigned long long)h);
+    }
+    return 0;
+}
