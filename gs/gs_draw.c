@@ -1031,31 +1031,34 @@ static void draw_tri(const GSVertex *v0, const GSVertex *v1, const GSVertex *v2)
 
 /* ---- the vertex queue ---- */
 
-void gs_vertex_kick(const GSVertex *v, int draw)
+void gs_vertex_kick(int draw)
 {
     int prim = (int)(gs.prim & 7);
     static const int need[8] = { 1, 2, 2, 3, 3, 3, 2, 1 };
+    const GSVertex *q[3];
     if (prim == 7) return;
-    gs.vq[gs.nv++] = *v;
-    if (gs.nv < need[prim]) return;
-    if (draw && gs_hw_on) {
+    if (++gs.nv < need[prim]) return;
+    if (draw) {
+        int k;
+        for (k = 0; k < gs.nv; k++) q[k] = &gs.vq[gs.qs[k]];
         gs.stats.prims++;
-        gs_hw_kick(prim, gs.vq);
-    } else if (draw) {
-        setup();
-        gs.stats.prims++;
-        switch (prim) {
-        case GS_POINT: draw_point(&gs.vq[0]); break;
-        case GS_LINE: case GS_LINESTRIP: draw_line(&gs.vq[0], &gs.vq[1]); break;
-        case GS_TRIANGLE: case GS_TRISTRIP: case GS_TRIFAN:
-            draw_tri(&gs.vq[0], &gs.vq[1], &gs.vq[2]); break;
-        case GS_SPRITE: draw_sprite(&gs.vq[0], &gs.vq[1]); break;
+        if (gs_hw_on) {
+            gs_hw_kick(prim, q);
+        } else {
+            setup();
+            switch (prim) {
+            case GS_POINT: draw_point(q[0]); break;
+            case GS_LINE: case GS_LINESTRIP: draw_line(q[0], q[1]); break;
+            case GS_TRIANGLE: case GS_TRISTRIP: case GS_TRIFAN:
+                draw_tri(q[0], q[1], q[2]); break;
+            case GS_SPRITE: draw_sprite(q[0], q[1]); break;
+            }
         }
     }
     switch (prim) {
-    case GS_LINESTRIP: gs.vq[0] = gs.vq[1]; gs.nv = 1; break;
-    case GS_TRISTRIP: gs.vq[0] = gs.vq[1]; gs.vq[1] = gs.vq[2]; gs.nv = 2; break;
-    case GS_TRIFAN: gs.vq[1] = gs.vq[2]; gs.nv = 2; break;
+    case GS_LINESTRIP: gs.qs[0] = gs.qs[1]; gs.nv = 1; break;
+    case GS_TRISTRIP: gs.qs[0] = gs.qs[1]; gs.qs[1] = gs.qs[2]; gs.nv = 2; break;
+    case GS_TRIFAN: gs.qs[1] = gs.qs[2]; gs.nv = 2; break;
     default: gs.nv = 0; break;
     }
 }

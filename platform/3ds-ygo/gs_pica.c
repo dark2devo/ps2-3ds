@@ -10,8 +10,11 @@
  *    D24S8 buffer per ZBP, attached to whichever target draws with it.
  *    Window y = GS y; the target is sampled as a texture with t = y / H.
  *  - Vertices: clip coordinates on the CPU (x, y from the window, z = -Z
- *    in [-1, 0], w = 1/Q), RGBA bytes, texcoords; triangles batched per
- *    GSHwState into a linear-memory arena, one C3D_DrawArrays per batch.
+ *    in [-1, 0], w = 1/Q), RGBA bytes, texcoords; indexed triangles batched
+ *    per GSHwState into a linear-memory arena (vertices, then the u16
+ *    indices), one C3D_DrawElements per batch. Strips and fans come
+ *    whole from gs_hw.c (be_batch), each vertex written once, straight
+ *    into the arena.
  *  - Colour: the combiner doubles the alpha it outputs (GS 0x80 -> 0xff),
  *    so the blender's SRC/DST_ALPHA and the alpha test see GS alpha/128.
  *    MODULATE is tex*vtx x2 (alpha x4 with TCC), DECAL tex, HIGHLIGHT a
@@ -37,7 +40,9 @@ extern const u32 gs_pica_shbin_size;
 
 #define RT_W 512
 #define RT_H 512
-#define ARENA_BYTES (1536 * 1024)
+#define ARENA_BYTES (1536 * 1024)          /* vertices: under 65536 */
+#define MAX_V (ARENA_BYTES / (int)sizeof(PV))
+#define MAX_I (3 * MAX_V)
 #define MAX_TEX_FREE 256
 
 #define DISPLAY_TRANSFER_FLAGS                                                    \
@@ -45,7 +50,7 @@ extern const u32 gs_pica_shbin_size;
      GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |                               \
      GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 
-typedef struct PV { float x, y, z, w; u8 r, g, b, a; float s, t; } PV;
+typedef GSHwOutVertex PV;   /* x, y, z, w; r, g, b, a; s, t */
 
 typedef struct PDepth { void *buf; } PDepth;
 typedef struct PTarget {
@@ -62,7 +67,9 @@ static C3D_AttrInfo s_attr;
 static C3D_BufInfo s_buf;
 static C3D_RenderTarget *s_top;
 static PV *s_arena;
-static int s_used, s_first;            /* vertices in the arena, batch start */
+static u16 *s_idx;                     /* the index arena, after the vertices */
+static int s_used;                     /* vertices in the arena */
+static int s_iused, s_ifirst;          /* indices; the batch's first */
 static int s_in_frame;
 static GSHwState s_cur;
 static int s_cur_ok;
@@ -119,7 +126,7 @@ static void frame_begin(void)
     C3D_FrameBegin(0);
     s_wait_ticks += svcGetSystemTick() - t0;
     s_in_frame = 1;
-    s_used = s_first = 0;
+    s_used = s_iused = s_ifirst = 0;
     s_cur_ok = 0;
     s_cur_t = NULL;
     s_combiner_ok = 0;
@@ -135,11 +142,12 @@ static void frame_begin(void)
 
 static void flush(void)
 {
-    if (s_used > s_first) {
-        C3D_DrawArrays(GPU_TRIANGLES, s_first, s_used - s_first);
+    if (s_iused > s_ifirst) {
+        C3D_DrawElements(GPU_TRIANGLES, s_iused - s_ifirst, C3D_UNSIGNED_SHORT, s_idx + s_ifirst);
         s_draws++;
+        /* the next batch's indices 16-byte aligned */
+        s_iused = s_ifirst = (s_iused + 7) & ~7;
     }
-    s_first = s_used;
 }
 
 static void frame_end(void)
@@ -152,14 +160,22 @@ static void frame_end(void)
     s_frames++;
 }
 
-/* room for n more vertices: when the arena is full the frame is
- * submitted and the next one waits for it */
-static void need(int n)
+/* room for nv more vertices and ni indices: when the arena is full the
+ * frame is submitted and the next one waits for it */
+static void need(int nv, int ni)
 {
-    if (s_used + n <= ARENA_BYTES / (int)sizeof(PV))
+    if (s_used + nv <= MAX_V && s_iused + ni + 8 <= MAX_I)
         return;
     frame_end();
     frame_begin();
+}
+
+/* indices for the n vertices just written at s_used (then counted) */
+static void seq(int n)
+{
+    for (int i = 0; i < n; i++)
+        s_idx[s_iused++] = (u16)(s_used + i);
+    s_used += n;
 }
 
 /* ---- the back end ---- */
@@ -397,10 +413,11 @@ static unsigned s_pvc_next;
 static u32 s_pv_serial;
 static float s_kx, s_ky, s_bx, s_by, s_iu, s_iv;
 
-static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
+/* a frame, room, the state applied and its vertex mapping */
+static void prep(const GSHwState *s, int nv, int ni)
 {
     frame_begin();
-    need(n);
+    need(nv, ni);
     if (!s_cur_ok || s->serial != s_cur.serial) {
         if (!s_cur_ok || memcmp(s, &s_cur, offsetof(GSHwState, serial))) {
             flush();
@@ -421,6 +438,33 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
         s_iu = s->tme ? 1.0f / s->tex_w : 0.0f;
         s_iv = s->tme ? 1.0f / s->tex_h : 0.0f;
     }
+}
+
+/* strips and fans from gs_hw.c, written into the arena by it */
+static PV *be_batch(const GSHwState *s, int nv, int ni, uint16_t **idx, uint32_t *base,
+                    GSHwXform *xf)
+{
+    if (nv > MAX_V || ni + 8 > MAX_I)
+        return NULL;
+    prep(s, nv, ni);
+    *idx = s_idx + s_iused;
+    *base = (uint32_t)s_used;
+    xf->kx = s_kx; xf->bx = s_bx;
+    xf->ky = s_ky; xf->by = s_by;
+    xf->kz = -1.0f;
+    xf->ku = s_iu; xf->kv = s_iv;
+    return s_arena + s_used;
+}
+
+static void be_batch_done(int nv, int ni)
+{
+    s_used += nv;
+    s_iused += ni;
+}
+
+static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
+{
+    prep(s, n, n);
     float kx = s_kx, ky = s_ky, bx = s_bx, by = s_by, iu = s_iu, iv = s_iv;
     PV *o = s_arena + s_used;
     for (int i = 0; i < n; i++, o++) {
@@ -448,7 +492,7 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
             s_pvc_next++;
         }
     }
-    s_used += n;
+    seq(n);
 }
 
 static void *be_tex_create(const uint32_t *rgba, int w, int h)
@@ -551,7 +595,7 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
     if (!x2)
         return;
     frame_begin();
-    need(6);
+    need(6, 6);
     flush();
     bind_target(t, NULL);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
@@ -563,7 +607,7 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
     C3D_TexBind(0, &x2->tex);
     quad_pv(s_arena + s_used, x * t->sx, y * t->sy, (x + w) * t->sx, (y + h) * t->sy, 0.0f, 0.0f,
             (float)w / pw, (float)h / ph, RT_W, RT_H);
-    s_used += 6;
+    seq(6);
     flush();
     s_cur_ok = 0;
     be_tex_free(x2);
@@ -577,7 +621,7 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
 static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
 {
     frame_begin();
-    need(6 * 2);
+    need(6 * 2, 6 * 2);
     flush();
     u32 clr = ((bg & 255) << 24) | (((bg >> 8) & 255) << 16) | (((bg >> 16) & 255) << 8) | 0xff;
     C3D_RenderTargetClear(s_top, C3D_CLEAR_ALL, clr, 0);
@@ -623,7 +667,7 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
         }
         o[0] = q[0]; o[1] = q[1]; o[2] = q[2];
         o[3] = q[1]; o[4] = q[3]; o[5] = q[2];
-        s_used += 6;
+        seq(6);
         flush();
     }
     frame_end();
@@ -664,7 +708,7 @@ void gs_pica_shot(const char *path)
 
 static const GSHwBackend s_be = {
     be_target_create, be_depth_create, be_draw, be_tex_create, be_tex_free,
-    be_download, be_upload, be_present,
+    be_download, be_upload, be_present, be_batch, be_batch_done,
 };
 
 static void hw_log(const char *line)
@@ -692,11 +736,12 @@ int gs_pica_init(void)
     AttrInfo_AddLoader(&s_attr, 0, GPU_FLOAT, 4);
     AttrInfo_AddLoader(&s_attr, 1, GPU_UNSIGNED_BYTE, 4);
     AttrInfo_AddLoader(&s_attr, 2, GPU_FLOAT, 2);
-    s_arena = linearAlloc(ARENA_BYTES);
+    s_arena = linearAlloc(ARENA_BYTES + MAX_I * sizeof(u16));
     if (!s_arena) {
         printf("gspica: no linear memory for the vertex arena\n");
         return 0;
     }
+    s_idx = (u16 *)((u8 *)s_arena + ARENA_BYTES);
     BufInfo_Init(&s_buf);
     BufInfo_Add(&s_buf, s_arena, sizeof(PV), 3, 0x210);
     gs_hw_set_log(hw_log);

@@ -2,7 +2,7 @@
  * hardware front end (gs_hw.c) with a mock back end, to time the front
  * end alone and to check that a change to it is exact.
  *
- *   gshw_replay DUMP [--fields N] [--repeat R] [--tags]
+ *   gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch]
  *
  * The dump is decoded into memory first, so the timing (process CPU time,
  * the best of R replays) covers only gs_gif_transfer, the front end and
@@ -14,7 +14,8 @@
  * GSHwState.serial, hashed again whenever they change), textures,
  * uploads and the presented circuits. Two front ends that give the same
  * hash give the back end the same work in the same order, whatever their
- * batching. --tags prints the PACKED register lists of the stream's
+ * batching (--no-batch: the back end has no batch(), every triangle goes
+ * through draw()). --tags prints the PACKED register lists of the stream's
  * GIFtags by count (what a fast path should cover).
  */
 #define _POSIX_C_SOURCE 199309L
@@ -28,14 +29,22 @@
 #include "../gs_hw.h"
 #include "../gs_dump.h"
 
-typedef struct Rec { int type, path; size_t n; gs_u128 *q; uint32_t reg; uint64_t v; } Rec;
+typedef struct Rec { int type, path; size_t n, cap; gs_u128 *q; uint32_t reg; uint64_t v; } Rec;
 static Rec *recs;
 static size_t nrec, caprec;
 
 static uint64_t h = 1469598103934665603ull;
 static void hash(const void *p, size_t n)
 {
+    /* FNV-1a over 32-bit words (then the odd bytes): cheap next to the
+     * front end it checks */
     const uint8_t *b = (const uint8_t *)p;
+    for (; n >= 4; n -= 4, b += 4) {
+        uint32_t w;
+        memcpy(&w, b, 4);
+        h ^= w;
+        h *= 1099511628211ull;
+    }
     while (n--) { h ^= *b++; h *= 1099511628211ull; }
 }
 
@@ -108,7 +117,42 @@ static void m_present(const GSHwCircuit *c, int n, uint32_t bg)
     hash(&bg, 4);
 }
 
-static const GSHwBackend mock = { m_target, m_depth, m_draw, m_tex, m_free, m_down, m_up, m_present };
+/* the batched path: the same vertices, hashed triangle by triangle */
+static GSHwOutVertex bv[65536];
+static uint16_t bi[3 * 65536];
+static const GSHwState *bs;
+static GSHwOutVertex *m_batch(const GSHwState *s, int nv, int ni, uint16_t **idx, uint32_t *base,
+                              GSHwXform *xf)
+{
+    if (nv > 65536 || ni > 3 * 65536) return NULL;
+    bs = s;
+    *idx = bi;
+    *base = 7;    /* any base: the indices are taken relative to it */
+    xf->kx = kx; xf->bx = bx; xf->ky = ky; xf->by = by; xf->kz = -1.0f;
+    xf->ku = s->tme ? 1.0f / s->tex_w : 0.0f;
+    xf->kv = s->tme ? 1.0f / s->tex_h : 0.0f;
+    return bv;
+}
+static void m_batch_done(int nv, int ni)
+{
+    int i;
+    (void)nv;
+    if (!ni) return;
+    m_state(bs);
+    ndraws++;
+    for (i = 0; i < ni; i++) {
+        PV o;
+        const GSHwOutVertex *v = &bv[bi[i] - 7];
+        o.x = v->x; o.y = v->y; o.z = v->z; o.w = v->w;
+        o.r = v->r; o.g = v->g; o.b = v->b; o.a = v->a;
+        o.s = v->s; o.t = v->t;
+        hash(&o, sizeof o);
+    }
+    ntris += (uint64_t)(ni / 3);
+}
+
+static GSHwBackend mock = { m_target, m_depth, m_draw, m_tex, m_free, m_down, m_up, m_present,
+                            m_batch, m_batch_done };
 
 static double now(void)
 {
@@ -223,11 +267,12 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--fields") && i + 1 < argc) fields = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tags")) want_tags = 1;
+        else if (!strcmp(argv[i], "--no-batch")) mock.batch = NULL, mock.batch_done = NULL;
         else if (!in) in = argv[i];
         else in = NULL, i = argc;
     }
     if (!in) {
-        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags]\n");
+        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch]\n");
         return 2;
     }
     fp = fopen(in, "rb");
@@ -251,7 +296,25 @@ int main(int argc, char **argv)
             o->v = gsdump_get64(buf + 8);
             break;
         case GSDUMP_GIF:
-            o->n = r.len / 16;
+            /* consecutive records of one path as one transfer (the PC
+             * runner dumps an XGKICK packet a qword per record; on the
+             * 3DS gs_gif_kick takes it whole) */
+            if (nrec && recs[nrec - 1].type == GSDUMP_GIF && recs[nrec - 1].path == r.path) {
+                Rec *pr = &recs[nrec - 1];
+                size_t n = r.len / 16;
+                if (pr->n + n > pr->cap) {
+                    pr->cap = (pr->n + n) * 2;
+                    pr->q = (gs_u128 *)realloc(pr->q, pr->cap * sizeof *pr->q);
+                    if (!pr->q) return 1;
+                }
+                for (k = 0; k < n; k++) {
+                    pr->q[pr->n + k].lo = gsdump_get64(buf + k * 16);
+                    pr->q[pr->n + k].hi = gsdump_get64(buf + k * 16 + 8);
+                }
+                pr->n += n;
+                continue;
+            }
+            o->n = o->cap = r.len / 16;
             o->q = (gs_u128 *)malloc(o->n * sizeof *o->q + 1);
             if (!o->q) return 1;
             for (k = 0; k < o->n; k++) {

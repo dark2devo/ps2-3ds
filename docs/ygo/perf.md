@@ -345,6 +345,72 @@ render target over the CLUT is downloaded first, as before), and
 the title/menu GS dump through `gs_hw.c` with a mock `be_draw`: 0.40 ->
 0.38 ms a field. PC frames and Azahar screenshots byte-identical.
 
+## The GS front end in batches
+
+Same SD card, input and Azahar settings as above. At the title and menu
+97 % of the GS primitives come in one kind of GIFtag: PACKED, NREG 3,
+ST, RGBAQ, XYZF2, PRE with PRIM = triangle strip, ~29 loops a tag
+(`gs/build/gshw_replay DUMP --tags`: 2.66 M of the 2.75 M loops in 2 000
+fields). Each loop went through `packed()` three times, `vertex()` built a
+44-byte `GSVertex`, the queue shifted two of them, `gs_hw_kick` converted
+and cached three vertices per triangle and `be_draw` was called per
+triangle, which looked each vertex up again and wrote three 32-byte
+vertices into the arena.
+
+* **A PACKED fast path** (`gs_gif.c` recognises the tag; `gs_hw.c`
+  `gs_hw_packed_stq`): whole loops are decoded straight from the qwords
+  into the back end's vertex format, each vertex once, and the triangles
+  of the run go to the back end as indices in one batch (`batch` /
+  `batch_done` in `GSHwBackend`; a batch ends only at a fog change, a
+  state build or the end of the run). Flat shading writes three vertices
+  per triangle in the last one's colour; ADC, strips, fans and lists keep
+  the register path's queue semantics, and the registers and the queue
+  are left as the register path would leave them.
+* **Vertices straight into the arena**: `gs_pica.c` hands out arena space
+  and the clip-space mapping (`GSHwXform`); the arena is now drawn with
+  `C3D_DrawElements` (u16 indices after the vertices), so a strip vertex
+  is written once instead of three times. `be_draw`, uploads and the
+  present write sequential indices.
+* **A ring for the vertex queue**: the register path writes a vertex
+  into a free slot of `gs.vq[4]` and moves slot numbers (`gs.qs`), no
+  struct copies.
+* **PRIM writes** (a PRE in every strip's GIFtag) no longer count as a
+  state change unless PRMODECONT = 1 and the attribute bits change: state
+  builds over the 2 000 fields 93 859 -> 19 268.
+
+`gs/tools/gshw_replay` (new) replays a GS dump through `gs_hw.c` with a
+mock back end that hashes every vertex as `gs_pica.c` gives it to the GPU,
+every state, texture, upload and present; consecutive PATH1 records are
+joined into one transfer, as `gs_gif_kick` gets them. On the title/menu
+dump (2 000 fields, -O2, desktop x86): 0.097 -> 0.083 ms a field (the
+mock's hashing included), hash unchanged against the previous front end;
+`gs_hw_tests` checks the batched path against `draw()` for strips, fans
+and lists, Gouraud and flat, with ADC, fog changes and a tag split across
+transfers.
+
+Azahar, 100 % clock, vsync/s:
+
+| build | serial: title / menu | threads=2: title / menu |
+|---|---|---|
+| before (b0eccda) | 23.84 / 23.97 | 40.98 / 43.08 |
+| GS front end in batches | **28.59 / 28.50** | **42.25 / 42.29** |
+
+Where the time goes with `threads=2` now (% of emulated wall time per core,
+`prof=1`):
+
+| screen | main: EE + runtime | sound | GS front end + citro3d | present | other wait | idle | core 2: VU1 | VIF1 parser, rest | idle |
+|---|---|---|---|---|---|---|---|---|---|
+| title | 31.0 | 9.3 | 26.4 (was 55.5) | 1.2 | 1.7 | 30.4 | 74.4 | 14.3 | 11.2 |
+| menu | 32.5 | 9.3 | 25.2 (was 55.3) | 1.2 | 1.7 | 30.1 | 75.1 | 14.5 | 10.4 |
+
+The GS front end's share of the main thread halved, and the serial mode
+gained 20 %; with `threads=2` the main thread now idles 30 % and core 2
+(VU1 + VIF1, ~89 % busy) is the limit, so the threaded speed barely
+moved. Screenshots at vsyncs 1400 and 1900 byte-identical to the previous
+build's in both modes; PC frames, `index.txt` and the `--wav` output
+byte-identical (title/menu 2 000 vsyncs, campaign 3 000), serial and
+`--threads 2`.
+
 ## What is left, and the next steps
 
 After the steps above, Azahar at a 100 % clock, title and menu: serial

@@ -116,6 +116,17 @@ typedef struct GSHwVertex {
     uint32_t id;
 } GSHwVertex;
 
+/* The batched path (optional). A vertex as the back end's GPU takes it:
+ * with w = 1/q (GSHwVertex), x = (x*kx + bx)*w, y = (y*ky + by)*w,
+ * z = (z*kz)*w, s = u*ku, t = v*kv (GSHwXform, per state), colour as in
+ * GSHwVertex. */
+typedef struct GSHwOutVertex {
+    float x, y, z, w;
+    uint8_t r, g, b, a;
+    float s, t;
+} GSHwOutVertex;
+typedef struct GSHwXform { float kx, bx, ky, by, kz, ku, kv; } GSHwXform;
+
 /* A display circuit for the back end's compose step: the window
  * (x, y, w, h) of a target, placed at (dx, dy, dw, dh) on a 0..1 canvas,
  * blended with alpha (0..255) over what is under it (or fixed when
@@ -144,6 +155,17 @@ typedef struct GSHwBackend {
     void (*upload)(void *target, int x, int y, int w, int h, const uint32_t *rgba);
     /* show the circuits (0, 1 or 2, circuit 2 first) over bg (0x00BBGGRR) */
     void (*present)(const GSHwCircuit *c, int n, uint32_t bg);
+    /* Optional (both or neither): indexed triangles straight into the
+     * back end's vertex memory, for whole strips and fans (the PACKED
+     * ST/RGBAQ/XYZ lists). batch: room for nv vertices and ni indices
+     * drawn with state s; *idx gets the index array, *base the index of
+     * the first vertex, *xf the state's mapping. batch_done: how many
+     * were written (the triangles are drawn in index order, after
+     * everything handed over before). No other back-end call comes
+     * between the two. */
+    GSHwOutVertex *(*batch)(const GSHwState *s, int nv, int ni, uint16_t **idx,
+                            uint32_t *base, GSHwXform *xf);
+    void (*batch_done)(int nv, int ni);
 } GSHwBackend;
 
 /* Installs (or with NULL removes) the back end; resets the front end's

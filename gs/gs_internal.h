@@ -84,6 +84,7 @@ typedef struct GSPath {
     int flg, nreg, eop, pre;
     u32 nloop;         /* loops left */
     int reg;           /* next register in the loop */
+    int stq;           /* PACKED ST, RGBAQ, XYZF2 (4) or XYZ2 (5), else 0 */
     u8 regs[16];
     u64 prim;
 } GSPath;
@@ -110,7 +111,10 @@ typedef struct GSState {
     GSContext ctx[2];
     float packed_q;    /* PACKED ST's Q, applied by the next RGBAQ */
     /* vertex queue */
-    GSVertex vq[3];
+    /* the vertex queue: gs.vq[gs.qs[0..nv-1]], oldest first (a ring of
+     * slots, so a strip moves slot numbers, not vertices) */
+    GSVertex vq[4];
+    u8 qs[4];
     int nv;
     u32 vid;           /* the last vertex's id */
     /* CLUT buffer: 512 halfwords (a CT32 entry is lo at i, hi at i+256) */
@@ -140,7 +144,18 @@ void gs_clut_load(u64 tex0);                /* on TEX0/TEX2 with CLD */
 u32 gs_rect_newest(u32 bp, u32 bw, int psm, int x0, int x1, int y0, int y1);
 
 /* gs_draw.c */
-void gs_vertex_kick(const GSVertex *v, int draw);
+void gs_vertex_kick(int draw);
+
+/* the queue slot for the next vertex (gs_vertex_kick then takes it) */
+static inline GSVertex *gs_vq_new(void)
+{
+    unsigned used = 0;
+    int i;
+    for (i = 0; i < gs.nv; i++) used |= 1u << gs.qs[i];
+    i = !(used & 1) ? 0 : !(used & 2) ? 1 : !(used & 4) ? 2 : 3;
+    gs.qs[gs.nv & 3] = (u8)i;
+    return &gs.vq[i];
+}
 
 /* the raw decoded-texture cache of gs_draw.c: level 0 of a texture read
  * out of the swizzled memory into a linear array of its stored values
@@ -157,7 +172,12 @@ const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h);
 
 /* gs_hw.c: the hardware back end's front end (gs_hw.h) */
 extern int gs_hw_on;
-void gs_hw_kick(int prim, const GSVertex *vq);
+void gs_hw_kick(int prim, const GSVertex *const *vq);
+/* the back end takes batches: gs_hw_packed_stq may be used */
+extern int gs_hw_fast;
+/* loops PACKED loops of ST, RGBAQ, XYZF2 (xyz 4) or XYZ2 (5), for a
+ * triangle, strip or fan; 0: not taken (use the register path) */
+int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz);
 /* local memory about to be read / just written on the CPU side: a
  * rectangle (inclusive pixel bounds) of a buffer */
 enum { GSHW_RD_TEXTURE, GSHW_RD_CLUT, GSHW_RD_LOCAL_HOST, GSHW_RD_LOCAL_LOCAL };

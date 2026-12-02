@@ -121,21 +121,21 @@ static float f32(u32 bits) { float f; memcpy(&f, &bits, 4); return f; }
 
 static void vertex(u64 xy, u32 z, int fog, int has_fog, int kick)
 {
-    GSVertex v;
-    v.x = (s32)(xy & 0xffff);
-    v.y = (s32)((xy >> 16) & 0xffff);
-    v.z = z;
+    GSVertex *v = gs_vq_new();
+    v->x = (s32)(xy & 0xffff);
+    v->y = (s32)((xy >> 16) & 0xffff);
+    v->z = z;
     if (has_fog) gs.fog = (u64)(fog & 0xff) << 56;
-    v.f = (u8)(gs.fog >> 56);
-    v.r = (u8)gs.rgbaq; v.g = (u8)(gs.rgbaq >> 8);
-    v.b = (u8)(gs.rgbaq >> 16); v.a = (u8)(gs.rgbaq >> 24);
-    v.q = f32((u32)(gs.rgbaq >> 32));
-    v.s = f32((u32)gs.st);
-    v.t = f32((u32)(gs.st >> 32));
-    v.u = GS_BITS(gs.uv, 0, 14);
-    v.v = GS_BITS(gs.uv, 16, 14);
-    v.id = ++gs.vid;
-    gs_vertex_kick(&v, kick);
+    v->f = (u8)(gs.fog >> 56);
+    v->r = (u8)gs.rgbaq; v->g = (u8)(gs.rgbaq >> 8);
+    v->b = (u8)(gs.rgbaq >> 16); v->a = (u8)(gs.rgbaq >> 24);
+    v->q = f32((u32)(gs.rgbaq >> 32));
+    v->s = f32((u32)gs.st);
+    v->t = f32((u32)(gs.st >> 32));
+    v->u = GS_BITS(gs.uv, 0, 14);
+    v->v = GS_BITS(gs.uv, 16, 14);
+    v->id = ++gs.vid;
+    gs_vertex_kick(kick);
 }
 
 static void write_tex0(int c, u64 v)
@@ -146,8 +146,11 @@ static void write_tex0(int c, u64 v)
 
 void gs_write_reg(int addr, uint64_t v)
 {
-    if (addr != GS_RGBAQ && addr != GS_ST && addr != GS_UV && addr != GS_FOG &&
-        (addr < GS_XYZF2 || addr > GS_XYZ2) && addr != GS_XYZF3 && addr != GS_XYZ3)
+    /* PRIM: only its attribute bits under PRMODECONT 1 are state (a
+     * GIFtag's PRE writes it for every strip) */
+    if (addr == GS_PRIM ? (gs.prmodecont & 1) && ((v ^ gs.prim) & 0x7f8)
+        : addr != GS_RGBAQ && addr != GS_ST && addr != GS_UV && addr != GS_FOG &&
+          (addr < GS_XYZF2 || addr > GS_XYZ2) && addr != GS_XYZF3 && addr != GS_XYZ3)
         gs.regs_gen++;
     switch (addr) {
     case GS_PRIM: gs.prim = v & 0x7ff; gs.nv = 0; break;
@@ -270,6 +273,9 @@ static void start_tag(GSPath *p, const gs_u128 *q)
     p->nreg = nreg ? nreg : 16;
     for (i = 0; i < 16; i++) p->regs[i] = (u8)((q->hi >> (4 * i)) & 15);
     p->reg = 0;
+    /* ST, RGBAQ, XYZF2/XYZ2: the batched path of gs_hw.c can take it */
+    p->stq = p->flg == 0 && p->nreg == 3 && (q->hi & 0xff) == 0x12 &&
+             (p->regs[2] == 4 || p->regs[2] == 5) ? p->regs[2] : 0;
     if (p->pre && p->flg != 2) gs_write_reg(GS_PRIM, p->prim);
     p->active = p->nloop > 0;
 }
@@ -293,6 +299,15 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
         }
         switch (p->flg) {
         case 0: /* PACKED: one register per qword */
+            if (p->stq && p->reg == 0 && gs_hw_fast && n - i >= 3) {
+                u32 k = (u32)((n - i) / 3);
+                if (k > p->nloop) k = p->nloop;
+                if (gs_hw_packed_stq(&qw[i], k, p->stq)) {
+                    i += 3 * (size_t)k;
+                    p->nloop -= k;
+                    break;
+                }
+            }
             packed(p->regs[p->reg], &qw[i++]);
             if (++p->reg == p->nreg) { p->reg = 0; p->nloop--; }
             break;

@@ -44,7 +44,8 @@ static int m_down(void *t, int x, int y, int w, int h, uint32_t *rgba)
 static void m_up(void *t, int x, int y, int w, int h, const uint32_t *rgba) { (void)t; (void)x; (void)y; (void)w; (void)h; (void)rgba; nup++; }
 static void m_present(const GSHwCircuit *c, int n, uint32_t bg) { memcpy(lastc, c, sizeof(GSHwCircuit) * (size_t)n); lastn = n; (void)bg; npresent++; }
 
-static const GSHwBackend mock = { m_target, m_depth, m_draw, m_tex, m_free, m_down, m_up, m_present };
+static const GSHwBackend mock = { m_target, m_depth, m_draw, m_tex, m_free, m_down, m_up, m_present,
+                                  NULL, NULL };
 
 static void reg(int a, uint64_t v) { gs_write_reg(a, v); }
 
@@ -60,6 +61,67 @@ static void base_state(void)
 
 static void vtx(int x, int y, uint32_t z) { reg(GS_XYZ2, (uint64_t)((x + 1728) * 16) | (uint64_t)((y + 1824) * 16) << 16 | (uint64_t)z << 32); }
 static void tri3(void) { vtx(30, 30, 1); vtx(40, 30, 1); vtx(30, 40, 1); }
+
+/* ---- the batched PACKED path against draw(): same triangles ---- */
+
+static GSHwOutVertex cap[2][256];
+static int ncap[2], capk;
+static GSHwOutVertex bbuf[512];
+static uint16_t bidx[1024];
+static void c_out(const GSHwState *s, const GSHwVertex *v)
+{
+    GSHwOutVertex *o = &cap[capk][ncap[capk]++ & 255];
+    float w = 1.0f / v->q, iu = s->tme ? 1.0f / s->tex_w : 0.0f, iv = s->tme ? 1.0f / s->tex_h : 0.0f;
+    o->x = (v->x * 0.5f + 0.25f) * w; o->y = (v->y * 0.75f - 1.0f) * w; o->z = -v->z * w; o->w = w;
+    o->r = v->r; o->g = v->g; o->b = v->b; o->a = v->a;
+    o->s = v->u * iu; o->t = v->v * iv;
+}
+static void c_draw(const GSHwState *s, const GSHwVertex *v, int n) { int i; for (i = 0; i < n; i++) c_out(s, &v[i]); }
+static GSHwOutVertex *c_batch(const GSHwState *s, int nv, int ni, uint16_t **idx, uint32_t *base, GSHwXform *xf)
+{
+    if (nv > 512 || ni > 1024) return NULL;
+    *idx = bidx; *base = 3;
+    xf->kx = 0.5f; xf->bx = 0.25f; xf->ky = 0.75f; xf->by = -1.0f; xf->kz = -1.0f;
+    xf->ku = s->tme ? 1.0f / s->tex_w : 0.0f; xf->kv = s->tme ? 1.0f / s->tex_h : 0.0f;
+    return bbuf;
+}
+static void c_done(int nv, int ni) { int i; (void)nv; for (i = 0; i < ni; i++) cap[1][ncap[1]++ & 255] = bbuf[bidx[i] - 3]; }
+
+static void packed_run(int k, uint64_t prim, int flat)
+{
+    static const GSHwBackend a = { m_target, m_depth, c_draw, m_tex, m_free, m_down, m_up, m_present, NULL, NULL };
+    static const GSHwBackend b = { m_target, m_depth, c_draw, m_tex, m_free, m_down, m_up, m_present, c_batch, c_done };
+    gs_u128 q[1 + 3 * 9];
+    int i;
+    capk = k;
+    ncap[k] = 0;
+    gs_init();
+    gs_hw_set_backend(k ? &b : &a);
+    base_state();
+    reg(GS_PRMODECONT, 0);
+    reg(GS_PRMODE, (flat ? 0 : 1u << 3) | 1u << 5);    /* fog: F changes split batches */
+    /* GIFtag: NLOOP 9, EOP, PRE, PRIM, PACKED, NREG 3: ST RGBAQ XYZF2 */
+    q[0].lo = 9 | 1u << 15 | 1ull << 46 | prim << 47 | 3ull << 60;
+    q[0].hi = 0x412;
+    for (i = 0; i < 9; i++) {
+        float st[3] = { 0.1f * (float)i, 0.5f, 1.0f + 0.25f * (float)i };
+        uint32_t b0, b1, b2;
+        memcpy(&b0, &st[0], 4); memcpy(&b1, &st[1], 4); memcpy(&b2, &st[2], 4);
+        q[1 + 3 * i].lo = b0 | (uint64_t)b1 << 32;
+        q[1 + 3 * i].hi = b2;
+        q[2 + 3 * i].lo = (uint64_t)(10 * i) | (uint64_t)(200 - i) << 32;
+        q[2 + 3 * i].hi = (uint64_t)(5 * i) | (uint64_t)(0x40 + i) << 32;
+        q[3 + 3 * i].lo = (uint64_t)((1728 + 10 * i) * 16) | (uint64_t)((1824 + 7 * (i & 1)) * 16) << 32;
+        q[3 + 3 * i].hi = (uint64_t)(100 + i) << 4 | (uint64_t)(i < 5 ? 3 : 9) << 36 |
+                          (uint64_t)(i == 4) << 47;               /* ADC on vertex 4 */
+    }
+    /* the tag split across two transfers, mid-loop */
+    gs_gif_transfer(3, q, 8);
+    gs_gif_transfer(3, q + 8, 1 + 3 * 9 - 8);
+    /* and the strip carried on by the register path */
+    reg(GS_RGBAQ, 0x80102030ull | 0x3f800000ull << 32);
+    vtx(5, 5, 7);
+}
 
 int main(void)
 {
@@ -172,6 +234,19 @@ int main(void)
           (double)lastc[0].y, (double)lastc[1].w, (double)lastc[1].h);
 
     gs_hw_set_backend(NULL);
+    {
+        static const uint64_t prims[3] = { GS_TRISTRIP, GS_TRIFAN, GS_TRIANGLE };
+        int pi, flat;
+        for (pi = 0; pi < 3; pi++)
+            for (flat = 0; flat < 2; flat++) {
+                packed_run(0, prims[pi], flat);
+                packed_run(1, prims[pi], flat);
+                CHECK(ncap[0] > 0 && ncap[0] == ncap[1] &&
+                      !memcmp(cap[0], cap[1], sizeof(GSHwOutVertex) * (size_t)ncap[0]),
+                      "PACKED batch = draw(): prim %d flat %d, %d / %d vertices",
+                      (int)prims[pi], flat, ncap[0], ncap[1]);
+            }
+    }
     printf("gs_hw: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

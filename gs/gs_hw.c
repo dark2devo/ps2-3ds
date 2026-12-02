@@ -662,12 +662,12 @@ static void quad(GSHwVertex *o, float x0, float y0, float x1, float y1, const GS
     o[3] = c[1]; o[4] = c[3]; o[5] = c[2];
 }
 
-void gs_hw_kick(int prim, const GSVertex *vq)
+void gs_hw_kick(int prim, const GSVertex *const *vq)
 {
     GSHwVertex v[6], a, b;
     int n = prim == GS_TRIANGLE || prim == GS_TRISTRIP || prim == GS_TRIFAN ? 3
           : prim == GS_POINT ? 1 : 2, k;
-    const GSVertex *last = &vq[n - 1];
+    const GSVertex *last = vq[n - 1];
     if (!be) return;
     if (!S_ok || S_gen != gs.regs_gen) {
         S_ok = 0;
@@ -679,13 +679,13 @@ void gs_hw_kick(int prim, const GSVertex *vq)
         S.serial = ++S_serial;
     }
     if (prim == GS_SPRITE || prim == GS_POINT || prim == GS_LINE || prim == GS_LINESTRIP) {
-        conv(&a, &vq[0], S_iip ? &vq[0] : last);
+        conv(&a, vq[0], S_iip ? vq[0] : last);
         conv(&b, last, last);
     }
     switch (prim) {
     case GS_TRIANGLE: case GS_TRISTRIP: case GS_TRIFAN:
         for (k = 0; k < 3; k++) {
-            conv_cached(&v[k], &vq[k]);
+            conv_cached(&v[k], vq[k]);
             if (!S_iip) {
                 v[k].r = last->r; v[k].g = last->g;
                 v[k].b = last->b; v[k].a = last->a;
@@ -723,6 +723,191 @@ void gs_hw_kick(int prim, const GSVertex *vq)
     st.prims++;
     S_t->dirty = 1;
     S_nprims++;
+}
+
+/* ---- the batched path: PACKED ST, RGBAQ, XYZ loops ---- */
+
+int gs_hw_fast;
+
+static GSHwOutVertex *B_v;       /* the open batch (B_v NULL: none) */
+static u16 *B_i;
+static u32 B_base;
+static int B_nv, B_ni, B_cv, B_ci;
+static GSHwXform X;
+
+static void batch_close(void)
+{
+    if (B_v) {
+        be->batch_done(B_nv, B_ni);
+        B_v = NULL;
+    }
+}
+
+/* the back end's vertex of a converted one (as gs_pica.c's be_draw) */
+static inline void out(GSHwOutVertex *o, const GSHwVertex *v)
+{
+    float w = 1.0f / v->q;
+    o->x = (v->x * X.kx + X.bx) * w;
+    o->y = (v->y * X.ky + X.by) * w;
+    o->z = v->z * X.kz * w;
+    o->w = w;
+    o->r = v->r; o->g = v->g; o->b = v->b; o->a = v->a;
+    o->s = v->u * X.ku;
+    o->t = v->v * X.kv;
+}
+
+static float f32b(u32 bits) { float f; memcpy(&f, &bits, 4); return f; }
+
+/* loop j of a PACKED ST, RGBAQ, XYZ run as the register path's vertex()
+ * would queue it (u, v from UV and F from FOG as they are: the run does
+ * not change them, but XYZF2 sets F) */
+static inline void decode(GSVertex *g, const gs_u128 *l, int xyz)
+{
+    u64 lo = l[2].lo, hi = l[2].hi;
+    g->x = (s32)(lo & 0xffff);
+    g->y = (s32)((lo >> 32) & 0xffff);
+    if (xyz == 4) {
+        g->z = (u32)(hi >> 4) & 0xffffff;
+        g->f = (u8)(hi >> 36);
+    } else {
+        g->z = (u32)hi;
+        g->f = (u8)(gs.fog >> 56);
+    }
+    g->r = (u8)l[1].lo; g->g = (u8)(l[1].lo >> 32);
+    g->b = (u8)l[1].hi; g->a = (u8)(l[1].hi >> 32);
+    g->q = f32b((u32)l[0].hi);
+    g->s = f32b((u32)l[0].lo);
+    g->t = f32b((u32)(l[0].lo >> 32));
+    g->u = GS_BITS(gs.uv, 0, 14);
+    g->v = GS_BITS(gs.uv, 16, 14);
+}
+
+/* queue entry src (loop index >= 0, or -1 - slot of gs.vq) as a GSVertex */
+static inline const GSVertex *qv(int src, GSVertex *tmp, const gs_u128 *q, int xyz, u32 vid0)
+{
+    if (src < 0) return &gs.vq[-1 - src];
+    decode(tmp, q + 3 * src, xyz);
+    tmp->id = vid0 + (u32)src + 1;
+    return tmp;
+}
+
+int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
+{
+    int prim = (int)(gs.prim & 7), nq = gs.nv, k;
+    int src[3], idx[3];        /* the queue: source, index in the batch (-1: none) */
+    u32 j, vid0 = gs.vid;
+    GSVertex tmp;
+    if (prim < GS_TRIANGLE || prim > GS_TRIFAN || !be) return 0;
+    for (k = 0; k < nq; k++) { src[k] = -1 - gs.qs[k]; idx[k] = -1; }
+    for (j = 0; j < loops; j++) {
+        const gs_u128 *l = q + 3 * j;
+        int adc = (int)(l[2].hi >> 47) & 1;
+        src[nq] = (int)j;
+        idx[nq] = -1;
+        if (B_v && S_iip && B_nv < B_cv) {
+            /* converted once, as it arrives */
+            GSHwVertex h;
+            decode(&tmp, l, xyz);
+            conv(&h, &tmp, &tmp);
+            out(&B_v[B_nv], &h);
+            idx[nq] = (int)(B_base + (u32)B_nv++);
+        }
+        if (++nq < 3) continue;
+        if (!adc) {
+            const GSVertex *lastg;
+            u8 f = xyz == 4 ? (u8)(l[2].hi >> 36) : (u8)(gs.fog >> 56);
+            gs.stats.prims++;
+            if (!S_ok || S_gen != gs.regs_gen) {
+                batch_close();
+                S_ok = 0;
+                if (!build_state()) goto shift;
+            }
+            if (S_t->up) { batch_close(); apply_pending_upload(S_t); }
+            if (S.fog && S.fogf != f) {
+                batch_close();
+                S.fogf = f;
+                S.serial = ++S_serial;
+            }
+            if (B_v && (B_ni + 3 > B_ci || B_nv + 3 > B_cv)) batch_close();
+            if (!B_v) {
+                int left = (int)(loops - j);
+                if (left > 4096) left = 4096;
+                B_v = be->batch(&S, S_iip ? left + 3 : 3 * left, 3 * left, &B_i, &B_base, &X);
+                if (!B_v) goto shift;
+                B_cv = S_iip ? left + 3 : 3 * left;
+                B_ci = 3 * left;
+                B_nv = B_ni = 0;
+                idx[0] = idx[1] = idx[2] = -1;
+            }
+            if (S_iip) {
+                for (k = 0; k < 3; k++) {
+                    if (idx[k] < 0) {
+                        GSHwVertex h;
+                        const GSVertex *g = qv(src[k], &tmp, q, xyz, vid0);
+                        conv(&h, g, g);
+                        out(&B_v[B_nv], &h);
+                        idx[k] = (int)(B_base + (u32)B_nv++);
+                    }
+                    B_i[B_ni++] = (u16)idx[k];
+                }
+            } else {
+                /* flat: each triangle's vertices in the last one's colour */
+                GSVertex lg;
+                lastg = qv(src[2], &lg, q, xyz, vid0);
+                for (k = 0; k < 3; k++) {
+                    GSHwVertex h;
+                    const GSVertex *g = k == 2 ? lastg : qv(src[k], &tmp, q, xyz, vid0);
+                    conv(&h, g, lastg);
+                    out(&B_v[B_nv], &h);
+                    B_i[B_ni++] = (u16)(B_base + (u32)B_nv++);
+                }
+            }
+            st.prims++;
+            st.tris++;
+            S_t->dirty = 1;
+            S_nprims++;
+        }
+    shift:
+        switch (prim) {
+        case GS_TRISTRIP:
+            src[0] = src[1]; idx[0] = idx[1];
+            src[1] = src[2]; idx[1] = idx[2];
+            nq = 2;
+            break;
+        case GS_TRIFAN:
+            src[1] = src[2]; idx[1] = idx[2];
+            nq = 2;
+            break;
+        default: nq = 0; break;
+        }
+    }
+    batch_close();
+    /* the registers and the queue as the register path leaves them */
+    {
+        const gs_u128 *l = q + 3 * (loops - 1);
+        unsigned used = 0;
+        u32 qb = (u32)l[0].hi;
+        gs.st = l[0].lo;
+        memcpy(&gs.packed_q, &qb, 4);
+        gs.rgbaq = (l[1].lo & 0xff) | ((l[1].lo >> 32) & 0xff) << 8 | (l[1].hi & 0xff) << 16 |
+                   ((l[1].hi >> 32) & 0xff) << 24 | (u64)qb << 32;
+        if (xyz == 4) gs.fog = ((l[2].hi >> 36) & 0xff) << 56;
+        gs.vid = vid0 + loops;
+        for (k = 0; k < nq; k++)
+            if (src[k] < 0) used |= 1u << (-1 - src[k]);
+        for (k = 0; k < nq; k++)
+            if (src[k] >= 0) {
+                int slot = !(used & 1) ? 0 : !(used & 2) ? 1 : !(used & 4) ? 2 : 3;
+                used |= 1u << slot;
+                decode(&gs.vq[slot], q + 3 * src[k], xyz);
+                gs.vq[slot].id = vid0 + (u32)src[k] + 1;
+                gs.qs[k] = (u8)slot;
+            } else {
+                gs.qs[k] = (u8)(-1 - src[k]);
+            }
+        gs.nv = nq;
+    }
+    return 1;
 }
 
 /* ---- display ---- */
@@ -809,6 +994,8 @@ void gs_hw_set_backend(const GSHwBackend *b)
     approx_seen = 0;
     be = b;
     gs_hw_on = b != NULL;
+    gs_hw_fast = b && b->batch && b->batch_done;
+    B_v = NULL;
 }
 
 int gs_hw_active(void) { return gs_hw_on; }
