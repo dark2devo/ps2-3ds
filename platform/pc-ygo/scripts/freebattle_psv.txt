@@ -13,3 +13,13 @@
 2800 4000
 2810 0
 # vsync ~4200: Free Battle "Select Area" island map, Entrance Hall selected
+# UP: Area 1, then CROSS through the opponent screens
+4250 0010
+4260 0
+4400 4000
+4410 0
+4700 4000
+4710 0
+5000 4000
+5010 0
+# vsync ~5315: opponent's NOW LOADING; ~5760 black; ~6300 the 3D duel arena (camera intro)
