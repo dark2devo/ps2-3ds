@@ -152,6 +152,16 @@ int gs_readback_display_scaled(uint8_t *rgba, int ow, int oh);
  * persistent frame (call once per field). */
 void gs_set_deinterlace(int weave);
 
+/* Profiling (optional): with a clock set, the clock time spent in parts of
+ * the front end. TRX: IMAGE data into VRAM (gs_trx_write from the GIF);
+ * STQ: the batched PACKED vertex path (gs_hw_packed_stq, which includes
+ * TEX when it rebuilds the state); TEX: texture lookups and decoding in
+ * gs_hw.c (including the back end's texture creation). */
+enum { GS_PROF_TRX, GS_PROF_STQ, GS_PROF_TEX, GS_PROF_N };
+void gs_set_prof_clock(uint64_t (*clock)(void));
+extern uint64_t gs_prof_ticks[GS_PROF_N];
+extern uint64_t (*gs_prof_clock)(void);
+
 /* Local->host transfer: after TRXDIR=1 the data is queued; returns the
  * qwords copied. */
 size_t gs_read_transfer(gs_u128 *out, size_t n);

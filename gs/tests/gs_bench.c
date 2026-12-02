@@ -99,5 +99,21 @@ int main(void)
         }
         printf("upload 640x448 PSMT8:          %6.2f ms\n", (now() - t) * 1000 / 10);
     }
+    {
+        static uint8_t img[640 * 448 / 2];
+        gs_u128 q[2];
+        t = now();
+        for (i = 0; i < 10; i++) {
+            gs_write_reg(GS_BITBLTBUF, 0x2300ull << 32 | 10ull << 48 | (uint64_t)GS_PSMT4 << 56);
+            gs_write_reg(GS_TRXPOS, 0);
+            gs_write_reg(GS_TRXREG, 640 | 448ull << 32);
+            gs_write_reg(GS_TRXDIR, 0);
+            q[0].lo = (sizeof img / 16) | 1ull << 15 | 2ull << 58;
+            q[0].hi = 0;
+            gs_gif_transfer(3, q, 1);
+            gs_gif_transfer(3, (const gs_u128 *)img, sizeof img / 16);
+        }
+        printf("upload 640x448 PSMT4:          %6.2f ms\n", (now() - t) * 1000 / 10);
+    }
     return 0;
 }

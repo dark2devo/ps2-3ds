@@ -177,6 +177,8 @@ typedef struct Snap {
     uint32_t vsync, steps, flips;
     unsigned presents;
     GSPicaStats pica;
+    uint64_t gsfe[GS_PROF_N];       /* prof=2: the GS front end's parts */
+    uint64_t vif1;                  /* prof>=1, threads=2: the VIF1 parser */
 } Snap;
 static Snap s_prev, s_first;
 
@@ -438,6 +440,8 @@ static void snap(Snap *s)
         s->draws = ps.draws;
         s->pica = ps;
     }
+    memcpy(s->gsfe, gs_prof_ticks, sizeof s->gsfe);
+    s->vif1 = rt.prof_vif1;
 }
 
 /* prof=2, GPU GS: the PICA back end's callbacks (gs_pica.c), % of wall
@@ -458,7 +462,11 @@ static void report_pica(const Snap *a, const Snap *b, const char *what,
                (double)(b->pica.cb_ticks[k] - a->pica.cb_ticks[k]) * 100 /
                    wall,
                (unsigned)(b->pica.cb_calls[k] - a->pica.cb_calls[k]));
-    printf("\n");
+    printf("\n  gsfe %s: vif1 parser %.1f%% trx %.1f%% stq %.1f%% tex %.1f%%\n",
+           what, (double)(b->vif1 - a->vif1) * 100 / wall,
+           (double)(b->gsfe[GS_PROF_TRX] - a->gsfe[GS_PROF_TRX]) * 100 / wall,
+           (double)(b->gsfe[GS_PROF_STQ] - a->gsfe[GS_PROF_STQ]) * 100 / wall,
+           (double)(b->gsfe[GS_PROF_TEX] - a->gsfe[GS_PROF_TEX]) * 100 / wall);
 }
 
 /* the split of a stretch of wall time a..b, to the log and (row) bottom */
@@ -674,8 +682,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     if (hidKeysHeld() & KEY_R)
         want_hw = 0;
     s_hw = want_hw && gs_pica_init();
-    if (s_hw && want_pica_prof)
+    if (s_hw && want_pica_prof) {
         gs_pica_set_prof(1);
+        gs_set_prof_clock(clock_ticks);
+    }
     printf("GS: %s\n", s_hw ? "PICA200 (gs_pica.c)" : "software (gs/)");
     fprintf(stderr, "\x1b[5;1H\x1b[2KGS: %s", s_hw ? "GPU" : "software (R held)");
     /* VIF1/VU1 on a second core: with the GPU back end only (the

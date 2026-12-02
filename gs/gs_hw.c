@@ -689,7 +689,10 @@ static int build_state(void)
         S.clamp_t = (u8)(wmt == 1 || wmt == 2);
         S.tex_w = (float)(1 << (tw > 10 ? 10 : tw));
         S.tex_h = (float)(1 << (th > 10 ? 10 : th));
+        uint64_t pt0 = gs_prof_clock ? gs_prof_clock() : 0;
         S.tex = texture(t0);
+        if (gs_prof_clock)
+            gs_prof_ticks[GS_PROF_TEX] += gs_prof_clock() - pt0;
         if (!S.tex) { S.tme = 0; S.approx |= GSHW_APPROX_TEXTURE; }
     }
     if ((attr >> 5) & 1) {

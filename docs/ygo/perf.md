@@ -705,6 +705,48 @@ serial and `--threads 2`). The loading screens and Select Area still
 idle ~30 % on both threads: what remains are the ~3 full waits a vsync
 (real SIGNAL/FINISH writes) and the CSR reads in the GS handler.
 
+## The GS front end split; uploads a word at a time
+
+`prof=2` now also prints a "gsfe" line (`3ds.md`): the VIF1 parser on the
+main thread and three parts of the GS front end. Azahar, 400 % clock,
+threads=2, % of wall time (after the per-kick waits):
+
+| screen (vsyncs) | GS stage | VIF1 parser | trx (IMAGE into VRAM) | stq (PACKED vertices) | tex (lookups, in stq) | back end |
+|---|---|---|---|---|---|---|
+| NOW LOADING (3600-4100) | 40.5 | 12.4 | 7.0 | 24.3 | 10.0 | 2.8 |
+| Select Area (4220-4400) | 38.9 | 12.4 | 6.3 | 23.5 | 8.9 | 2.5 |
+| Area 1 (4400-5100) | 52.7 | 8.4 | 24.0 | 22.7 | 12.8 | 2.0 |
+| duel arena (6300-7000) | 49.8 | 8.7 | 23.9 | 19.7 | 11.5 | 3.2 |
+
+On Area 1 and the arena a quarter of the time went into writing the
+streamed PSMT8/PSMT4 textures into the VRAM model: `trx_cols8/4` stored
+each byte (each nibble) through a permutation table. Each column is now
+built a 32-bit word at a time (`gs_mem.c`, `col8_put`/`col4_put`): a
+column's word 4k + 2h + j interleaves rows h and h + 2, so PSMT8 words
+are byte interleaves of two source words of each row and PSMT4 words
+nibble interleaves after a 4x4 byte transpose of each row; odd columns
+swap words 0-7 and 8-15. `gs_tests` (uploads by columns = by rows) and
+the replay hash are unchanged; `gs_bench` (x86, 640x448): PSMT8 0.17 ->
+0.13 ms, PSMT4 0.22 -> 0.08 ms. Only 2-7 % of the uploaded columns equal
+what VRAM already holds there (the game streams different textures
+through the same place), so skipping equal writes would not pay.
+
+Azahar, 400 % clock (/4 for 100 %), threads=2, `prof=1`:
+
+| screen (vsyncs) | before, 400 % | after, 400 % | 100 %: before -> after | GS stage |
+|---|---|---|---|---|
+| NOW LOADING (3340-3480) | 20.64 | 21.20 | 5.16 -> 5.30 | 39 -> 37 % |
+| NOW LOADING (3600-4100) | 22.05 | 22.44 | 5.51 -> 5.61 | 35 -> 33 % |
+| Select Area (4220-4400) | 22.51 | 22.87 | 5.63 -> 5.72 | 34 -> 32 % |
+| Area 1, opponent screens (4400-5100) | 22.15 | 25.66 | 5.54 -> 6.42 | 49 -> 40 % |
+| opponent's NOW LOADING (5400-5900) | 42.35 | 41.81 | 10.59 -> 10.45 | 29 -> 28 % |
+| duel arena (6300-7000) | 30.90 | 36.25 | 7.73 -> 9.06 | 47 -> 38 % |
+| duel dialogue (7000-8400) | 18.80 | 20.14 | 4.70 -> 5.04 | 44 -> 40 % |
+
+All 15 screenshots byte-identical; PC frames, `index.txt` and `--wav`
+byte-identical (title/menu, campaign, Free Battle 4 400; serial and
+`--threads 2`).
+
 ## Status (open bug: missing ground on the 3D screens)
 
 On Azahar the Free Battle 3D screens miss large ground geometry: the
@@ -767,12 +809,14 @@ and citro3d 25-26 %, present 1 %). Next, in order of payoff:
 
 ## Where I am
 
-Done: per-kick waits only for kicks that can raise SIGNAL or FINISH
-("Waits only for kicks that can raise SIGNAL or FINISH"): +2-7 % on the
-loading screens, Select Area and Area 1, frames and screenshots
-unchanged. Free Battle at 100 % (from 400 % runs / 4): NOW LOADING
-5.2-5.5, Select Area 5.6, Area 1 5.5, opponent's loading 10.6, arena
-7.7, dialogue 4.7 vsync/s. Azahar's global clock is back at 100 % (the
-user had not set 400); runs at 400 % set it in the per-title file only.
-Next: the main thread on the arena, Area 1 and the dialogue (GS front
-end ~47 %, EE ~28-38 %), then VU1's hot modules.
+Done: per-kick waits only for kicks that can raise SIGNAL or FINISH;
+the front end split (`prof=2` "gsfe" line); PSMT8/PSMT4 uploads a word
+at a time. Free Battle at 100 % (from 400 % runs / 4): NOW LOADING
+5.3-5.6, Select Area 5.7, Area 1 6.4, opponent's loading 10.5, arena
+9.1, dialogue 5.0 vsync/s (from 4.9-5.2 / 5.4 / 5.2 / 10.5 / 7.6 / 4.5).
+Azahar's global clock: the user had not set 400; it was found at 400
+again after these runs (Azahar writes its config back), and setting it
+back was refused to me: check `cpu_clock_percentage` in qt-config.ini.
+Next: the texture lookups of streamed textures (`tex`, 9-13 %: the
+content hash and the memcmp against the cached copy), the PACKED vertex
+path (`stq`, 20-24 %), the VIF1 parser (8-12 %), then VU1's hot modules.

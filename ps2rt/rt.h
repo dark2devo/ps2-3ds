@@ -171,6 +171,8 @@ typedef struct Rt {
     int      prof_detail;
     uint64_t prof_vu, prof_gs, prof_gs_in_vu;
     uint64_t prof_snd;              /* the SPU2 mixer (sound.c) */
+    uint64_t prof_vif1;             /* threaded: the VIF1 parser (EE
+                                     * thread, part of EE+runtime) */
     int      prof_in_vu;
 
     /* threaded GS side (Ps2rtConfig.gs_thread, NULL: serial). prof_vu,

@@ -1494,7 +1494,14 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 
 void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 {
-    vif_exec(&vif[unit], p, nbytes, ee);
+    if (unit == 1 && threaded && rt.prof_detail) {
+        /* the parser's time, less any wait for room in q1 */
+        uint64_t t0 = rt.clock(), w0 = rt.prof_wait;
+        vif_exec(&vif[unit], p, nbytes, ee);
+        rt.prof_vif1 += rt.clock() - t0 - (rt.prof_wait - w0);
+    } else {
+        vif_exec(&vif[unit], p, nbytes, ee);
+    }
     if (unit == 1 && threaded) {
         ur_close();         /* an UNPACK that goes on in the next chunk */
         irq_check_due = 1;

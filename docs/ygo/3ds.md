@@ -93,7 +93,12 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   measured; the rest is "other wait"). `prof=2` adds a "pica" line: the
   PICA back end's callbacks (texture creation, batches, draws, uploads,
   downloads, present) as shares of wall time with their counts, and the
-  frames ended early (two clock reads per batch: several per cent).
+  frames ended early (two clock reads per batch: several per cent), and
+  a "gsfe" line: the VIF1 parser on the main thread (threads=2; part of
+  EE+runtime), and in the GS front end the IMAGE uploads into VRAM
+  (`trx`), the batched PACKED vertex path (`stq`, which includes
+  `tex` when it rebuilds the state) and the texture lookups (`tex`,
+  including the back end's texture creation) -- `gs_set_prof_clock`.
 * **Display (software GS)**: once per game frame (the first DISPFB flip after a frame
   step) `gs_readback_display_scaled` samples the displayed picture at
   320x240 (4:3, pillarboxed) and the host writes it into the top screen's

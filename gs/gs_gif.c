@@ -39,6 +39,12 @@ void gs_set_irq_callback(gs_irq_fn fn, void *user)
 
 void gs_set_deinterlace(int weave) { gs.weave = weave; }
 
+uint64_t gs_prof_ticks[GS_PROF_N];
+uint64_t (*gs_prof_clock)(void);
+void gs_set_prof_clock(uint64_t (*clock)(void)) { gs_prof_clock = clock; }
+#define GS_PROF_BEGIN() uint64_t pt0_ = gs_prof_clock ? gs_prof_clock() : 0
+#define GS_PROF_END(k) do { if (gs_prof_clock) gs_prof_ticks[k] += gs_prof_clock() - pt0_; } while (0)
+
 /* raise CSR event bits, call the handler for the unmasked ones */
 void gs_raise(u32 bits)
 {
@@ -302,7 +308,10 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
             if (p->stq && p->reg == 0 && gs_hw_fast && n - i >= 3) {
                 u32 k = (u32)((n - i) / 3);
                 if (k > p->nloop) k = p->nloop;
-                if (gs_hw_packed_stq(&qw[i], k, p->stq)) {
+                GS_PROF_BEGIN();
+                int done = gs_hw_packed_stq(&qw[i], k, p->stq);
+                GS_PROF_END(GS_PROF_STQ);
+                if (done) {
                     i += 3 * (size_t)k;
                     p->nloop -= k;
                     break;
@@ -327,7 +336,9 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
             /* the qwords are the bytes in order: the whole run at once */
             size_t k = n - i;
             if (k > p->nloop) k = p->nloop;
+            GS_PROF_BEGIN();
             gs_trx_write((const u8 *)&qw[i], 16 * k);
+            GS_PROF_END(GS_PROF_TRX);
             i += k;
             p->nloop -= (u32)k;
             break;

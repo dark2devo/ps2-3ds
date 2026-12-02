@@ -44,11 +44,6 @@ u16 gs_tab32[32][64], gs_tabz32[32][64];
 u16 gs_tab16[64][64], gs_tab16s[64][64], gs_tabz16[64][64], gs_tabz16s[64][64];
 u16 gs_tab8[64][128];
 u16 gs_tab4[128][128];
-/* PSMT8/PSMT4 uploads a column at a time (trx_cols8/4): for column ci of
- * a block (rows 4ci..4ci+3), where pixel (dx, dy) of the column lands in
- * its 64 bytes (PSMT8: byte, 16x4; PSMT4: nibble, 32x4) */
-static u8 col8[4][64];
-static u8 col4[4][128];
 
 static const u8 bt32[4][8] = {
     {  0,  1,  4,  5, 16, 17, 20, 21 },
@@ -102,12 +97,6 @@ void gs_tables_init(void)
             u32 in = (yy >> 2) * 128 + w * 8 + ((x >> 3) & 3) * 2 + ((yy >> 1) & 1);
             gs_tab4[y][x] = (u16)(bt16[y >> 4][x >> 5] * 512 + in);
         }
-    for (y = 0; y < 16; y++) {
-        for (x = 0; x < 16; x++)
-            col8[y >> 2][(y & 3) * 16 + x] = (u8)(gs_tab8[y][x] & 63);
-        for (x = 0; x < 32; x++)
-            col4[y >> 2][(y & 3) * 32 + x] = (u8)(gs_tab4[y][x] & 127);
-    }
 }
 
 u32 gs_page_gen[GS_PAGES];
@@ -256,22 +245,90 @@ static void trx_rows_done(GSTransfer *t)
     if (t->y >= t->h) t->dir = 3;
 }
 
+/* little-endian 32-bit words (a plain load/store on little-endian hosts) */
+static inline u32 ld32(const u8 *p)
+{
+    return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+}
+static inline void st32(u8 *p, u32 v)
+{
+    p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24);
+}
+
+/*
+ * A column of a PSMT8 or PSMT4 block (4 rows: 16 pixels of a byte or 32 of
+ * a nibble, i.e. 16 bytes each) is 16 words. Word 4k + 2h + j (h: 0 for
+ * rows 0 and 2, 1 for rows 1 and 3; j: 0, 1) interleaves row h and row
+ * h + 2; in columns 1 and 3 of a block (odd ci) words 0..7 and 8..15
+ * trade places. With R and Q the 4 words of rows h and h + 2:
+ *   PSMT8: word 4k + 2h + j holds pixels R:(2k' + j, +8) and Q:(+4, +12)
+ *          (k = 0, 1: 2k' = 2k; k = 2, 3: from R:4.., Q:0..);
+ *   PSMT4: with T[b], U[b] the bytes b of R[0..3], Q[0..3] (a 4x4 byte
+ *          transpose), word 4k + 2h + j holds the low (j = 0) or high
+ *          (j = 1) nibbles of T[k] and U[k ^ 2], alternating.
+ * (As gs_tab8/gs_tab4 lay them out; gs_tests checks the uploads against
+ * gs_mem_write's pixel at a time.)
+ */
+static void col8_pair(u8 *o, u32 a, u32 c, u32 b, u32 d)
+{
+    u32 ac_lo = (a & 0xffffu) | (c << 16), ac_hi = (a >> 16) | (c & 0xffff0000u);
+    u32 bd_lo = (b & 0xffffu) | (d << 16), bd_hi = (b >> 16) | (d & 0xffff0000u);
+    st32(o, (ac_lo & 0x00ff00ffu) | (bd_lo & 0x00ff00ffu) << 8);
+    st32(o + 4, (ac_lo >> 8 & 0x00ff00ffu) | (bd_lo & 0xff00ff00u));
+    st32(o + 16, (ac_hi & 0x00ff00ffu) | (bd_hi & 0x00ff00ffu) << 8);
+    st32(o + 20, (ac_hi >> 8 & 0x00ff00ffu) | (bd_hi & 0xff00ff00u));
+}
+
+static void col8_put(u8 *o, const u8 *s, u32 w, u32 odd)
+{
+    u32 h, sw = odd ? 32 : 0;
+    for (h = 0; h < 2; h++) {
+        const u8 *r = s + h * w, *q = s + (h + 2) * w;
+        u32 r0 = ld32(r), r1 = ld32(r + 4), r2 = ld32(r + 8), r3 = ld32(r + 12);
+        u32 q0 = ld32(q), q1 = ld32(q + 4), q2 = ld32(q + 8), q3 = ld32(q + 12);
+        col8_pair(o + (8 * h ^ sw), r0, r2, q1, q3);
+        col8_pair(o + ((8 * h + 32) ^ sw), r1, r3, q0, q2);
+    }
+}
+
+/* T[b]: byte b of a, b, c, d */
+static void tr4(u32 a, u32 b, u32 c, u32 d, u32 t[4])
+{
+    u32 ab_lo = (a & 0x00ff00ffu) | (b & 0x00ff00ffu) << 8;
+    u32 ab_hi = (a >> 8 & 0x00ff00ffu) | (b & 0xff00ff00u);
+    u32 cd_lo = (c & 0x00ff00ffu) | (d & 0x00ff00ffu) << 8;
+    u32 cd_hi = (c >> 8 & 0x00ff00ffu) | (d & 0xff00ff00u);
+    t[0] = (ab_lo & 0xffffu) | cd_lo << 16;
+    t[1] = (ab_hi & 0xffffu) | cd_hi << 16;
+    t[2] = (ab_lo >> 16) | (cd_lo & 0xffff0000u);
+    t[3] = (ab_hi >> 16) | (cd_hi & 0xffff0000u);
+}
+
+static void col4_put(u8 *o, const u8 *s, u32 rb, u32 odd)
+{
+    u32 h, k, sw = odd ? 32 : 0;
+    for (h = 0; h < 2; h++) {
+        const u8 *r = s + h * rb, *q = s + (h + 2) * rb;
+        u32 T[4], U[4];
+        tr4(ld32(r), ld32(r + 4), ld32(r + 8), ld32(r + 12), T);
+        tr4(ld32(q), ld32(q + 4), ld32(q + 8), ld32(q + 12), U);
+        for (k = 0; k < 4; k++) {
+            u32 x = T[k], y = U[k ^ 2];
+            u8 *p = o + ((16 * k + 8 * h) ^ sw);
+            st32(p, (x & 0x0f0f0f0fu) | (y & 0x0f0f0f0fu) << 4);
+            st32(p + 4, (x >> 4 & 0x0f0f0f0fu) | (y & 0xf0f0f0f0u));
+        }
+    }
+}
+
 static void trx_cols8(GSTransfer *t, const u8 *d)
 {
-    u32 y = t->y0 + t->y, w = t->w, x, k;
+    u32 y = t->y0 + t->y, w = t->w, x, odd = (y >> 2) & 1;
     u32 base = t->bp * 256u + (y >> 6) * (t->bw >> 1) * 8192u;
     const u16 *tab = gs_tab8[y & 63];
-    const u8 *p = col8[(y >> 2) & 3];
     for (x = 0; x < w; x += 16) {
         u32 xx = t->x0 + x, a = (base + (xx >> 7) * 8192u + (tab[xx & 127] & ~63u)) & 0x3fffffu;
-        u8 *o = &gs_mem.b[a];
-        const u8 *s = d + x;
-        for (k = 0; k < 16; k++) {
-            o[p[k]] = s[k];
-            o[p[16 + k]] = s[w + k];
-            o[p[32 + k]] = s[2 * w + k];
-            o[p[48 + k]] = s[3 * w + k];
-        }
+        col8_put(&gs_mem.b[a], d + x, w, odd);
         gs_page_touch(a >> 13);
     }
     trx_rows_done(t);
@@ -279,25 +336,12 @@ static void trx_cols8(GSTransfer *t, const u8 *d)
 
 static void trx_cols4(GSTransfer *t, const u8 *d)
 {
-    u32 y = t->y0 + t->y, w = t->w, rb = w / 2, x, k;
+    u32 y = t->y0 + t->y, w = t->w, rb = w / 2, x, odd = (y >> 2) & 1;
     u32 base = t->bp * 512u + (y >> 7) * (t->bw >> 1) * 16384u;
     const u16 *tab = gs_tab4[y & 127];
-    const u8 *p = col4[(y >> 2) & 3];
     for (x = 0; x < w; x += 32) {
         u32 xx = t->x0 + x, a = (base + (xx >> 7) * 16384u + (tab[xx & 127] & ~127u)) & 0x7fffffu;
-        const u8 *s = d + x / 2;
-        u8 c[64];   /* the whole column is written: built here, then copied */
-        u32 r;
-        memset(c, 0, sizeof c);
-        for (r = 0; r < 4; r++, s += rb) {
-            const u8 *q = p + r * 32;
-            for (k = 0; k < 16; k++) {
-                u32 v = s[k], n0 = q[2 * k], n1 = q[2 * k + 1];
-                c[n0 >> 1] |= (u8)((v & 15) << ((n0 & 1) * 4));
-                c[n1 >> 1] |= (u8)((v >> 4) << ((n1 & 1) * 4));
-            }
-        }
-        memcpy(&gs_mem.b[a >> 1], c, sizeof c);
+        col4_put(&gs_mem.b[a >> 1], d + x / 2, rb, odd);
         gs_page_touch(a >> 14);
     }
     trx_rows_done(t);
