@@ -225,9 +225,20 @@ static uint32_t vu_sleeping;        /* the VU thread waits for q1 work */
 static uint32_t vu_space, vu_space_target;  /* ... for q2 tail >= target */
 static uint32_t ee_waiting, ee_target;  /* the EE waits for q1 tail >= target
                                          * or for q2 data */
-/* the GIF PATH1 state as the GS will have it, for the length of each
- * XGKICK packet (the VU thread's copy of gs_gif_kick's walk) */
-static struct { int active, flg, nreg, eop, reg; uint32_t nloop; } p1s;
+/* a GIF path's GIFtag state as the GS will have it: the VU thread's copy
+ * of PATH1 (p1s) gives the length of each XGKICK packet, the EE's copies
+ * of PATH2 and PATH3 (p2s, p3s) follow the GIF data it queues. Each walk
+ * also tells whether the data writes SIGNAL or FINISH (an A+D qword with
+ * address 0x60 or 0x61: the only way, as REGLIST and the other PACKED
+ * descriptors reach registers 0x00..0x0f only) */
+typedef struct GifWalk {
+    int active, flg, nreg, eop, reg, ad;    /* ad: PACKED with an A+D */
+    uint32_t nloop;
+    uint64_t regs;
+} GifWalk;
+static GifWalk p1s, p2s, p3s;
+/* XGKICK packets queued in q2 that write SIGNAL or FINISH (VU thread) */
+static uint32_t vu_sig_n, ee_sig_seen;
 
 static void vu_go(int unit, uint32_t addr, uint32_t top, uint32_t itop);
 static void unp_apply(const QHdr *h);
@@ -416,57 +427,99 @@ static void q2_commit(uint32_t size)
         q2_publish();
 }
 
-/* the length of the PATH1 packet at start, as gs_gif_kick will take it
- * (its loop, without the registers; a tag's data is skipped in one step) */
-static size_t kick_len(const uint8_t *mem, size_t start)
+/* one step of the GIF's walk over mem (qword i of a ring of mask + 1
+ * qwords): a GIFtag, or as much of the current tag's data as there is up
+ * to limit qwords (skipped in one step unless the tag has an A+D). Returns
+ * the qwords taken; *sig is set if an A+D among them writes SIGNAL or
+ * FINISH. */
+static uint32_t gif_walk_step(GifWalk *w, const uint8_t *mem, uint32_t mask,
+                              uint32_t i, uint32_t limit, int *sig)
 {
-    size_t i = 0;
-    while (i < 1024) {
-        if (!p1s.active) {
-            const uint8_t *q = mem + ((start + i) & 0x3ffu) * 16;
-            uint64_t lo;
-            int nreg;
-            memcpy(&lo, q, 8);
-            p1s.nloop = (uint32_t)(lo & 0x7fff);
-            p1s.eop = (int)(lo >> 15) & 1;
-            p1s.flg = (int)(lo >> 58) & 3;
-            nreg = (int)(lo >> 60) & 15;
-            p1s.nreg = nreg ? nreg : 16;
-            p1s.reg = 0;
-            p1s.active = p1s.nloop > 0;
-            i++;
-        } else {
-            /* the tag's qwords still to come: PACKED one register each,
-             * REGLIST two, IMAGE one loop each */
-            uint32_t nreg = (uint32_t)p1s.nreg;
-            uint32_t regs = p1s.nloop * nreg - (uint32_t)p1s.reg;
-            uint32_t left = p1s.flg == 0 ? regs
-                          : p1s.flg == 1 ? (regs + 1) / 2 : p1s.nloop;
-            uint32_t c = (uint32_t)(1024 - i);
-            if (left <= c) {
-                c = left;
-                p1s.nloop = 0;
-                p1s.reg = 0;
-                p1s.active = 0;
-            } else if (p1s.flg <= 1) {
-                uint32_t done = (uint32_t)p1s.reg + c * (p1s.flg ? 2u : 1u);
-                p1s.nloop -= done / nreg;
-                p1s.reg = (int)(done % nreg);
-            } else {
-                p1s.nloop -= c;
+    if (!w->active) {
+        uint64_t lo, hi;
+        int nreg, r;
+        memcpy(&lo, mem + (i & mask) * 16, 8);
+        memcpy(&hi, mem + (i & mask) * 16 + 8, 8);
+        w->nloop = (uint32_t)(lo & 0x7fff);
+        w->eop = (int)(lo >> 15) & 1;
+        w->flg = (int)(lo >> 58) & 3;
+        nreg = (int)(lo >> 60) & 15;
+        w->nreg = nreg ? nreg : 16;
+        w->reg = 0;
+        w->regs = hi;
+        w->ad = 0;
+        if (w->flg == 0)
+            for (r = 0; r < w->nreg; r++)
+                if (((hi >> (4 * r)) & 15) == 0xe)
+                    w->ad = 1;
+        w->active = w->nloop > 0;
+        return 1;
+    }
+    /* the tag's qwords still to come: PACKED one register each,
+     * REGLIST two, IMAGE one loop each */
+    uint32_t nreg = (uint32_t)w->nreg;
+    uint32_t regs = w->nloop * nreg - (uint32_t)w->reg;
+    uint32_t left = w->flg == 0 ? regs
+                  : w->flg == 1 ? (regs + 1) / 2 : w->nloop;
+    uint32_t c = limit;
+    if (w->ad) {
+        uint32_t r = (uint32_t)w->reg;
+        for (uint32_t j = 0; j < c && j < left; j++) {
+            if (((w->regs >> (4 * r)) & 15) == 0xe) {
+                uint8_t a = mem[((i + j) & mask) * 16 + 8];
+                if (a == GS_SIGNAL || a == GS_FINISH)
+                    *sig = 1;
             }
-            i += c;
+            if (++r == nreg)
+                r = 0;
         }
+    }
+    if (left <= c) {
+        c = left;
+        w->nloop = 0;
+        w->reg = 0;
+        w->active = 0;
+    } else if (w->flg <= 1) {
+        uint32_t done = (uint32_t)w->reg + c * (w->flg ? 2u : 1u);
+        w->nloop -= done / nreg;
+        w->reg = (int)(done % nreg);
+    } else {
+        w->nloop -= c;
+    }
+    return c;
+}
+
+/* the length of the PATH1 packet at start, as gs_gif_kick will take it
+ * (its loop, without the registers); *sig: it writes SIGNAL or FINISH */
+static size_t kick_len(const uint8_t *mem, size_t start, int *sig)
+{
+    uint32_t i = 0;
+    while (i < 1024) {
+        i += gif_walk_step(&p1s, mem, 0x3ffu, (uint32_t)start + i, 1024 - i,
+                           sig);
         if (!p1s.active && p1s.eop)
             return i;
     }
     return 1024;
 }
 
+/* GIF data the EE queues for PATH2 or PATH3: whether it writes SIGNAL or
+ * FINISH */
+static int gif_data_sig(int path, const uint8_t *p, uint32_t nqw)
+{
+    GifWalk *w = path == 2 ? &p2s : &p3s;
+    uint32_t i = 0;
+    int sig = 0;
+    while (i < nqw)
+        i += gif_walk_step(w, p, ~0u, i, nqw - i, &sig);
+    return sig;
+}
+
 /* XGKICK on the VU thread: the packet, copied out of VU1 memory */
 static void kick_queue(const VUState *vu, size_t start)
 {
-    uint32_t n = (uint32_t)kick_len(vu->mem.b, start);
+    int sig = 0;
+    uint32_t n = (uint32_t)kick_len(vu->mem.b, start, &sig);
     uint32_t size = 16u + n * 16u, first = 1024u - (uint32_t)start;
     uint8_t *p = q2_reserve(size);
     QHdr *h = (QHdr *)(void *)p;
@@ -480,6 +533,8 @@ static void kick_queue(const VUState *vu, size_t start)
         memcpy(p + 16, vu->mem.b + start * 16, first * 16u);
         memcpy(p + 16 + first * 16u, vu->mem.b, (n - first) * 16u);
     }
+    if (sig)        /* seen by the EE once q1's tail moves past this */
+        __atomic_store_n(&vu_sig_n, vu_sig_n + 1, __ATOMIC_SEQ_CST);
     q2_commit(size);
     rt_trace(RT_T_GS, "XGKICK %03x: %u qwords\n", (unsigned)start,
              (unsigned)n);
@@ -560,6 +615,7 @@ void rt_gsvu_sync(void)
         return;
     rt.gs_syncs++;
     ee_wait(q1.head, 1);
+    ee_sig_seen = __atomic_load_n(&vu_sig_n, __ATOMIC_SEQ_CST);
     uint32_t bits = __atomic_exchange_n(&pend_irq, 0, __ATOMIC_SEQ_CST);
     if (bits) {
         rt_trace(RT_T_GS, "GS irq %x\n", bits);
@@ -594,11 +650,31 @@ void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len)
     q1_publish(q1.head + size);
 }
 
+/* queued since the last irq_check: GIF data that writes SIGNAL or FINISH
+ * (found by the EE's walk of PATH2/PATH3), VU1 starts (whose XGKICK
+ * packets the VU thread walks) */
+static int irq_due_sig, irq_due_vu;
+
 /* after queueing work that can raise SIGNAL or FINISH: with either
- * unmasked, serial mode would have raised the interrupt by now */
+ * unmasked, serial mode would have raised the interrupt by now. Only work
+ * that writes SIGNAL or FINISH can raise one, so the EE waits for the
+ * whole GS side only if the GIF data it queued does, or if VU1 kicked a
+ * packet that does (it waits for the VU thread to find out); otherwise
+ * the GS stage runs the work later and raises nothing, as serial mode
+ * would have raised nothing. */
 static void irq_check(void)
 {
-    if ((sh_priv[GS_IMR >> 4] & 0x300u) != 0x300u)
+    int sig = irq_due_sig, vu = irq_due_vu;
+    irq_due_sig = irq_due_vu = 0;
+    if ((sh_priv[GS_IMR >> 4] & 0x300u) == 0x300u)
+        return;
+    if (!sig && vu) {
+        ee_wait(q1.head, 0);
+        uint32_t n = __atomic_load_n(&vu_sig_n, __ATOMIC_SEQ_CST);
+        sig = n != ee_sig_seen;
+        ee_sig_seen = n;
+    }
+    if (sig)
         rt_gsvu_sync();
 }
 
@@ -628,6 +704,8 @@ void rt_gif(int path, const uint8_t *p, uint32_t nqw)
         gif_exec(path, p, nqw);
         return;
     }
+    if (gif_data_sig(path, p, nqw))
+        irq_due_sig = 1;
     while (nqw) {
         uint32_t k = nqw < Q_CHUNK / 16 ? nqw : Q_CHUNK / 16;
         q1_put(R_GIF, (uint32_t)path, k, p, k * 16);
@@ -644,6 +722,10 @@ void rt_gs_priv_write(uint32_t off, uint64_t v)
         return;
     }
     off &= 0x1ff0;
+    if (off == GS_CSR && (v & GS_CSR_RESET)) {
+        memset(&p2s, 0, sizeof p2s);        /* as the GS's paths */
+        memset(&p3s, 0, sizeof p3s);
+    }
     if (off == GS_IMR)
         sh_priv[GS_IMR >> 4] = v & 0x7f00;
     else if (off != GS_CSR && off <= GS_SIGLBLID)
@@ -808,6 +890,7 @@ static void vu_run(int unit, uint32_t addr)
         v->tops = v->base + (v->dbf ? v->ofst : 0);
         if (threaded) {
             q1_put(R_VU1, addr, top | itop << 16, NULL, 0);
+            irq_due_vu = 1;
             return;
         }
     }
@@ -1448,6 +1531,10 @@ static int gs_thread_start(void)
         return 0;
     q2_head = 0;
     memset(&p1s, 0, sizeof p1s);
+    memset(&p2s, 0, sizeof p2s);
+    memset(&p3s, 0, sizeof p3s);
+    vu_sig_n = ee_sig_seen = 0;
+    irq_due_sig = irq_due_vu = 0;
     vu_sleeping = vu_space = vu_space_target = 0;
     ee_waiting = ee_target = pend_irq = 0;
     if (!ev_work)

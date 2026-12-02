@@ -672,6 +672,39 @@ Main thread / core 2 (% of wall time, `prof=1`, after it):
   GS stage 43-46 %, core 2 idle 53-64 %): the GS front end (the PACKED
   path, GIF parsing, the remaining texture work) and the EE.
 
+## Waits only for kicks that can raise SIGNAL or FINISH
+
+The end-of-kick wait (`rt_gsvu_irq_check`) now waits for the whole GS
+side only when the kick's work can write SIGNAL or FINISH (`threads.md`,
+"Which kicks wait"): the EE walks the GIFtags of the PATH2/PATH3 data it
+queues, and the VU thread counts the XGKICK packets that write either;
+after a kick with a VU1 start the EE waits for the VU thread only. PC
+runner, Free Battle, threads=2, vsyncs 3330-4349: 23 552 checks with
+SIGNAL unmasked, 19 578 now wait for nothing, 894 for VU1 only, 3 080
+for everything (~3 a vsync, from ~23).
+
+Azahar, threads=2, `prof=1`, the user's save, `fb_duel.txt` (as above).
+Measured with `cpu_clock_percentage` 400 (the global setting then; the
+user had not set it and it is back to 100 now: later runs set 400 in the
+per-title file only), vsync/s as measured, and /4 for the 100 % clock:
+
+| screen (vsyncs) | before (314040e), 400 % | after, 400 % | 100 %: before -> after | main idle | core 2 idle |
+|---|---|---|---|---|---|
+| NOW LOADING (3340-3480) | 19.55 | 20.64 | 4.89 -> 5.16 | 30 -> 27 % | 39 -> 36 % |
+| NOW LOADING (3600-4100) | 20.93 | 22.05 | 5.23 -> 5.51 | 34 -> 31 % | 34 -> 30 % |
+| Select Area (4220-4400) | 21.53 | 22.51 | 5.38 -> 5.63 | 35 -> 32 % | 33 -> 30 % |
+| Area 1, opponent screens (4400-5100) | 20.73 | 22.15 | 5.18 -> 5.54 | 23 -> 18 % | 53 -> 50 % |
+| opponent's NOW LOADING (5400-5900) | 41.96 | 42.35 | 10.49 -> 10.59 | 7 -> 5 % | 68 -> 67 % |
+| duel arena (6300-7000) | 30.47 | 30.90 | 7.62 -> 7.73 | 10 -> 9 % | 64 -> 63 % |
+| duel dialogue (7000-8400) | 18.16 | 18.80 | 4.54 -> 4.70 | 17 -> 15 % | 60 -> 59 % |
+| menu, this script (1550-2000) | 146.8 | 146.7 | 36.7 -> 36.7 | | |
+
+All 15 screenshots byte-identical; PC frames, `index.txt` and `--wav`
+byte-identical (title/menu 2 000, campaign 3 000, Free Battle 4 400;
+serial and `--threads 2`). The loading screens and Select Area still
+idle ~30 % on both threads: what remains are the ~3 full waits a vsync
+(real SIGNAL/FINISH writes) and the CSR reads in the GS handler.
+
 ## Status (open bug: missing ground on the 3D screens)
 
 On Azahar the Free Battle 3D screens miss large ground geometry: the
@@ -734,14 +767,12 @@ and citro3d 25-26 %, present 1 %). Next, in order of payoff:
 
 ## Where I am
 
-Done: batches on the 3D screens (per-vertex fog, batches across GIFtags,
-PATH3 in runs), texture uploads a column at a time, the PACKED vertex in
-one step. Free Battle screens at 100 % (from the 400 % runs / 4): NOW
-LOADING 3.7-4.1 -> 4.9-5.2, Select Area 4.4 -> 5.4, Area 1 3.2 -> 5.2,
-opponent's loading 8.4 -> 10.5, arena 4.7 -> 7.6, dialogue 3.2 -> 4.5
-vsync/s; title and menu unchanged. Note: Azahar's global
-`cpu_clock_percentage` was found at 400 (qt-config.ini), so every run
-above, before and after, ran at 400 %. Next: the per-kick SIGNAL/FINISH
-waits on the loading screens and Select Area (see "What limits the 3D
-screens now"), then VU1's hot modules there, then the GS front end and
-the EE on the arena.
+Done: per-kick waits only for kicks that can raise SIGNAL or FINISH
+("Waits only for kicks that can raise SIGNAL or FINISH"): +2-7 % on the
+loading screens, Select Area and Area 1, frames and screenshots
+unchanged. Free Battle at 100 % (from 400 % runs / 4): NOW LOADING
+5.2-5.5, Select Area 5.6, Area 1 5.5, opponent's loading 10.6, arena
+7.7, dialogue 4.7 vsync/s. Azahar's global clock is back at 100 % (the
+user had not set 400); runs at 400 % set it in the per-title file only.
+Next: the main thread on the arena, Area 1 and the dialogue (GS front
+end ~47 %, EE ~28-38 %), then VU1's hot modules.

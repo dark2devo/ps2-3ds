@@ -105,7 +105,7 @@ So that the common reads cost no wait:
 |---|---|
 | read of GS CSR or SIGLBLID (the game's GS interrupt handler every vblank, `SetVSyncFlag`'s CSR copy) | the GS stream sets SIGNAL, FINISH and LABEL |
 | EE load/store to VU1 data or micro memory (0x1100_8000..0x1100_FFFF) | the VU thread owns it (VU0's memories are the EE's) |
-| the end of a DMA kick (or VIF1/GIF FIFO write) that queued VIF1/GIF data, or a VU1 start, while SIGNAL or FINISH is unmasked in (shadow) IMR | in serial mode the interrupt would be raised inside the same DMA kick, before `rt_update_next_event`; after the wait the EE raises what the GS side recorded (`rt_gsvu_irq_check`, called by `dma.c` just before `rt_update_next_event`) |
+| the end of a DMA kick (or VIF1/GIF FIFO write) that queued GIF data writing SIGNAL or FINISH, or a VU1 start whose XGKICK packets do, while SIGNAL or FINISH is unmasked in (shadow) IMR (below, "Which kicks wait") | in serial mode the interrupt would be raised inside the same DMA kick, before `rt_update_next_event`; after the wait the EE raises what the GS side recorded (`rt_gsvu_irq_check`, called by `dma.c` just before `rt_update_next_event`) |
 | `ps2rt_gs_sync()`: the PC runner's frame PNGs, the 3DS `on_frame` before `aptMainLoop` (citro3d's APT hook saves GPU state on HOME/sleep) | the platform reads or touches GS-side state |
 | per-field GIF counters, only with `--dump-dir` | `index.txt` |
 | end of the run | q1's QUIT record, q2 emptied, then join |
@@ -125,6 +125,36 @@ INTC 0 after a wait. Because work queued with either interrupt unmasked is
 waited for at once, and IMR writes are queued in order (the GS side sees
 the same IMR for each piece of work as the EE's shadow did when queueing
 it), the interrupt is raised at the same point as in serial mode.
+
+## Which kicks wait
+
+A GS interrupt can only come from a write to SIGNAL (0x60) or FINISH
+(0x61), and the only way GIF data writes either is a PACKED A+D qword
+with that address: REGLIST and the other PACKED descriptors reach
+registers 0x00..0x0f only. Work that writes neither raises nothing, in
+serial mode or on the GS side, so the EE need not wait for it at the end
+of the kick; it is done later, and still in order.
+
+* **PATH2 and PATH3** (`rt_gif`: GIF DMA and FIFO, VIF1 DIRECT/DIRECTHL):
+  the EE walks the GIFtags of the data it queues with its own copy of
+  each path's tag state (`p2s`, `p3s`; reset with the GS's paths by a
+  CSR RESET write, which is queued in the same order), skipping a tag's
+  data in one step unless the tag is PACKED with an A+D descriptor, and
+  then reading the address byte of each A+D qword. Known before the wait.
+* **PATH1** (XGKICK): the packets are built by VU1 on the VU thread, so
+  nothing on the EE side can tell. The VU thread's walk of each packet
+  (`kick_len`, the same step function) counts the packets that write
+  SIGNAL or FINISH (`vu_sig_n`, stored before q1's tail moves past the
+  VU1 start). After a kick with a VU1 start the EE waits only until the
+  VU thread has consumed q1 (VU1 done; the GS stage runs meanwhile, as in
+  any wait), and waits for the GS stage's tail only if the count moved.
+
+So the wait is exact: every record that may raise SIGNAL or FINISH is
+still followed by a full wait at the end of its kick, and only those.
+Free Battle, PC runner, threads=2, vsyncs 3330-4349 (NOW LOADING and
+Select Area): of 23 552 checks with SIGNAL unmasked, 19 578 need no wait
+(no VU1 start, no SIGNAL/FINISH in the GIF data), 894 wait for VU1 only,
+3 080 for the whole GS side (before: all of them, ~23 a vsync).
 
 ## Where the game waits
 
