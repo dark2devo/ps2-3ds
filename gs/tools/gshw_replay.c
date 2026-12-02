@@ -244,8 +244,14 @@ static double now(void)
 }
 
 static int from_field = -1;
+static double from_t;
+static uint64_t from_qw, from_trx;
+static double now(void);
 static void reset_counts(void)
 {
+    from_t = now();
+    from_qw = gs_get_stats()->qwords;
+    from_trx = gs_get_stats()->transfers_bytes;
     ntris = nstates = ndraws = 0;
     memset(br, 0, sizeof br);
     memset(draw_calls, 0, sizeof draw_calls);
@@ -461,6 +467,10 @@ int main(int argc, char **argv)
                    (ndraws - batch_calls - draw_calls[1] - draw_calls[2]) / nf, gpu_draws / nf);
             for (k = 0; k < BR_N; k++)
                 printf("  %-26s %9.1f\n", br_name[k], br[k] / nf);
+            printf("  GIF qwords %.0f, host->local bytes %.0f, last replay %.4f ms/field\n",
+                   (double)(gs_get_stats()->qwords - from_qw) / nf,
+                   (double)(gs_get_stats()->transfers_bytes - from_trx) / nf,
+                   (now() - from_t) * 1000.0 / nf);
         }
     }
     return 0;

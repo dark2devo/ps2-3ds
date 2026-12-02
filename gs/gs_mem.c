@@ -44,6 +44,11 @@ u16 gs_tab32[32][64], gs_tabz32[32][64];
 u16 gs_tab16[64][64], gs_tab16s[64][64], gs_tabz16[64][64], gs_tabz16s[64][64];
 u16 gs_tab8[64][128];
 u16 gs_tab4[128][128];
+/* PSMT8/PSMT4 uploads a column at a time (trx_cols8/4): for column ci of
+ * a block (rows 4ci..4ci+3), where pixel (dx, dy) of the column lands in
+ * its 64 bytes (PSMT8: byte, 16x4; PSMT4: nibble, 32x4) */
+static u8 col8[4][64];
+static u8 col4[4][128];
 
 static const u8 bt32[4][8] = {
     {  0,  1,  4,  5, 16, 17, 20, 21 },
@@ -97,6 +102,12 @@ void gs_tables_init(void)
             u32 in = (yy >> 2) * 128 + w * 8 + ((x >> 3) & 3) * 2 + ((yy >> 1) & 1);
             gs_tab4[y][x] = (u16)(bt16[y >> 4][x >> 5] * 512 + in);
         }
+    for (y = 0; y < 16; y++) {
+        for (x = 0; x < 16; x++)
+            col8[y >> 2][(y & 3) * 16 + x] = (u8)(gs_tab8[y][x] & 63);
+        for (x = 0; x < 32; x++)
+            col4[y >> 2][(y & 3) * 32 + x] = (u8)(gs_tab4[y][x] & 127);
+    }
 }
 
 u32 gs_page_gen[GS_PAGES];
@@ -225,6 +236,71 @@ static size_t trx_row8(GSTransfer *t, const u8 *d, size_t n)
     t->x += run;
     if (t->x >= t->w) { t->x = 0; if (++t->y >= t->h) t->dir = 3; }
     return run;
+}
+
+/* Whole columns: from a row start, with 4 rows of data at d (rows of
+ * w pixels) and the transfer aligned to columns (x0, w multiples of 16
+ * (PSMT8) or 32 (PSMT4), y0 + y a multiple of 4, no wrap at 2048), each
+ * column's 64 bytes are written from the 4 rows at once. The same memory
+ * and page touches as trx_row8/trx_row4 row by row. */
+static int trx_cols_ok(const GSTransfer *t, u32 cw, size_t avail)
+{
+    return t->x == 0 && !(t->x0 & (cw - 1)) && !(t->w & (cw - 1)) &&
+           !((t->y0 + t->y) & 3) && t->y + 4 <= t->h && t->x0 + t->w <= 2048 &&
+           t->y0 + t->h <= 2048 && avail >= 4u * t->w;
+}
+
+static void trx_rows_done(GSTransfer *t)
+{
+    t->y += 4;
+    if (t->y >= t->h) t->dir = 3;
+}
+
+static void trx_cols8(GSTransfer *t, const u8 *d)
+{
+    u32 y = t->y0 + t->y, w = t->w, x, k;
+    u32 base = t->bp * 256u + (y >> 6) * (t->bw >> 1) * 8192u;
+    const u16 *tab = gs_tab8[y & 63];
+    const u8 *p = col8[(y >> 2) & 3];
+    for (x = 0; x < w; x += 16) {
+        u32 xx = t->x0 + x, a = (base + (xx >> 7) * 8192u + (tab[xx & 127] & ~63u)) & 0x3fffffu;
+        u8 *o = &gs_mem.b[a];
+        const u8 *s = d + x;
+        for (k = 0; k < 16; k++) {
+            o[p[k]] = s[k];
+            o[p[16 + k]] = s[w + k];
+            o[p[32 + k]] = s[2 * w + k];
+            o[p[48 + k]] = s[3 * w + k];
+        }
+        gs_page_touch(a >> 13);
+    }
+    trx_rows_done(t);
+}
+
+static void trx_cols4(GSTransfer *t, const u8 *d)
+{
+    u32 y = t->y0 + t->y, w = t->w, rb = w / 2, x, k;
+    u32 base = t->bp * 512u + (y >> 7) * (t->bw >> 1) * 16384u;
+    const u16 *tab = gs_tab4[y & 127];
+    const u8 *p = col4[(y >> 2) & 3];
+    for (x = 0; x < w; x += 32) {
+        u32 xx = t->x0 + x, a = (base + (xx >> 7) * 16384u + (tab[xx & 127] & ~127u)) & 0x7fffffu;
+        const u8 *s = d + x / 2;
+        u8 c[64];   /* the whole column is written: built here, then copied */
+        u32 r;
+        memset(c, 0, sizeof c);
+        for (r = 0; r < 4; r++, s += rb) {
+            const u8 *q = p + r * 32;
+            for (k = 0; k < 16; k++) {
+                u32 v = s[k], n0 = q[2 * k], n1 = q[2 * k + 1];
+                c[n0 >> 1] |= (u8)((v & 15) << ((n0 & 1) * 4));
+                c[n1 >> 1] |= (u8)((v >> 4) << ((n1 & 1) * 4));
+            }
+        }
+        memcpy(&gs_mem.b[a >> 1], c, sizeof c);
+        gs_page_touch(a >> 14);
+    }
+    trx_rows_done(t);
 }
 
 static size_t trx_row4(GSTransfer *t, const u8 *d, size_t j, size_t n)
@@ -444,7 +520,14 @@ void gs_trx_write(const u8 *d, size_t n)
         break;
     case 8:
         if (t->psm == GS_PSMT8)
-            while (i < n && t->dir == 0) i += trx_row8(t, d + i, n - i);
+            while (i < n && t->dir == 0) {
+                if (trx_cols_ok(t, 16, n - i)) {
+                    trx_cols8(t, d + i);
+                    i += 4u * t->w;
+                } else {
+                    i += trx_row8(t, d + i, n - i);
+                }
+            }
         else
             while (i < n && t->dir == 0) trx_put(t, d[i++]);
         break;
@@ -453,7 +536,14 @@ void gs_trx_write(const u8 *d, size_t n)
             /* nibbles, low then high; a byte whose second pixel is past
              * the end of the transfer counts as taken, as below */
             size_t j = 0;
-            while (j < 2 * n && t->dir == 0) j += trx_row4(t, d, j, 2 * n - j);
+            while (j < 2 * n && t->dir == 0) {
+                if (!(j & 1) && trx_cols_ok(t, 32, 2 * n - j)) {
+                    trx_cols4(t, d + j / 2);
+                    j += 4u * t->w;
+                } else {
+                    j += trx_row4(t, d, j, 2 * n - j);
+                }
+            }
             break;
         }
         while (i < n && t->dir == 0) {

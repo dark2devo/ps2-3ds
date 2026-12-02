@@ -588,6 +588,43 @@ dialogue the GS stage is still 57-64 % of the main thread with core 2
 two-thirds idle: the GS front end (PATH3 texture uploads, ~80-108 000
 qwords a frame in the arena, and their decoding) is the limit there.
 
+## Texture uploads a column at a time
+
+With the batches merged, `prof=2` puts gs_pica.c's callbacks at ~2 % of
+the time on every 3D screen: the GS stage (45-64 % of the main thread)
+is the front end. On the replay of the arena (fields 6300-6600, 642 KB
+of host->local data a field, nearly all PSMT8 and PSMT4 textures at
+x0 % 16 = 0, y0 % 4 = 0) `gs_trx_write` was 1.26 of 1.78 ms a field:
+`trx_row8`/`trx_row4` store each byte (each nibble, read-modify-write)
+at its own swizzled address.
+
+Now, when a transfer is aligned to columns (x0 and w multiples of 16
+for PSMT8, 32 for PSMT4; at a row start with y0 + y a multiple of 4; no
+wrap at 2048) and the call holds 4 whole rows (the PATH3 runs above make
+that the usual case), each column of a block -- 16x4 PSMT8 or 32x4 PSMT4
+pixels, 64 contiguous bytes -- is written from the 4 rows at once
+through a per-column-index permutation (`col8`/`col4`, built from
+`gs_tab8`/`gs_tab4`), PSMT4 assembled in a local 64-byte column and
+copied; one page touch per column. Everything else keeps the row path.
+`gs_tests` checks whole uploads against a qword at a time for aligned,
+misaligned and partial cases. Replay hash unchanged; arena 1.78 -> 1.12
+ms a field.
+
+Azahar, global clock 400 % (vsync/s measured; /4 for 100 %), threads=2:
+
+| screen (vsyncs) | batches (a51890e), 400 % | + columns, 400 % | 100 % before -> after | GS stage of main thread |
+|---|---|---|---|---|
+| NOW LOADING (3340-3480) | 16.08 | 19.27 | 4.02 -> 4.82 | 50 -> 39 % |
+| NOW LOADING (3600-4100) | 18.00 | 20.97 | 4.50 -> 5.24 | 45 -> 35 % |
+| Select Area (4220-4400) | 18.87 | 21.58 | 4.72 -> 5.40 | 43 -> 35 % |
+| Area 1, opponent screens (4400-5100) | 14.36 | 20.77 | 3.59 -> 5.19 | 63 -> 47 % |
+| opponent's NOW LOADING (5400-5900) | 37.43 | 42.79 | 9.36 -> 10.70 | 40 -> 30 % |
+| duel arena (6300-7000) | 21.03 | 30.36 | 5.26 -> 7.59 | 64 -> 48 % |
+| duel dialogue (7000-8400) | 14.31 | 18.21 | 3.58 -> 4.55 | 57 -> 44 % |
+
+All 15 screenshots byte-identical to the previous build's; PC frames,
+`index.txt` and `--wav` byte-identical (serial and `--threads 2`).
+
 ## Status (open bug: missing ground on the 3D screens)
 
 On Azahar the Free Battle 3D screens miss large ground geometry: the
@@ -650,8 +687,9 @@ and citro3d 25-26 %, present 1 %). Next, in order of payoff:
 
 ## Where I am
 
-Batches on the 3D screens done (per-vertex fog, batches across GIFtags,
-PATH3 in runs): +7-14 % on the Free Battle screens. Next: the GS front
-end's texture path on Area 1 / the arena / the dialogue (`prof=2` there,
-the PSMT8/PSMT4 uploads `trx_row8`/`trx_row4` and the content hash),
-then VU1 on the loading screens (`YGO_VU_PROF`).
+Done: batches on the 3D screens (per-vertex fog, batches across GIFtags,
+PATH3 in runs), texture uploads a column at a time. Free Battle screens
+at 100 %: NOW LOADING 3.7-4.1 -> 4.8-5.2, Select Area 4.4 -> 5.4, Area 1
+3.2 -> 5.2, arena 4.7 -> 7.6, dialogue 3.2 -> 4.6 vsync/s. Next: the
+PACKED vertex path (one division per STQ vertex), then VU1 on the
+loading screens and Select Area (core 2 VU 53-60 %, `YGO_VU_PROF`).

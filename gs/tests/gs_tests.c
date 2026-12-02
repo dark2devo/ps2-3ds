@@ -238,8 +238,15 @@ static uint64_t rgbaq(int r, int g, int b, int a)
            (uint64_t)0x3f800000 << 32;
 }
 
+static void upload_in(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, int h,
+                      const uint8_t *data, size_t bytes, size_t chunk);
 static void upload(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, int h,
                    const uint8_t *data, size_t bytes)
+{
+    upload_in(psm, bp, bw, x, y, w, h, data, bytes, 7);   /* split on purpose */
+}
+static void upload_in(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, int h,
+                      const uint8_t *data, size_t bytes, size_t chunk)
 {
     size_t q = (bytes + 15) / 16, i;
     gs_u128 *buf = (gs_u128 *)calloc(q + 1, sizeof(gs_u128));
@@ -250,9 +257,35 @@ static void upload(int psm, uint32_t bp, uint32_t bw, int x, int y, int w, int h
     flush_ad();
     buf[0] = tag((uint32_t)q, 1, 0, 0, 2, 0, 0);
     memcpy(&buf[1], data, bytes);
-    for (i = 0; i < q + 1; i += 7) /* split on purpose */
-        gs_gif_transfer(3, buf + i, (q + 1 - i) < 7 ? q + 1 - i : 7);
+    for (i = 0; i < q + 1; i += chunk)
+        gs_gif_transfer(3, buf + i, (q + 1 - i) < chunk ? q + 1 - i : chunk);
     free(buf);
+}
+
+/* PSMT8/PSMT4 uploads whole (a column at a time where aligned) give the
+ * same memory as a qword at a time (row by row) */
+static void test_trx_columns(void)
+{
+    static const int cs[][7] = {   /* psm, bp, bw, x, y, w, h */
+        { GS_PSMT8, 0, 2, 0, 0, 128, 128 }, { GS_PSMT8, 0x40, 4, 16, 4, 48, 10 },
+        { GS_PSMT8, 0x23, 6, 32, 2, 64, 9 }, { GS_PSMT8, 0, 2, 120, 60, 16, 12 },
+        { GS_PSMT4, 0, 2, 0, 0, 128, 128 }, { GS_PSMT4, 0x80, 4, 32, 4, 64, 10 },
+        { GS_PSMT4, 0x21, 2, 0, 6, 96, 8 }, { GS_PSMT4, 0, 2, 96, 124, 32, 12 },
+    };
+    static uint8_t data[128 * 128], a[GS_VRAM_SIZE];
+    unsigned k, i;
+    for (k = 0; k < sizeof cs / sizeof cs[0]; k++) {
+        const int *c = cs[k];
+        size_t bytes = (size_t)c[5] * c[6] * (c[0] == GS_PSMT4 ? 4 : 8) / 8;
+        for (i = 0; i < sizeof data; i++) data[i] = (uint8_t)rnd();
+        gs_init();
+        upload_in(c[0], c[1], c[2], c[3], c[4], c[5], c[6], data, bytes, 1);
+        memcpy(a, gs_vram(), GS_VRAM_SIZE);
+        gs_init();
+        upload_in(c[0], c[1], c[2], c[3], c[4], c[5], c[6], data, bytes, 1u << 20);
+        CHECK(!memcmp(a, gs_vram(), GS_VRAM_SIZE), "columns = rows: psm %#x %dx%d at (%d, %d)",
+              c[0], c[5], c[6], c[3], c[4]);
+    }
 }
 
 /* a 64x64 CT32 frame at FBP 0, Z32 at FBP 0x40, context 1 */
@@ -905,6 +938,7 @@ int main(void)
     test_known_answers();
     test_gif_modes();
     test_transfers();
+    test_trx_columns();
     test_coverage();
     test_shading();
     test_blend();
