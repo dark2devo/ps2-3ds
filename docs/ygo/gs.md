@@ -314,8 +314,9 @@ runner never installs a back end (its output is unchanged).
   the targets; the combiner outputs alpha x2 (MODULATE with TCC x4), so
   SRC/DST_ALPHA and the alpha test (reference doubled) work on GS values.
   TFX: MODULATE tex*vtx x2, DECAL tex, HIGHLIGHT/HIGHLIGHT2 a second stage
-  (tex*vtx + a/2) x2. Fog: two stages, c*F + fogcol*(1-F), with F of the
-  primitive's last vertex.
+  (tex*vtx + a/2) x2. Fog: one stage, c*F + fogcol*(1-F) (GPU_INTERPOLATE),
+  F per pixel from a 256x8 ramp on texture unit 1 sampled at texcoord1 =
+  (F + 0.5)/256, F a vertex attribute: F changes need no new draw.
 * **Blend** `((A-B)*C>>7)+D`, C = As/Ad/FIX as SRC_ALPHA/DST_ALPHA/
   CONSTANT_ALPHA: every (A, B, D) maps onto src*f +/- dst*f except two
   (below); `Cs*(1+X)` (A=Cs, B=0 or Cd, D=Cs) is a combiner stage before
