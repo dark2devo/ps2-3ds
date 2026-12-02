@@ -5,9 +5,11 @@
  * the top screen by textured quads. docs/ygo/gs.md, "The PICA200 back
  * end", has the design and what is approximated.
  *
- *  - Targets: one RGBA8 texture in VRAM per (FBP, FBW, PSM), 512x512: the
- *    GS's 640 columns are drawn at 0.8 (sx), its rows at 1.0 (sy); one
- *    D24S8 buffer per ZBP, attached to whichever target draws with it.
+ *  - Targets: one RGBA8 texture in VRAM per (FBP, FBW, PSM), 512x256 by
+ *    default: the GS's 640x448 frame drawn at 0.5 x 240/448 (sx, sy), the
+ *    pixels the 320x240 picture area shows; "res=full": 512x512 at 0.8 x 1.
+ *    One D24S8 buffer of the same size per ZBP, attached to whichever
+ *    target draws with it.
  *    Window y = GS y; the target is sampled as a texture with t = y / H.
  *  - Vertices: clip coordinates on the CPU (x, y from the window, z = -Z
  *    in [-1, 0], w = 1/Q), RGBA bytes, texcoords; indexed triangles batched
@@ -40,8 +42,12 @@
 extern const u8 gs_pica_shbin[];
 extern const u32 gs_pica_shbin_size;
 
-#define RT_W 512
-#define RT_H 512
+/* the render targets' size and how the GS frame is scaled into them
+ * (gs_pica_init's res_full): native, 512x256 with the 640x448 frame at
+ * 0.5 x 240/448 -- the 320x240 picture area's own pixels; full, 512x512 at
+ * 0.8 x 1 */
+static int s_rt_w = 512, s_rt_h = 256, s_res_full;
+static int s_texmax;                   /* textures above this are downsampled */
 #define ARENA_BYTES (1536 * 1024)          /* vertices: under 65536 */
 #define MAX_V (ARENA_BYTES / (int)sizeof(PV))
 #define MAX_I (3 * MAX_V)
@@ -212,8 +218,8 @@ static void *be_target_create(uint32_t fbp, uint32_t fbw, int psm)
     PTarget *t = calloc(1, sizeof *t);
     if (!t)
         return NULL;
-    if (!C3D_TexInitVRAM(&t->tex, RT_W, RT_H, GPU_RGBA8)) {
-        printf("gspica: no VRAM for a %dx%d target (FBP %#x)\n", RT_W, RT_H, (unsigned)fbp);
+    if (!C3D_TexInitVRAM(&t->tex, s_rt_w, s_rt_h, GPU_RGBA8)) {
+        printf("gspica: no VRAM for a %dx%d target (FBP %#x)\n", s_rt_w, s_rt_h, (unsigned)fbp);
         free(t);
         return NULL;
     }
@@ -224,14 +230,20 @@ static void *be_target_create(uint32_t fbp, uint32_t fbw, int psm)
         return NULL;
     }
     int gw = (int)fbw * 64;
-    t->sx = gw > RT_W ? (float)RT_W / (float)gw : 1.0f;
-    t->sy = 1.0f;
+    if (s_res_full) {
+        t->sx = gw > s_rt_w ? (float)s_rt_w / (float)gw : 1.0f;
+        t->sy = 1.0f;
+    } else {
+        /* the picture area's 320x240 from the GS's 640x448 */
+        t->sx = gw > 320 ? 320.0f / (float)gw : 1.0f;
+        t->sy = 240.0f / 448.0f;
+    }
     C3D_TexSetFilter(&t->tex, GPU_LINEAR, GPU_LINEAR);
     C3D_TexSetWrap(&t->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     frame_begin();
     C3D_RenderTargetClear(t->rt, C3D_CLEAR_COLOR, 0, 0);
     printf("gspica: target FBP %#x FBW %u PSM %#x -> %dx%d RGBA8 (scale %.2f x %.2f)\n",
-           (unsigned)fbp, (unsigned)fbw, psm, RT_W, RT_H, t->sx, t->sy);
+           (unsigned)fbp, (unsigned)fbw, psm, s_rt_w, s_rt_h, t->sx, t->sy);
     (void)psm;
     return t;
 }
@@ -241,13 +253,13 @@ static void *be_depth_create(uint32_t zbp, uint32_t fbw, int zpsm)
     PDepth *d = calloc(1, sizeof *d);
     if (!d)
         return NULL;
-    d->buf = vramAlloc(C3D_CalcDepthBufSize(RT_W, RT_H, GPU_RB_DEPTH24_STENCIL8));
+    d->buf = vramAlloc(C3D_CalcDepthBufSize(s_rt_w, s_rt_h, GPU_RB_DEPTH24_STENCIL8));
     if (!d->buf) {
         printf("gspica: no VRAM for a depth buffer (ZBP %#x)\n", (unsigned)zbp);
         free(d);
         return NULL;
     }
-    printf("gspica: depth ZBP %#x PSM %#x -> D24S8\n", (unsigned)zbp, zpsm);
+    printf("gspica: depth ZBP %#x PSM %#x -> %dx%d D24S8\n", (unsigned)zbp, zpsm, s_rt_w, s_rt_h);
     (void)fbw;
     return d;
 }
@@ -388,9 +400,9 @@ static void apply(const GSHwState *s)
         o->sc_x1 != s->sc_x1 || o->sc_y1 != s->sc_y1) {
         int x0 = (int)(s->sc_x0 * t->sx), y0 = (int)(s->sc_y0 * t->sy);
         int x1 = (int)((s->sc_x1 + 1) * t->sx + 0.5f), y1 = (int)((s->sc_y1 + 1) * t->sy + 0.5f);
-        if (x1 > RT_W) x1 = RT_W;
-        if (y1 > RT_H) y1 = RT_H;
-        if (x0 <= 0 && y0 <= 0 && x1 >= RT_W && y1 >= RT_H)
+        if (x1 > s_rt_w) x1 = s_rt_w;
+        if (y1 > s_rt_h) y1 = s_rt_h;
+        if (x0 <= 0 && y0 <= 0 && x1 >= s_rt_w && y1 >= s_rt_h)
             C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
         else
             C3D_SetScissor(GPU_SCISSOR_NORMAL, (u32)x0, (u32)y0, (u32)x1, (u32)y1);
@@ -476,10 +488,10 @@ static void prep(const GSHwState *s, int nv, int ni)
         s_pv_serial = s->serial;
         for (int k = 0; k < 4; k++)
             s_pvc[k].id = 0;
-        s_kx = 2.0f * t->sx / RT_W;
-        s_ky = 2.0f * t->sy / RT_H;
-        s_bx = (0.5f * t->sx) * (2.0f / RT_W) - 1.0f;
-        s_by = (0.5f * t->sy) * (2.0f / RT_H) - 1.0f;
+        s_kx = 2.0f * t->sx / s_rt_w;
+        s_ky = 2.0f * t->sy / s_rt_h;
+        s_bx = (0.5f * t->sx) * (2.0f / s_rt_w) - 1.0f;
+        s_by = (0.5f * t->sy) * (2.0f / s_rt_h) - 1.0f;
         s_iu = s->tme ? 1.0f / s->tex_w : 0.0f;
         s_iv = s->tme ? 1.0f / s->tex_h : 0.0f;
     }
@@ -542,9 +554,16 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
     seq(n);
 }
 
-static void *be_tex_create(const uint32_t *rgba, int w, int h)
+/* a w x h RGBA8 picture as a PICA texture; above cap (0: none) in either
+ * direction it is box-filtered down by powers of two. The front end's UVs
+ * are normalised (s = u / TW), so the smaller texture is transparent */
+static void *tex_create(const uint32_t *rgba, int w, int h, int cap)
 {
-    int pw = w < 8 ? 8 : w, ph = h < 8 ? 8 : h;
+    int bx = 1, by = 1;
+    while (cap && w / bx > cap && !((w / bx) & 1)) bx <<= 1;
+    while (cap && h / by > cap && !((h / by) & 1)) by <<= 1;
+    int dw = w / bx, dh = h / by;
+    int pw = dw < 8 ? 8 : dw, ph = dh < 8 ? 8 : dh;
     PTex *x = calloc(1, sizeof *x);
     if (!x)
         return NULL;
@@ -557,14 +576,40 @@ static void *be_tex_create(const uint32_t *rgba, int w, int h)
         return NULL;
     }
     u32 *d = x->tex.data;
-    int fx = pw / w, fy = ph / h;   /* small textures: each texel repeated */
-    for (int y = 0; y < ph; y++) {
-        const uint32_t *row = rgba + (size_t)(y / fy) * w;
-        for (int xx = 0; xx < pw; xx++)
-            d[tile_off(xx, y, pw, ph)] = to_pica(row[xx / fx]);
+    if (bx > 1 || by > 1) {
+        static unsigned logged;
+        if (logged++ < 4)
+            printf("gspica: %dx%d texture stored as %dx%d (texmax %d)\n", w, h, pw, ph, cap);
+        int sh = 0;
+        while ((1 << sh) < bx * by) sh++;
+        for (int y = 0; y < dh; y++)
+            for (int xx = 0; xx < dw; xx++) {
+                u32 r = 0, g = 0, b = 0, al = 0;
+                for (int j = 0; j < by; j++) {
+                    const uint32_t *q = rgba + (size_t)(y * by + j) * w + (size_t)xx * bx;
+                    for (int i = 0; i < bx; i++) {
+                        u32 v = q[i];
+                        r += v & 255; g += (v >> 8) & 255; b += (v >> 16) & 255; al += v >> 24;
+                    }
+                }
+                u32 v = (r >> sh) | (g >> sh) << 8 | (b >> sh) << 16 | (al >> sh) << 24;
+                d[tile_off(xx, y, pw, ph)] = to_pica(v);
+            }
+    } else {
+        int fx = pw / w, fy = ph / h;   /* small textures: each texel repeated */
+        for (int y = 0; y < ph; y++) {
+            const uint32_t *row = rgba + (size_t)(y / fy) * w;
+            for (int xx = 0; xx < pw; xx++)
+                d[tile_off(xx, y, pw, ph)] = to_pica(row[xx / fx]);
+        }
     }
     GSPGPU_FlushDataCache(x->tex.data, (u32)pw * ph * 4);
     return x;
+}
+
+static void *be_tex_create(const uint32_t *rgba, int w, int h)
+{
+    return tex_create(rgba, w, h, s_texmax);
 }
 
 static void be_tex_free(void *p)
@@ -588,11 +633,11 @@ static int be_download(void *p, int x, int y, int w, int h, uint32_t *rgba)
     const u32 *src = t->tex.data;
     for (int j = 0; j < h; j++) {
         int ty = (int)((y + j) * t->sy);
-        if (ty >= RT_H) ty = RT_H - 1;
+        if (ty >= s_rt_h) ty = s_rt_h - 1;
         for (int i = 0; i < w; i++) {
             int tx = (int)((x + i) * t->sx);
-            if (tx >= RT_W) tx = RT_W - 1;
-            rgba[j * w + i] = to_pica(src[tile_off(tx, ty, RT_W, RT_H)]);
+            if (tx >= s_rt_w) tx = s_rt_w - 1;
+            rgba[j * w + i] = to_pica(src[tile_off(tx, ty, s_rt_w, s_rt_h)]);
         }
     }
     return 1;
@@ -642,7 +687,7 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
         return;
     for (int j = 0; j < h; j++)
         memcpy(buf + (size_t)j * pw, rgba + (size_t)j * w, (size_t)w * 4);
-    PTex *x2 = be_tex_create(buf, pw, ph);
+    PTex *x2 = tex_create(buf, pw, ph, 0);   /* exact: target contents */
     free(buf);
     if (!x2)
         return;
@@ -658,7 +703,7 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
     C3D_TexSetFilter(&x2->tex, GPU_NEAREST, GPU_NEAREST);
     C3D_TexBind(0, &x2->tex);
     quad_pv(s_arena + s_used, x * t->sx, y * t->sy, (x + w) * t->sx, (y + h) * t->sy, 0.0f, 0.0f,
-            (float)w / pw, (float)h / ph, RT_W, RT_H);
+            (float)w / pw, (float)h / ph, s_rt_w, s_rt_h);
     seq(6);
     flush();
     s_cur_ok = s_app_ok = 0;
@@ -702,8 +747,8 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
         /* screen rectangle (x right, y down on the 400x240 top screen) */
         float X0 = PIC_X + c[i].dx * PIC_W, X1 = X0 + c[i].dw * PIC_W;
         float Y0 = c[i].dy * PIC_H, Y1 = Y0 + c[i].dh * PIC_H;
-        float s0 = c[i].x * t->sx / RT_W, s1 = (c[i].x + c[i].w) * t->sx / RT_W;
-        float t0 = c[i].y * t->sy / RT_H, t1 = (c[i].y + c[i].h) * t->sy / RT_H;
+        float s0 = c[i].x * t->sx / s_rt_w, s1 = (c[i].x + c[i].w) * t->sx / s_rt_w;
+        float t0 = c[i].y * t->sy / s_rt_h, t1 = (c[i].y + c[i].h) * t->sy / s_rt_h;
         PV *o = s_arena + s_used;
         PV q[4];
         for (int k = 0; k < 4; k++) {
@@ -809,9 +854,15 @@ static void hw_log(const char *line)
     printf("%s\n", line);
 }
 
-int gs_pica_init(void)
+int gs_pica_init(int res_full, int texmax)
 {
     morton_init();
+    s_res_full = res_full;
+    s_rt_w = 512;
+    s_rt_h = res_full ? 512 : 256;
+    s_texmax = texmax;
+    /* lines and points at least one target pixel wide */
+    gs_hw_set_min_size(res_full ? 1.0f : 2.0f);
     if (!C3D_Init(0x100000)) {
         printf("gspica: C3D_Init failed\n");
         return 0;
@@ -855,8 +906,9 @@ int gs_pica_init(void)
      * again by content) */
     gs_hw_set_tex_budget(24u << 20);
     gs_hw_set_backend(&s_be);
-    printf("gspica: GS on the GPU (targets %dx%d, arena %d KB, texture budget 24 MB), "
-           "linear %u KB free, VRAM %u KB free\n", RT_W, RT_H, ARENA_BYTES >> 10,
+    printf("gspica: GS on the GPU (res %s: targets %dx%d, texmax %d, arena %d KB, "
+           "texture budget 24 MB), linear %u KB free, VRAM %u KB free\n",
+           res_full ? "full" : "native", s_rt_w, s_rt_h, texmax, ARENA_BYTES >> 10,
            (unsigned)(linearSpaceFree() >> 10), (unsigned)(vramSpaceFree() >> 10));
     return 1;
 }

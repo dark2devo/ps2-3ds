@@ -73,6 +73,25 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   picture, either GS), for unattended runs. The citro3d frame is ended
   early when the vertex arena or the 1 MB GPU command buffer is nearly
   full (a screen of ~5 500 batches a frame overflowed it once).
+* **Render resolution** (`res=native`, the default): the render targets
+  are 512x256 and the GS's 640x448 frame is drawn into them at
+  0.5 x 240/448, i.e. at the 320x240 the picture area shows, pixel for
+  pixel (the present samples texel centres; no scaling). `res=full` is the
+  earlier 512x512 at 0.8 x 1 (~3.4x the pixels, downsampled at the
+  present). The depth buffers are the targets' size. At native size lines
+  and points are drawn two GS pixels wide (`gs_hw_set_min_size`) so that
+  they still cover a target pixel; sprites are not widened (a column of
+  1-pixel sprites then covers each target pixel exactly once).
+* **Texture size cap** (`texmax=N`; default 256 with `res=native`, 0 =
+  none with `res=full`): a decoded texture wider or taller than N texels
+  is box-filtered down by powers of two before it goes into linear memory
+  (a 512x512 one takes 256 KB instead of 1 MB). The front end's UVs are
+  normalised, so nothing else changes. At native resolution a 512-texel
+  texture drawn at its GS size is minified at least 2x anyway (the PICA
+  path has no mipmaps), so the box filter mostly removes shimmer; the cost
+  is detail on textures drawn magnified. It is aimed at the Entrance Hall,
+  where real hardware ran out of linear memory ("gspica: no 512x512
+  texture"). The first four are logged (`texture stored as`).
 * **Frame skip** (off by default): `frameskip=1` in the config file
   draws and shows every second game frame; the game itself runs
   unchanged (`perf.md`, "Frame skip").

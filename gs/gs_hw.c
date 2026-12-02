@@ -15,6 +15,7 @@ static const GSHwBackend *be;
 static GSHwStats st;
 static gs_hw_log_fn logfn;
 static u32 tex_budget = 8u << 20;
+static float min_size = 1.0f;   /* lines and points, GS pixels (gs_hw_set_min_size) */
 
 static void logf_(const char *msg, u32 a, u32 b, u32 c)
 {
@@ -808,7 +809,7 @@ void gs_hw_kick(int prim, const GSVertex *const *vq)
         st.tris += 2;
         break;
     case GS_POINT:
-        quad(v, b.x, b.y, b.x + 1.0f, b.y + 1.0f, &b, &b);
+        quad(v, b.x, b.y, b.x + min_size, b.y + min_size, &b, &b);
         be->draw(&S, v, 6);
         st.approx[13]++;
         break;
@@ -818,8 +819,8 @@ void gs_hw_kick(int prim, const GSVertex *const *vq)
         int horiz = (dx < 0 ? -dx : dx) >= (dy < 0 ? -dy : dy);
         for (k = 0; k < 4; k++) {
             c[k] = (k & 1) ? b : a;
-            if (horiz) c[k].y += (k & 2) ? 0.5f : -0.5f;
-            else c[k].x += (k & 2) ? 0.5f : -0.5f;
+            if (horiz) c[k].y += (k & 2) ? 0.5f * min_size : -0.5f * min_size;
+            else c[k].x += (k & 2) ? 0.5f * min_size : -0.5f * min_size;
         }
         v[0] = c[0]; v[1] = c[1]; v[2] = c[2];
         v[3] = c[1]; v[4] = c[3]; v[5] = c[2];
@@ -1146,3 +1147,4 @@ const GSHwStats *gs_hw_stats(void)
 }
 void gs_hw_set_log(gs_hw_log_fn fn) { logfn = fn; }
 void gs_hw_set_tex_budget(uint32_t bytes) { tex_budget = bytes; }
+void gs_hw_set_min_size(float px) { min_size = px < 1.0f ? 1.0f : px; }

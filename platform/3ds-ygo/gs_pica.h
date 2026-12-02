@@ -5,8 +5,11 @@
 #include <stdint.h>
 
 /* citro3d, the top-screen target, the shader; installs the back end in
- * gs/gs_hw.c. 0 on failure (the software GS stays). */
-int gs_pica_init(void);
+ * gs/gs_hw.c. res_full: 512x512 render targets (the GS frame at 0.8 x 1)
+ * instead of 512x256 (0.5 x 240/448, the picture area's own pixels);
+ * texmax: textures larger than this (0: no limit) are box-filtered down.
+ * 0 on failure (the software GS stays). */
+int gs_pica_init(int res_full, int texmax);
 /* composes the displayed picture onto the top screen (no CPU readback) */
 void gs_pica_present(void);
 /* writes the next presented picture to path (PPM, 400x240) */

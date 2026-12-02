@@ -206,6 +206,11 @@ void gs_hw_set_log(gs_hw_log_fn fn);
 /* The texture cache's budget in bytes of RGBA8 (default 8 MB). */
 void gs_hw_set_tex_budget(uint32_t bytes);
 
+/* The width of lines and the size of points, in GS pixels (default 1): a
+ * back end that draws the frame scaled down raises it so that they stay at
+ * least one of its pixels wide. */
+void gs_hw_set_min_size(float px);
+
 #ifdef __cplusplus
 }
 #endif

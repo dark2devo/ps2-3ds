@@ -690,9 +690,14 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * two clock reads per batch, several per cent more);
      * "frameskip=1" draws and shows every second game frame only (VU1
      * programs that only draw are skipped in between; docs/ygo/perf.md,
-     * "Frame skip") */
+     * "Frame skip"); "res=native" (default: render targets at the
+     * picture area's 320x240) or "res=full" (512x512, the GS frame at
+     * 0.8 x 1); "texmax=N" (textures above N texels are box-filtered down
+     * to N; default 256 with res=native, 0 = no limit with res=full) */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0;
+    int res_full = 0, texmax = -1;
     FILE *cf = fopen(CONFIG_FILE, "r");
+    int have_cfg = cf != NULL;
     if (cf) {
         char line[256];
         while (fgets(line, sizeof line, cf)) {
@@ -706,6 +711,12 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 cfg.prof_detail = want_pica_prof = 1;
             else if (!strncmp(line, "frameskip=1", 11))
                 cfg.frameskip = 1;
+            else if (!strncmp(line, "res=full", 8))
+                res_full = 1;
+            else if (!strncmp(line, "res=native", 10))
+                res_full = 0;
+            else if (!strncmp(line, "texmax=", 7))
+                texmax = atoi(line + 7);
             else if (!strncmp(line, "vsyncs=", 7))
                 cfg.max_vsyncs = strtoull(line + 7, NULL, 10);
             else if (!strncmp(line, "shots=", 6)) {
@@ -721,16 +732,24 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
             }
         }
         fclose(cf);
+    }
+    if (texmax < 0)
+        texmax = res_full ? 0 : 256;
+    else if (texmax > 0 && texmax < 8)
+        texmax = 8;
+    if (have_cfg)
         printf("config: %s: GS %s, threads %d, vsyncs %llu, %d shots, "
-               "prof %d, frameskip %d\n", CONFIG_FILE,
+               "prof %d, frameskip %d, res %s, texmax %d\n", CONFIG_FILE,
                want_hw ? "hw" : "sw", want_threads,
                (unsigned long long)cfg.max_vsyncs, s_nshots, cfg.prof_detail,
-               cfg.frameskip);
-    }
+               cfg.frameskip, res_full ? "full" : "native", texmax);
     {
         /* the console, for logs from real hardware */
         bool n3ds = false;
         APT_CheckNew3DS(&n3ds);
+        /* libctru sets its VRAM pool up at the first vramAlloc (citro3d's,
+         * in gs_pica_init): until then vramSpaceFree() says 0 */
+        vramFree(vramAlloc(16));
         printf("hw: %s, app memory free %lu KB, linear free %lu KB, "
                "VRAM free %lu KB, build %s %s\n",
                n3ds ? "New 3DS" : "Old 3DS",
@@ -741,7 +760,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     hidScanInput();
     if (hidKeysHeld() & KEY_R)
         want_hw = 0;
-    s_hw = want_hw && gs_pica_init();
+    s_hw = want_hw && gs_pica_init(res_full, texmax);
     if (s_hw && want_pica_prof) {
         gs_pica_set_prof(1);
         gs_set_prof_clock(clock_ticks);

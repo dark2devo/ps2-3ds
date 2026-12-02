@@ -293,9 +293,11 @@ runner never installs a back end (its output is unchanged).
   the model. `gs.regs_gen` (bumped by every register write but vertex
   data, and by transfer data) tells the front end when to rebuild its
   `GSHwState`.
-* **Targets**: a 512x512 RGBA8 texture in VRAM per (FBP, FBW, PSM) (the
-  GS's 640 columns drawn at 0.8, rows at 1.0: three 1 MB buffers fit the
-  6 MB of VRAM beside the top screen's target), a D24S8 buffer per ZBP
+* **Targets**: a 512x256 RGBA8 texture in VRAM per (FBP, FBW, PSM), the
+  GS's 640x448 drawn at 0.5 x 240/448 -- the 320x240 the top screen's
+  picture area shows (`res=native`, the default; `res=full`: 512x512 at
+  0.8 x 1.0, three 1 MB buffers in the 6 MB of VRAM beside the top
+  screen's target; `3ds.md`), a D24S8 buffer of the same size per ZBP
   attached to whichever target draws with it (with `C3D_FrameBufDepth`,
   which also turns on the frame buffer's depth reads and writes: writing
   `frameBuf.depthBuf` by hand leaves them off, and then every depth test
@@ -312,7 +314,8 @@ runner never installs a back end (its output is unchanged).
 * **Textures**: `gs_tc_get` (the raw cache, page generations) -> the
   palette or TEXA -> RGBA8 tiled into linear memory, cached per (raw
   entry, its generation, a hash of the palette); 6 MB budget, LRU, freed
-  only after the GPU finished the frame. Sizes below 8 are stretched.
+  only after the GPU finished the frame. Sizes below 8 are stretched,
+  sizes above `texmax` (256 by default) box-filtered down (`3ds.md`).
 * **Colour and alpha**: the GS's 0x80 = 1.0 alpha is stored doubled in
   the targets; the combiner outputs alpha x2 (MODULATE with TCC x4), so
   SRC/DST_ALPHA and the alpha test (reference doubled) work on GS values.
@@ -347,7 +350,7 @@ approximated:` and counted per primitive in `gs_hw_stats`)**:
 | REGION_CLAMP/REPEAT, mipmaps (MXL > 0) | CLAMP/REPEAT, level 0 |
 | F varying across a primitive | F of the last vertex |
 | colours across a perspective triangle | perspective-correct |
-| rasterisation | the PICA's rules at 0.8 horizontal scale, not the GS's exact top-left rule |
+| rasterisation | the PICA's rules at 0.5 x 240/448 (`res=full`: 0.8 x 1), not the GS's exact top-left rule; lines and points two GS pixels wide at native size |
 
 **Frame-buffer readback.** A target the GPU drew is "dirty": its pages in
 local memory are stale. Before the CPU side reads such pages -- a texture
