@@ -3,6 +3,7 @@
  * end alone and to check that a change to it is exact.
  *
  *   gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch]
+ *               [--budget KB]
  *
  * The dump is decoded into memory first, so the timing (process CPU time,
  * the best of R replays) covers only gs_gif_transfer, the front end and
@@ -267,12 +268,14 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--fields") && i + 1 < argc) fields = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tags")) want_tags = 1;
+        else if (!strcmp(argv[i], "--budget") && i + 1 < argc)
+            gs_hw_set_tex_budget((uint32_t)atoi(argv[++i]) << 10);   /* the 3DS: 6144 */
         else if (!strcmp(argv[i], "--no-batch")) mock.batch = NULL, mock.batch_done = NULL;
         else if (!in) in = argv[i];
         else in = NULL, i = argc;
     }
     if (!in) {
-        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch]\n");
+        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB]\n");
         return 2;
     }
     fp = fopen(in, "rb");
@@ -350,6 +353,10 @@ int main(int argc, char **argv)
                (unsigned long long)ndraws, (unsigned long long)nstates,
                (unsigned long long)s->state_builds, repeat, best,
                f ? best * 1000.0 / f : 0.0, (unsigned long long)h);
+        printf("textures (last replay): %llu hits, %llu misses, %llu evictions, %llu MB decoded\n",
+               (unsigned long long)(s->tex_hits ), (unsigned long long)(s->tex_misses ),
+               (unsigned long long)(s->tex_evictions ),
+               (unsigned long long)(s->tex_bytes >> 20));
     }
     return 0;
 }
