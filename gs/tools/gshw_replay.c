@@ -2,8 +2,12 @@
  * hardware front end (gs_hw.c) with a mock back end, to time the front
  * end alone and to check that a change to it is exact.
  *
- *   gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch]
+ *   gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--from N]
  *               [--budget KB] [--tex-content]
+ *
+ * --from N: per-field counts from field N on: triangles, batches, draw()
+ * calls, and the GPU draws gs_pica.c would issue (consecutive equal
+ * states share one) with the state fields that broke each.
  *
  * --tex-content: a texture is hashed as its contents wherever it is bound
  * (not at creation, not by handle), so texture caches that bind the same
@@ -73,9 +77,46 @@ static uint64_t sum64(const uint32_t *p, size_t n)
     return x;
 }
 
+/* --breaks: the GPU draws as gs_pica.c would issue them (consecutive
+ * batches and draws with equal state bytes share one draw call) and, for
+ * each new draw, which state fields changed */
+enum { BR_FOG, BR_TEX, BR_TARGET, BR_BLEND, BR_TESTS, BR_SCISSOR, BR_TEXMODE, BR_APPROX,
+       BR_UPLOAD, BR_PRESENT, BR_N };
+static const char *const br_name[BR_N] = { "fog F/colour", "texture", "target/depth",
+    "blend", "z/alpha test, mask", "scissor", "tex function/filter/size", "approx bits",
+    "upload", "present" };
+static uint64_t br[BR_N], gpu_draws, draw_calls[8], batch_calls, batch_tris1;
+static GSHwState gpu_s;
+static int gpu_ok;
+#define DIFF(f) (memcmp(&a->f, &b->f, sizeof a->f) != 0)
+static void gpu_state(const GSHwState *b)
+{
+    const GSHwState *a = &gpu_s;
+    if (gpu_ok && !memcmp(a, b, offsetof(GSHwState, serial))) return;
+    gpu_draws++;
+    if (gpu_ok) {
+        if (DIFF(fog) || DIFF(fogf) || DIFF(fogcol)) br[BR_FOG]++;
+        if (DIFF(tex)) br[BR_TEX]++;
+        if (DIFF(target) || DIFF(depth)) br[BR_TARGET]++;
+        if (DIFF(blend) || DIFF(bop) || DIFF(bsrc) || DIFF(bdst) || DIFF(bfix) || DIFF(src_scale))
+            br[BR_BLEND]++;
+        if (DIFF(ztest) || DIFF(zwrite) || DIFF(atest) || DIFF(aref) || DIFF(color_mask))
+            br[BR_TESTS]++;
+        if (DIFF(sc_x0) || DIFF(sc_y0) || DIFF(sc_x1) || DIFF(sc_y1)) br[BR_SCISSOR]++;
+        if (DIFF(tme) || DIFF(tfx) || DIFF(tcc) || DIFF(linear) || DIFF(clamp_s) ||
+            DIFF(clamp_t) || DIFF(tex_w) || DIFF(tex_h))
+            br[BR_TEXMODE]++;
+        if (DIFF(approx)) br[BR_APPROX]++;
+    }
+    memcpy(&gpu_s, b, offsetof(GSHwState, serial));
+    gpu_ok = 1;
+}
+static void gpu_break(int why) { if (gpu_ok) br[why]++; gpu_ok = 0; }
+
 static void m_state(const GSHwState *s)
 {
     GSHwState c = *s;
+    gpu_state(s);
     if (tex_content) {
         size_t k = (size_t)c.tex / 16;
         uint64_t v = c.tex && k < tex_sum_n ? tex_sum[k] : 0;
@@ -112,6 +153,7 @@ static void m_draw(const GSHwState *s, const GSHwVertex *v, int n)
     int i;
     m_state(s);
     ndraws++;
+    draw_calls[n / 3 < 7 ? n / 3 : 7]++;
     for (i = 0; i < n; i++) m_vert(s, &v[i]);
     ntris += (uint64_t)(n / 3);
 }
@@ -140,12 +182,14 @@ static int m_down(void *t, int x, int y, int w, int h_, uint32_t *rgba)
 }
 static void m_up(void *t, int x, int y, int w, int h_, const uint32_t *rgba)
 {
+    gpu_break(BR_UPLOAD);
     hash(&t, sizeof t); hash(&x, 4); hash(&y, 4);
     hash(rgba, (size_t)w * (size_t)h_ * 4);
 }
 static void m_present(const GSHwCircuit *c, int n, uint32_t bg)
 {
     int i;
+    gpu_break(BR_PRESENT);
     for (i = 0; i < n; i++)   /* field by field: the struct has padding */
         hash(&c[i], offsetof(GSHwCircuit, alpha) + sizeof c[i].alpha);
     hash(&bg, 4);
@@ -174,6 +218,8 @@ static void m_batch_done(int nv, int ni)
     if (!ni) return;
     m_state(bs);
     ndraws++;
+    batch_calls++;
+    if (ni == 3) batch_tris1++;
     for (i = 0; i < ni; i++) {
         PV o;
         const GSHwOutVertex *v = &bv[bi[i] - 7];
@@ -195,6 +241,15 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
+static int from_field = -1;
+static void reset_counts(void)
+{
+    ntris = nstates = ndraws = 0;
+    memset(br, 0, sizeof br);
+    memset(draw_calls, 0, sizeof draw_calls);
+    gpu_draws = batch_calls = batch_tris1 = 0;
+}
+
 static int replay(int fields)
 {
     size_t i;
@@ -204,7 +259,8 @@ static int replay(int fields)
     h = 1469598103934665603ull;
     handles = 0;
     have_s = 0;
-    ntris = nstates = ndraws = 0;
+    reset_counts();
+    gpu_ok = 0;
     for (i = 0; i < nrec && f < fields; i++) {
         const Rec *r = &recs[i];
         switch (r->type) {
@@ -216,6 +272,7 @@ static int replay(int fields)
             gs_hw_present();
             gs_vsync();
             f++;
+            if (f == from_field) reset_counts();
             break;
         }
     }
@@ -302,6 +359,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tags")) want_tags = 1;
         else if (!strcmp(argv[i], "--tex-content")) tex_content = 1;
+        else if (!strcmp(argv[i], "--from") && i + 1 < argc) from_field = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--budget") && i + 1 < argc)
             gs_hw_set_tex_budget((uint32_t)atoi(argv[++i]) << 10);   /* the 3DS: 6144 */
         else if (!strcmp(argv[i], "--no-batch")) mock.batch = NULL, mock.batch_done = NULL;
@@ -309,7 +367,7 @@ int main(int argc, char **argv)
         else in = NULL, i = argc;
     }
     if (!in) {
-        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content]\n");
+        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content] [--from N]\n");
         return 2;
     }
     fp = fopen(in, "rb");
@@ -391,6 +449,17 @@ int main(int argc, char **argv)
                (unsigned long long)(s->tex_hits ), (unsigned long long)(s->tex_misses ),
                (unsigned long long)(s->tex_evictions ),
                (unsigned long long)(s->tex_bytes >> 20));
+        if (from_field >= 0 && f > from_field) {
+            double nf = f - from_field;
+            int k;
+            printf("fields %d-%d, per field: %.1f triangles, %.1f batches (%.1f of one "
+                   "triangle), draw() calls %.1f x3 %.1f x6 %.1f other; %.1f GPU draws, "
+                   "breaks:\n", from_field, f, ntris / nf, batch_calls / nf, batch_tris1 / nf,
+                   draw_calls[1] / nf, draw_calls[2] / nf,
+                   (ndraws - batch_calls - draw_calls[1] - draw_calls[2]) / nf, gpu_draws / nf);
+            for (k = 0; k < BR_N; k++)
+                printf("  %-26s %9.1f\n", br_name[k], br[k] / nf);
+        }
     }
     return 0;
 }
