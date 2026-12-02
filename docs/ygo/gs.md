@@ -296,9 +296,12 @@ runner never installs a back end (its output is unchanged).
 * **Targets**: a 512x512 RGBA8 texture in VRAM per (FBP, FBW, PSM) (the
   GS's 640 columns drawn at 0.8, rows at 1.0: three 1 MB buffers fit the
   6 MB of VRAM beside the top screen's target), a D24S8 buffer per ZBP
-  attached to whichever target draws with it. The game uses two frame
-  buffers (FBP 0 and 0x8c, 640x448 CT32, flipped every field) and one
-  Z16S buffer (ZBP 0x118).
+  attached to whichever target draws with it (with `C3D_FrameBufDepth`,
+  which also turns on the frame buffer's depth reads and writes: writing
+  `frameBuf.depthBuf` by hand leaves them off, and then every depth test
+  passes and nothing is written). The game uses two frame buffers (FBP 0
+  and 0x8c, 640x448 CT32, flipped every field) and one Z16S buffer (ZBP
+  0x118).
 * **Vertices**: window x, y after XYOFFSET, Z / 2^bits -> depth (the
   float24 shader path keeps 17 bits: exact for Z16, close for Z24/Z32),
   STQ as w = 1/Q with S/Q, T/Q (the PICA's perspective-correct

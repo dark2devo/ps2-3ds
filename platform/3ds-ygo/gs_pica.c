@@ -353,8 +353,12 @@ static void bind_target(PTarget *t, PDepth *d)
         return;
     flush();
     if (d && t->depth != d) {
-        t->rt->frameBuf.depthBuf = d->buf;
-        t->rt->frameBuf.depthFmt = GPU_RB_DEPTH24_STENCIL8;
+        /* through C3D_FrameBufDepth: it also sets depthMask, the
+         * framebuffer's depth read/write enables (GPUREG_DEPTHBUFFER_READ/
+         * WRITE). Set by hand they stay 0 and every depth test passes
+         * without a depth write: the 3D scenes drew in submission order
+         * (the sky dome over the arena floor and the Select Area island) */
+        C3D_FrameBufDepth(&t->rt->frameBuf, d->buf, GPU_RB_DEPTH24_STENCIL8);
         t->depth = d;
     }
     C3D_FrameDrawOn(t->rt);

@@ -781,27 +781,31 @@ wall time): NOW LOADING VIF1 parser 13, `stq` 22 (of which `tex` 7),
 runtime ~37, idle 8; dialogue `stq` 26 (`tex` 16, back-end texture
 creation 7: misses), EE ~41.
 
-## Status (open bug: missing ground on the 3D screens)
+## Fixed: missing ground on the 3D screens (no depth test on the GPU)
 
-On Azahar the Free Battle 3D screens miss large ground geometry: the
-Select Area island's terrain (only the tower, buildings, trees and the
-waterfall show, over the purple sky) and the duel arena's stone floor
-and lion-head wall (sky and clouds show instead; vsync 6300-8400 with
-`cpu_clock_percentage=400`, the intro dialogue reached with CROSS). The
-PC runner draws them. Ruled out so far: the texture cache (a
-`gshw_replay --tex-content` of the Free Battle dump to vsync 6600 binds
-the same texture contents with the content cache as without), the
-`apply()` state diff (same screenshot with it off), fog (same screenshot
-with the fog stage off), texture creation failures and states without a
-texture (logged by `gs_pica.c`: none), the trees/tower class (128x128,
-fog) with depth and alpha tests off. On one Select Area frame the
-terrain is probably the 256x256 fogged class drawn as single triangles,
-one batch each (its fog F changes per triangle: ~1 400 draws a frame);
-vertex alpha 0x80, texture alpha 0x80, clip coordinates like the
-buildings'. Next: a 3DS build that turns the alpha test, then the depth
-test, off for that class only, to see which drops it; then look at what
-differs for one-triangle batches (index alignment, `flush()` between
-`be_batch` and `be_batch_done`).
+On Azahar the Free Battle 3D screens missed large ground geometry: the
+Select Area island's terrain and the duel arena's stone floor and
+lion-head wall, with the sky dome showing instead. Cause: `gs_pica.c`
+attached the D24S8 buffer to a target by writing `frameBuf.depthBuf`
+and `depthFmt` by hand; `depthMask` (the frame buffer's depth read and
+write enables, GPUREG_DEPTHBUFFER_READ/WRITE) stayed 0, so every depth
+test passed and no depth was written, and the scenes drew in submission
+order: the game draws the sky dome after the ground, and the pillars,
+buildings, trees and characters after the sky. Fix: `bind_target`
+attaches it with `C3D_FrameBufDepth`. The 2D screens draw without depth,
+so the title and menu are unchanged.
+
+How it was found: `gshw_replay`-style mock back ends that rasterise one
+pixel as the PICA would get it (clip coordinates, depth z/w, the state's
+depth test) showed the front end's output right at a floor pixel and a
+lion pixel (the floor or lion passes GEQUAL, the sky triangles at Z
+~1 400 fail behind it), and the PC's software GS writes the same
+primitives; so the back end lost the depth test. The texture cache, the
+state diff, fog and one-triangle batches had been ruled out before.
+
+Speed (Azahar at 400 %, the same run before and after): Select Area
+21.7 -> 23.2 vsync/s, Area 1 and the opponent screens 21.2 -> 27.1, the
+arena 30.4 -> 37.1 (the depth test now rejects hidden pixels).
 
 ## What is left, and the next steps
 
@@ -843,7 +847,11 @@ and citro3d 25-26 %, present 1 %). Next, in order of payoff:
 
 ## Where I am
 
-Done: per-kick waits only for kicks that can raise SIGNAL or FINISH;
+Done: the missing ground on the 3D screens (above: the depth buffer's
+read/write enables); Azahar wrote the per-title 400 % clock into
+qt-config.ini again on that run (`cpu_clock_percentage\default=false`,
+`=400`): left for the user to set back. Before that:
+per-kick waits only for kicks that can raise SIGNAL or FINISH;
 the front end split (`prof=2` "gsfe" line); PSMT8/PSMT4 uploads a word
 at a time; texture page compares by words; no `vu_xz` on the 3DS. Free
 Battle at 100 % (from 400 % runs / 4): NOW LOADING 5.4-5.7, Select Area

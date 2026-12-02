@@ -258,6 +258,30 @@ int main(void)
           lastc[1].h == 448.0f, "circuits %d %d %g %g %g", lastc[0].alpha, lastc[1].alpha,
           (double)lastc[0].y, (double)lastc[1].w, (double)lastc[1].h);
 
+    /* the 3D scenes' depth: a Z-only clear (sprite, ZTST ALWAYS, every
+     * frame bit masked) then GEQUAL geometry with Z writes. Both reach the
+     * back end with the one depth buffer, the clear with depth writes and
+     * no colour, so the back end must enable its depth buffer's reads and
+     * writes for both (gs_pica.c bind_target: C3D_FrameBufDepth) */
+    {
+        void *zclear;
+        base_state();
+        reg(GS_FRAME_1, 0 | (10ull << 16) | 0xffffffffull << 32);
+        reg(GS_TEST_1, 1u << 16 | 1u << 17);           /* ZTST ALWAYS */
+        reg(GS_PRIM, GS_SPRITE);
+        reg(GS_RGBAQ, 0x80000000u);
+        vtx(0, 0, 0);
+        vtx(640, 448, 0);
+        zclear = last.depth;
+        CHECK(zclear && last.zwrite && last.ztest == GSHW_ALWAYS && last.color_mask == 0,
+              "Z clear: depth %p write %d test %d mask %x", zclear, last.zwrite, last.ztest, last.color_mask);
+        base_state();
+        reg(GS_PRIM, GS_TRIANGLE | 1 << 3);
+        vtx(10, 10, 6218); vtx(20, 10, 6218); vtx(10, 20, 6218);
+        CHECK(last.depth == zclear && last.zwrite && last.ztest == GSHW_GEQUAL && last.color_mask == 15,
+              "GEQUAL geometry on the cleared depth buffer");
+    }
+
     gs_hw_set_backend(NULL);
     {
         static const uint64_t prims[3] = { GS_TRISTRIP, GS_TRIFAN, GS_TRIANGLE };
