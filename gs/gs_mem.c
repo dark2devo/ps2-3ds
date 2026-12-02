@@ -206,33 +206,67 @@ static void trx_next(GSTransfer *t)
     }
 }
 
-/* the common formats inline: gs_mem_write's store and page touch, then
- * trx_next (a texture upload is a few hundred thousand of these a frame
- * on some screens) */
-static inline void trx_put8(GSTransfer *t, u32 v)
+/* the common formats by rows: gs_mem_write's stores and page touches for
+ * the run of pixels left in the current row (the swizzle row looked up
+ * once), then trx_next's step (a texture upload is a few hundred
+ * thousand pixels a frame on some screens). Each takes up to n pixels
+ * (PSMT4: nibbles, starting at nibble j of d) and returns how many. */
+static size_t trx_row8(GSTransfer *t, const u8 *d, size_t n)
 {
-    u32 a = gs_a8(t->bp, t->bw, (t->x0 + t->x) & 2047, (t->y0 + t->y) & 2047);
-    gs_mem.b[a] = (u8)v;
-    gs_page_touch(a >> 13);
-    trx_next(t);
+    u32 y = (t->y0 + t->y) & 2047, x = t->x0 + t->x, run = t->w - t->x, k, last = ~0u;
+    u32 base = t->bp * 256u + (y >> 6) * (t->bw >> 1) * 8192u;
+    const u16 *tab = gs_tab8[y & 63];
+    if (run > n) run = (u32)n;
+    for (k = 0; k < run; k++, x++) {
+        u32 xx = x & 2047, a = (base + (xx >> 7) * 8192u + tab[xx & 127]) & 0x3fffffu;
+        gs_mem.b[a] = d[k];
+        if ((a >> 13) != last) { last = a >> 13; gs_page_touch(last); }
+    }
+    t->x += run;
+    if (t->x >= t->w) { t->x = 0; if (++t->y >= t->h) t->dir = 3; }
+    return run;
 }
 
-static inline void trx_put4(GSTransfer *t, u32 v)
+static size_t trx_row4(GSTransfer *t, const u8 *d, size_t j, size_t n)
 {
-    u32 a = gs_a4(t->bp, t->bw, (t->x0 + t->x) & 2047, (t->y0 + t->y) & 2047);
-    u8 *p = &gs_mem.b[a >> 1];
-    int sh = (a & 1) * 4;
-    *p = (u8)((*p & ~(15 << sh)) | ((v & 15) << sh));
-    gs_page_touch(a >> 14);
-    trx_next(t);
+    u32 y = (t->y0 + t->y) & 2047, x = t->x0 + t->x, run = t->w - t->x, k, last = ~0u;
+    u32 base = t->bp * 512u + (y >> 7) * (t->bw >> 1) * 16384u;
+    const u16 *tab = gs_tab4[y & 127];
+    if (run > n) run = (u32)n;
+    for (k = 0; k < run; k++, x++, j++) {
+        u32 xx = x & 2047, a = (base + (xx >> 7) * 16384u + tab[xx & 127]) & 0x7fffffu;
+        u32 v = (u32)(d[j >> 1] >> ((j & 1) * 4)) & 15;
+        u8 *p = &gs_mem.b[a >> 1];
+        int sh = (int)(a & 1) * 4;
+        *p = (u8)((*p & ~(15 << sh)) | (v << sh));
+        if ((a >> 14) != last) { last = a >> 14; gs_page_touch(last); }
+    }
+    t->x += run;
+    if (t->x >= t->w) { t->x = 0; if (++t->y >= t->h) t->dir = 3; }
+    return run;
 }
 
-static inline void trx_put32(GSTransfer *t, u32 v)
+static size_t trx_row32(GSTransfer *t, const u8 *d, size_t n)
 {
-    u32 a = gs_a32(gs_tab32, t->bp, t->bw, (t->x0 + t->x) & 2047, (t->y0 + t->y) & 2047);
-    gs_mem.w[a] = v;
-    gs_page_touch(a >> 11);
-    trx_next(t);
+    u32 y = (t->y0 + t->y) & 2047, x = t->x0 + t->x, run = t->w - t->x, k, last = ~0u;
+    u32 base = t->bp * 64u + (y >> 5) * t->bw * 2048u;
+    const u16 *tab = gs_tab32[y & 31];
+    if (run > n) run = (u32)n;
+    for (k = 0; k < run; k++, x++, d += 4) {
+        u32 xx = x & 2047, a = (base + (xx >> 6) * 2048u + tab[xx & 63]) & 0xfffffu;
+        gs_mem.w[a] = (u32)d[0] | (u32)d[1] << 8 | (u32)d[2] << 16 | (u32)d[3] << 24;
+        if ((a >> 11) != last) { last = a >> 11; gs_page_touch(last); }
+    }
+    t->x += run;
+    if (t->x >= t->w) { t->x = 0; if (++t->y >= t->h) t->dir = 3; }
+    return run;
+}
+
+static void trx_put32(GSTransfer *t, u32 v)
+{
+    u8 b[4];
+    b[0] = (u8)v; b[1] = (u8)(v >> 8); b[2] = (u8)(v >> 16); b[3] = (u8)(v >> 24);
+    trx_row32(t, b, 1);
 }
 
 static void trx_put(GSTransfer *t, u32 v)
@@ -375,9 +409,8 @@ void gs_trx_write(const u8 *d, size_t n)
                     t->npend = 0;
                 }
             }
-            for (; i + 4 <= n && t->dir == 0; i += 4)
-                trx_put32(t, (u32)d[i] | (u32)d[i + 1] << 8 | (u32)d[i + 2] << 16 |
-                             (u32)d[i + 3] << 24);
+            while (i + 4 <= n && t->dir == 0)
+                i += 4 * trx_row32(t, d + i, (n - i) / 4);
             while (i < n && t->dir == 0)
                 t->pend[t->npend++] = d[i++];
             break;
@@ -411,17 +444,16 @@ void gs_trx_write(const u8 *d, size_t n)
         break;
     case 8:
         if (t->psm == GS_PSMT8)
-            while (i < n && t->dir == 0) trx_put8(t, d[i++]);
+            while (i < n && t->dir == 0) i += trx_row8(t, d + i, n - i);
         else
             while (i < n && t->dir == 0) trx_put(t, d[i++]);
         break;
     case 4:
         if (t->psm == GS_PSMT4) {
-            while (i < n && t->dir == 0) {
-                trx_put4(t, d[i] & 15);
-                if (t->dir == 0) trx_put4(t, d[i] >> 4);
-                i++;
-            }
+            /* nibbles, low then high; a byte whose second pixel is past
+             * the end of the transfer counts as taken, as below */
+            size_t j = 0;
+            while (j < 2 * n && t->dir == 0) j += trx_row4(t, d, j, 2 * n - j);
             break;
         }
         while (i < n && t->dir == 0) {

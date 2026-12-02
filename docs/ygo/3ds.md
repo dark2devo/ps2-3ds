@@ -70,7 +70,12 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   R held at boot, or `gs=sw` in `sdmc:/ygocmc_config.txt`, keeps the
   software GS below. The config file also takes `vsyncs=N` (stop there)
   and `shots=V1,V2,...` (`sdmc:/ygocmc_shot_VVVVV.ppm` of the presented
-  picture, either GS), for unattended runs.
+  picture, either GS), for unattended runs. The citro3d frame is ended
+  early when the vertex arena or the 1 MB GPU command buffer is nearly
+  full (a screen of ~5 500 batches a frame overflowed it once).
+* **Panics**: the app links with `--wrap=svcBreak`, so a libctru panic
+  (`svcBreak`, e.g. a full GPU command buffer) first writes its reason,
+  caller, the command buffer's fill and the vsync to the log.
 * **Second core** (`threads.md`): `threads=2` in the config file runs
   VIF1 and VU1 on a thread on core 2 (core 1 with
   `APT_SetAppCpuTimeLimit(80)` if core 2 is refused); the GIF, the GS front
@@ -85,7 +90,10 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   slower); without it they read 0 and their time is in EE+runtime
   (serial) or VIF+other (VU thread). The main thread's GS column is its
   time in the GS stage less the present either way (with `prof=1`,
-  measured; the rest is "other wait").
+  measured; the rest is "other wait"). `prof=2` adds a "pica" line: the
+  PICA back end's callbacks (texture creation, batches, draws, uploads,
+  downloads, present) as shares of wall time with their counts, and the
+  frames ended early (two clock reads per batch: several per cent).
 * **Display (software GS)**: once per game frame (the first DISPFB flip after a frame
   step) `gs_readback_display_scaled` samples the displayed picture at
   320x240 (4:3, pillarboxed) and the host writes it into the top screen's
@@ -100,6 +108,21 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   a ring of four ndsp wave buffers, one field each; a field is dropped
   when the ring is full. No `sdmc:/3ds/dspfirm.cdc`: silent, logged.
 
+## Importing a PS2 save (.PSV)
+
+A PS3-format PS2 save goes onto the SD card's memory card with the same
+tool as for the PC runner (`bringup.md`, "Memory card"):
+
+    python3 -I tools/ygo_psv.py SAVE.PSV <sdmc>/ygocmc_save/mc0 --force
+
+`<sdmc>` is the SD card's root (Azahar, from WSL:
+`/mnt/c/Users/<user>/AppData/Roaming/Azahar/sdmc`). It writes the save's
+directory (`BASLUS-20940/`: icon.sys, the icons, `BASLUS-20940`, file0,
+file1) with its `.mcmeta` attributes; `--force` replaces a
+`BASLUS-20940/` already there, e.g. the empty system data the game
+creates on a blank card, so back that up first if it matters. The game
+then lists the save under Free Battle -> slot 1 -> Load Data.
+
 ## Memory
 
 Measured at boot (`ygo_game_report_memory`, Azahar, New 3DS, CIA):
@@ -109,13 +132,17 @@ Measured at boot (`ygo_game_report_memory`, Azahar, New 3DS, CIA):
 | APPLICATION region | 182 272 KB (178 MB mode) |
 | image (code+data+bss) | 29 369 KB |
 | heap (libctru) | 98 272 KB, 97 122 KB free before ps2rt allocates |
-| linear heap | 16 MB (`__ctru_linear_heap_size`), 14.8 MB free |
-| left unallocated by libctru | ~38 MB |
+| linear heap | 40 MB (`__ctru_linear_heap_size`), 35.6 MB free |
+| left unallocated by libctru | ~15 MB |
 
 ps2rt then takes 32 MB of EE RAM, 2 MB of IOP RAM, the scratchpad, two VU
 states, 4 MB + n x 512 KB of coroutine stacks, the SPU2 (2 MB) and the
 display buffer; the GS's 4 MB of VRAM is in .bss; the decoded-texture cache
-is capped at 8 MB. About 45 MB of the heap stays free.
+is capped at 8 MB, the GPU texture cache's page copies (`gs_hw.c`) at
+8 MB. About 45 MB of the heap stays free at the title. The normal heap is
+capped by its 96 MB of address space, so the linear heap (GPU textures:
+a 24 MB budget; the vertex arena, the command buffer, the frame buffers)
+takes 40 MB out of what libctru would otherwise leave unallocated.
 
 ## Running it in Azahar (from WSL)
 
