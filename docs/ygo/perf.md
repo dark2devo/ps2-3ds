@@ -625,6 +625,53 @@ Azahar, global clock 400 % (vsync/s measured; /4 for 100 %), threads=2:
 All 15 screenshots byte-identical to the previous build's; PC frames,
 `index.txt` and `--wav` byte-identical (serial and `--threads 2`).
 
+## What limits the 3D screens now
+
+**The PACKED vertex path in one step** (314040e): `conv()` then `out()`
+became one function for the batched path, S/Q and T/Q as S*(1/Q) (one
+division per vertex instead of three). The replay hash changes only in
+s, t (equal with them left out over all 6 600 fields); Azahar
+screenshots differ in 4-6 pixels by 1. Replay at Select Area 1.65 ->
+1.16 ms a field; on Azahar the GS stage's share falls 1.5-2.3 points but
+the speed stays within noise (19.55 / 20.93 / 21.53 / 20.73 / 41.96 /
+30.47 / 18.16 vsync/s at 400 % on the windows above): the GS stage is no
+longer what sets the pace.
+
+Main thread / core 2 (% of wall time, `prof=1`, after it):
+
+| screen | EE + runtime | GS stage | main idle | core 2: VU1 | core 2 idle |
+|---|---|---|---|---|---|
+| NOW LOADING (3600-4100) | 28 | 33 | 34 | 59 | 34 |
+| Select Area (4220-4400) | 27 | 33 | 35 | 59 | 33 |
+| Area 1 (4400-5100) | 27 | 46 | 23 | 40 | 53 |
+| duel arena (6300-7000) | 38 | 46 | 10 | 30 | 64 |
+| duel dialogue (7000-8400) | 35 | 43 | 17 | 33 | 60 |
+
+* **The loading screens and Select Area are serial.** Both threads idle
+  a third of the time. On the PC runner (`--threads 2`, Free Battle
+  script) the EE waits for the whole GS side ~23 times a vsync there:
+  20 706 waits in vsyncs 3300-4200 come from `rt_gsvu_irq_check` (SIGNAL
+  or FINISH unmasked in IMR at the end of a DMA kick: serial mode would
+  have raised the interrupt inside the kick) and 4 925 from CSR reads;
+  Select Area 3 931 + 1 074 in 200 vsyncs. So each kick's VU1 work is on
+  the EE's critical path. Ways out: make the VU thread report, from the
+  GIFtags it already walks (PATH1) and the GIF data it forwards, whether
+  the kick's work contains a SIGNAL/FINISH write at all, so the EE needs
+  to wait only for VU1 (not for the GS stage's tail) or not at all when
+  the kick cannot raise one; and a cheaper VU1.
+* **VU1 there** (`YGO_VU_PROF=1 ygo_pc --profile 300`, serial):
+  vsyncs 3600-3900 LIGHT_INFINITE_4_MC_AD 30 % (232 k pairs, 375 runs a
+  vsync), VIEWPORT_KICK_END_ARRAY 24 %, TRANS_MVP_SCALE 18 %,
+  TEXGEN_SPHERICAL 4 %, FOG_LINEAR 4 %; Select Area the same; the arena
+  (6300-6600) CLIP_SHARED 27 % (3 474 runs a vsync), TRANS_CONVERT_MVP_SCALE
+  26 %, VIEWPORT_KICK_END_ARRAY 17 %, VIEWPORT_KICK_END_CLIP 10 %. The
+  generated code is already float ops on C locals; what is left per op is
+  the exponent-255 test (`vu_xmul`/`vu_xmadd`), and multiplies by
+  vf00w = 1.0 that could become plain adds.
+* **The arena, Area 1 and the dialogue are main-thread bound** (EE 27-38 %,
+  GS stage 43-46 %, core 2 idle 53-64 %): the GS front end (the PACKED
+  path, GIF parsing, the remaining texture work) and the EE.
+
 ## Status (open bug: missing ground on the 3D screens)
 
 On Azahar the Free Battle 3D screens miss large ground geometry: the
@@ -688,8 +735,13 @@ and citro3d 25-26 %, present 1 %). Next, in order of payoff:
 ## Where I am
 
 Done: batches on the 3D screens (per-vertex fog, batches across GIFtags,
-PATH3 in runs), texture uploads a column at a time. Free Battle screens
-at 100 %: NOW LOADING 3.7-4.1 -> 4.8-5.2, Select Area 4.4 -> 5.4, Area 1
-3.2 -> 5.2, arena 4.7 -> 7.6, dialogue 3.2 -> 4.6 vsync/s. Next: the
-PACKED vertex path (one division per STQ vertex), then VU1 on the
-loading screens and Select Area (core 2 VU 53-60 %, `YGO_VU_PROF`).
+PATH3 in runs), texture uploads a column at a time, the PACKED vertex in
+one step. Free Battle screens at 100 % (from the 400 % runs / 4): NOW
+LOADING 3.7-4.1 -> 4.9-5.2, Select Area 4.4 -> 5.4, Area 1 3.2 -> 5.2,
+opponent's loading 8.4 -> 10.5, arena 4.7 -> 7.6, dialogue 3.2 -> 4.5
+vsync/s; title and menu unchanged. Note: Azahar's global
+`cpu_clock_percentage` was found at 400 (qt-config.ini), so every run
+above, before and after, ran at 400 %. Next: the per-kick SIGNAL/FINISH
+waits on the loading screens and Select Area (see "What limits the 3D
+screens now"), then VU1's hot modules there, then the GS front end and
+the EE on the arena.
