@@ -747,6 +747,40 @@ All 15 screenshots byte-identical; PC frames, `index.txt` and `--wav`
 byte-identical (title/menu, campaign, Free Battle 4 400; serial and
 `--threads 2`).
 
+## Texture lookups: word compares; VU on the 3DS without the exponent-0 test
+
+* **`content_equal`** (the check that a streamed texture's pages equal a
+  cached copy, every time a re-uploaded texture is bound) compared with
+  the C library's `memcmp`; it now XORs 8 words at a time. `prof=2`,
+  arena: `tex` 11.5 -> 9.4 %, Area 1 12.8 -> 8.6 %, NOW LOADING 10.0 ->
+  7.2 %.
+* **`vu_xz`** is left out on the 3DS: both threads that run VU code set
+  the VFP's flush-to-zero (RunFast), so an exponent-0 result is a signed
+  zero already and the test never changed one. The PC keeps it (its
+  fast mode and `tools/ygo_vu_fastcheck.py` are unchanged). No
+  measurable change: VU1 does not set the pace on these screens.
+
+Azahar, 400 % clock (/4 for 100 %), threads=2, `prof=1`:
+
+| screen (vsyncs) | before (22c5066), 400 % | after, 400 % | 100 %: before -> after |
+|---|---|---|---|
+| NOW LOADING (3340-3480) | 21.20 | 21.77 | 5.30 -> 5.44 |
+| NOW LOADING (3600-4100) | 22.44 | 22.86 | 5.61 -> 5.72 |
+| Select Area (4220-4400) | 22.87 | 23.21 | 5.72 -> 5.80 |
+| Area 1, opponent screens (4400-5100) | 25.66 | 26.61 | 6.42 -> 6.65 |
+| opponent's NOW LOADING (5400-5900) | 41.81 | 42.17 | 10.45 -> 10.54 |
+| duel arena (6300-7000) | 36.25 | 37.02 | 9.06 -> 9.26 |
+| duel dialogue (7000-8400) | 20.14 | 20.25 | 5.04 -> 5.06 |
+
+All 15 screenshots byte-identical; PC frames, `index.txt` and `--wav`
+byte-identical (serial and `--threads 2`).
+
+Where the main thread goes now (`prof=2`, after the texture change, % of
+wall time): NOW LOADING VIF1 parser 13, `stq` 22 (of which `tex` 7),
+`trx` 5, idle 27; arena VIF1 10, `stq` 19 (`tex` 9), `trx` 10, EE and
+runtime ~37, idle 8; dialogue `stq` 26 (`tex` 16, back-end texture
+creation 7: misses), EE ~41.
+
 ## Status (open bug: missing ground on the 3D screens)
 
 On Azahar the Free Battle 3D screens miss large ground geometry: the
@@ -811,12 +845,15 @@ and citro3d 25-26 %, present 1 %). Next, in order of payoff:
 
 Done: per-kick waits only for kicks that can raise SIGNAL or FINISH;
 the front end split (`prof=2` "gsfe" line); PSMT8/PSMT4 uploads a word
-at a time. Free Battle at 100 % (from 400 % runs / 4): NOW LOADING
-5.3-5.6, Select Area 5.7, Area 1 6.4, opponent's loading 10.5, arena
-9.1, dialogue 5.0 vsync/s (from 4.9-5.2 / 5.4 / 5.2 / 10.5 / 7.6 / 4.5).
-Azahar's global clock: the user had not set 400; it was found at 400
-again after these runs (Azahar writes its config back), and setting it
-back was refused to me: check `cpu_clock_percentage` in qt-config.ini.
-Next: the texture lookups of streamed textures (`tex`, 9-13 %: the
-content hash and the memcmp against the cached copy), the PACKED vertex
-path (`stq`, 20-24 %), the VIF1 parser (8-12 %), then VU1's hot modules.
+at a time; texture page compares by words; no `vu_xz` on the 3DS. Free
+Battle at 100 % (from 400 % runs / 4): NOW LOADING 5.4-5.7, Select Area
+5.8, Area 1 6.7, opponent's loading 10.5, arena 9.3, dialogue 5.1
+vsync/s (from 4.9-5.2 / 5.4 / 5.2 / 10.5 / 7.6 / 4.5). Azahar's global
+clock: the user had not set 400; it was found at 400 again after these
+runs (Azahar writes its config back), and setting it back was refused
+to me: check `cpu_clock_percentage` in qt-config.ini.
+Next: the loading screens and Select Area are serial (both threads
+idle ~30 %: ~3 real SIGNAL waits a vsync and the GS handler's CSR
+read); on the arena and dialogue the main thread: EE ~40 %, the PACKED
+vertex path (`stq`), texture misses on the dialogue, the VIF1 parser
+(10-13 %). VU1's exponent-255 test: see `vu-microcode.md` (plan).

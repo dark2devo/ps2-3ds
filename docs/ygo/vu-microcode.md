@@ -254,7 +254,18 @@ stays the reference that `ygo_vu_check.py` tests against vuemu.
   the PS2, tiny numbers to the PC; the 3DS's RunFast mode flushes them
   too) and products >= 2^128 of normal operands (FLT_MAX instead of an
   exponent-255 number). MULTIPASS_GOTO's `0xfffffffe` GIF tag goes through
-  the exact path and stays bit-exact.
+  the exact path and stays bit-exact. On the 3DS the exponent-0 test
+  (`vu_xz`) is left out: RunFast's flush-to-zero already makes every
+  exponent-0 result a signed zero, so it never changed a result there.
+  What is left per op is the exponent-255 test. Removing it needs a
+  bound on every value the op can see (an op on finite inputs can still
+  overflow: a product of two values of 2^64 or a 1/w from `div`); the
+  plan, not done: per block, an interval analysis of the dataflow from
+  bounds checked once where values enter (loads, the block's live-in
+  registers, `div`/`rsqrt` results), and a second copy of the block
+  without the tests that each check jumps out of (to the same pair in
+  the tested copy, which shares the C locals) when a value is out of
+  range.
 * **Flag liveness.** A MAC/status push is emitted only if a flag read
   (`fm*`, `fsset`, `fseq`/`fsor`, `fsand` with a Z/S/U/O bit) can see it:
   following every path from the op inside the block, the op is dead once

@@ -416,10 +416,17 @@ uint32_t vu_xslow_madd(uint32_t acc, uint32_t a, uint32_t b);
 
 #define VU_XINF(r) (((r) & 0x7f800000u) == 0x7f800000u)
 
-/* exponent 0 -> signed zero */
+/* exponent 0 -> signed zero. The 3DS runs every thread that runs VU code
+ * with the VFP in flush-to-zero mode (platform/3ds-ygo/game3ds.c,
+ * set_fpscr): a result of exponent 0 is a signed zero already, so the
+ * test would never change it. */
 VU_XINLINE uint32_t vu_xz(uint32_t r)
 {
+#if defined(__3DS__)
+    return r;
+#else
     return (r & 0x7f800000u) ? r : (r & 0x80000000u);
+#endif
 }
 
 VU_XINLINE uint32_t vu_xadd(uint32_t a, uint32_t b)
