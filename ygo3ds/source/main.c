@@ -26,11 +26,13 @@
 #ifdef YGO_HAVE_GAME
 #include "ygo_game.h"
 
-// The linear (GPU-visible) heap: framebuffers now, the PICA200 back end's
-// textures and command buffers later. Everything else -- the 32 MB of EE
-// RAM among it -- is the normal heap, which gets the rest of the 178 MB
-// mode (libctru's default split would cap it at 24 MB).
-u32 __ctru_linear_heap_size = 16u << 20;
+// The linear (GPU-visible) heap: framebuffers, the PICA200 back end's
+// vertex arena, command buffer and decoded textures (a 24 MB budget,
+// gs_pica.c). Everything else -- the 32 MB of EE RAM among it -- is the
+// normal heap, which gets the rest of the 178 MB mode up to its 96 MB of
+// address space (libctru's default split would cap it at 24 MB); the
+// linear heap's 40 MB come out of what that leaves unallocated.
+u32 __ctru_linear_heap_size = 40u << 20;
 #endif
 
 #define DATA_ROOT "sdmc:/YGOCMC/"

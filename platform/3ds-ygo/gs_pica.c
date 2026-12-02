@@ -813,9 +813,12 @@ int gs_pica_init(void)
     BufInfo_Init(&s_buf);
     BufInfo_Add(&s_buf, s_arena, sizeof(PV), 3, 0x210);
     gs_hw_set_log(hw_log);
-    gs_hw_set_tex_budget(6u << 20);
+    /* the Free Battle loading screen streams ~20 MB (decoded) of textures
+     * through VRAM each frame: 24 MB keeps them all (gs_hw.c finds them
+     * again by content) */
+    gs_hw_set_tex_budget(24u << 20);
     gs_hw_set_backend(&s_be);
-    printf("gspica: GS on the GPU (targets %dx%d, arena %d KB, texture budget 6 MB), "
+    printf("gspica: GS on the GPU (targets %dx%d, arena %d KB, texture budget 24 MB), "
            "linear %u KB free, VRAM %u KB free\n", RT_W, RT_H, ARENA_BYTES >> 10,
            (unsigned)(linearSpaceFree() >> 10), (unsigned)(vramSpaceFree() >> 10));
     return 1;

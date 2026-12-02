@@ -227,12 +227,20 @@ void gs_hw_vram_write(int why, u32 bp, u32 bw, int psm, int x0, int y0, int x1, 
 /* ---- textures ---- */
 
 typedef struct HwTex {
-    u32 bp, bw, gen;
+    u32 bp, bw;
+    u32 stamp;           /* a gs_gen value: valid at bp while no page of it
+                          * has a newer generation */
     int psm, tw, th;
     u64 pal;             /* palette / TEXA hash */
     void *h;
     u32 bytes;
     u64 used;
+    /* indexed textures: the VRAM pages they were decoded from, so the
+     * same contents found again elsewhere or later (a game that streams
+     * its textures through one VRAM area every frame) reuse the entry */
+    u64 chash;           /* content_hash() of copy */
+    u8 *copy;            /* npages * PAGE_BYTES, NULL if none */
+    u32 npages;
 } HwTex;
 
 #define NHT 96
@@ -285,10 +293,60 @@ static void build_pal(u64 tex0)
     pal_hash = fnv(pal, n, 0xcbf29ce484222325ull);
 }
 
+#define PAGE_BYTES (GS_VRAM_SIZE / GS_PAGES)
+#define COPY_BUDGET (8u << 20)      /* all entries' page copies */
+static u32 ht_copy_bytes;
+
 static void tex_drop(HwTex *e)
 {
     if (e->h) { be->tex_free(e->h); ht_bytes -= e->bytes; st.tex_evictions++; }
+    if (e->copy) { free(e->copy); ht_copy_bytes -= e->npages * PAGE_BYTES; }
     memset(e, 0, sizeof *e);
+}
+
+/* the VRAM pages a texture's level 0 lies in, in order (as rect_pages in
+ * gs_draw.c walks them, with the next page too when bp is not
+ * page-aligned); 0 if there are more than max */
+#define TEX_MAX_PAGES 256
+static u32 tex_pages(u32 bp, u32 bw, int psm, int w, int h, u32 *pg, u32 max)
+{
+    u32 stride = (psm == GS_PSMT8 || psm == GS_PSMT4) ? bw >> 1 : bw, n = 0, k;
+    int ph = page_h(psm), pw = page_w(psm), px, py, extra = (bp & 31) != 0;
+    if (!stride) stride = 1;
+    for (py = 0; py <= (h - 1) / ph; py++)
+        for (px = 0; px <= (w - 1) / pw; px++)
+            for (k = 0; k <= (u32)extra; k++) {
+                if (n == max) return 0;
+                pg[n++] = ((bp >> 5) + (u32)py * stride + (u32)px + k) & (GS_PAGES - 1);
+            }
+    return n;
+}
+
+/* a quick hash of the pages' contents (every 16th word; a match is
+ * confirmed with memcmp) */
+static u64 content_hash(const u32 *pg, u32 n)
+{
+    u32 a = 0x811c9dc5u, b = 0x9e3779b9u, i, j;
+    for (i = 0; i < n; i++) {
+        const u32 *p = gs_mem.w + (size_t)pg[i] * (PAGE_BYTES / 4);
+        for (j = 0; j < PAGE_BYTES / 4; j += 16) {
+            a = (a ^ p[j]) * 0x01000193u;
+            b = (b + p[j]) * 0x85ebca6bu;
+            b ^= b >> 13;
+        }
+    }
+    return (u64)a << 32 | b;
+}
+
+static int content_equal(const HwTex *e, const u32 *pg, u32 n)
+{
+    u32 i;
+    if (e->npages != n) return 0;
+    for (i = 0; i < n; i++)
+        if (memcmp(e->copy + (size_t)i * PAGE_BYTES, gs_mem.b + (size_t)pg[i] * PAGE_BYTES,
+                   PAGE_BYTES))
+            return 0;
+    return 1;
 }
 
 /* the back-end texture for TEX0 (level 0), NULL when not decodable */
@@ -300,13 +358,14 @@ static void *texture(u64 t0)
     int ta1 = (int)((gs.texa >> 32) & 255);
     const TexEntry *raw;
     HwTex *e = NULL, *victim;
-    u64 key;
+    u64 key, chash = 0;
+    u32 newest, pg[TEX_MAX_PAGES], npg = 0;
+    int by_content = psm == GS_PSMT8 || psm == GS_PSMT4;
     if (tw > 10) tw = 10;
     if (th > 10) th = 10;
     w = 1 << tw; h = 1 << th;
     gs_hw_vram_read(GSHW_RD_TEXTURE, bp, bw, psm, 0, 0, w - 1, h - 1);
-    raw = gs_tc_get(psm, bp, bw, w, h);
-    if (!raw) return NULL;
+    newest = gs_rect_newest(bp, bw, psm, 0, w - 1, 0, h - 1);
     if (indexed(psm)) {
         u64 kt = t0 & ((0x3full << 20) | (0xfull << 51) | (0x1full << 56));
         if (!pal_ok || kt != pal_key_tex || gs.texa != pal_key_texa || gs.clut_gen != pal_key_gen) {
@@ -321,8 +380,25 @@ static void *texture(u64 t0)
     }
     for (i = 0; i < NHT; i++) {
         HwTex *c = &ht[i];
-        if (c->h && c->bp == bp && c->bw == bw && c->psm == psm && c->tw == tw && c->th == th) {
-            if (c->gen == raw->gen && c->pal == key) {
+        if (c->h && c->bp == bp && c->bw == bw && c->psm == psm && c->tw == tw && c->th == th &&
+            c->pal == key && newest <= c->stamp) {
+            c->used = ++ht_tick;
+            st.tex_hits++;
+            return c->h;
+        }
+    }
+    if (by_content) npg = tex_pages(bp, bw, psm, w, h, pg, TEX_MAX_PAGES);
+    if (npg) {
+        /* the same pages' contents decoded before (here or elsewhere):
+         * that entry now stands for this place */
+        chash = content_hash(pg, npg);
+        for (i = 0; i < NHT; i++) {
+            HwTex *c = &ht[i];
+            if (c->h && c->copy && c->chash == chash && c->psm == psm && c->tw == tw &&
+                c->th == th && c->bw == bw && (c->bp & 31) == (bp & 31) && c->pal == key &&
+                content_equal(c, pg, npg)) {
+                c->bp = bp;
+                c->stamp = gs_gen++;
                 c->used = ++ht_tick;
                 st.tex_hits++;
                 return c->h;
@@ -330,6 +406,8 @@ static void *texture(u64 t0)
         }
     }
     st.tex_misses++;
+    raw = gs_tc_get(psm, bp, bw, w, h);
+    if (!raw) return NULL;
     /* decode to RGBA8 */
     n = (u32)w * (u32)h;
     if (scratch_n < n) {
@@ -361,11 +439,14 @@ static void *texture(u64 t0)
         e = NULL;
         for (i = 0; i < NHT; i++) {
             if (!ht[i].h) { if (!e) e = &ht[i]; continue; }
-            if (ht[i].bp == bp && ht[i].bw == bw && ht[i].psm == psm && ht[i].tw == tw &&
-                ht[i].th == th && ht[i].gen != raw->gen) { tex_drop(&ht[i]); if (!e) e = &ht[i]; continue; }
+            if (!ht[i].copy && ht[i].bp == bp && ht[i].bw == bw && ht[i].psm == psm &&
+                ht[i].tw == tw && ht[i].th == th && newest > ht[i].stamp) {
+                tex_drop(&ht[i]); if (!e) e = &ht[i]; continue;
+            }
             if (!victim || ht[i].used < victim->used) victim = &ht[i];
         }
-        if (e && ht_bytes + n * 4 <= tex_budget) break;
+        if (e && ht_bytes + n * 4 <= tex_budget &&
+            ht_copy_bytes + npg * PAGE_BYTES <= COPY_BUDGET) break;
         if (!victim) break;
         tex_drop(victim);
     }
@@ -373,7 +454,18 @@ static void *texture(u64 t0)
     e->h = be->tex_create(scratch, w, h);
     if (!e->h) return NULL;
     e->bp = bp; e->bw = bw; e->psm = psm; e->tw = tw; e->th = th;
-    e->gen = raw->gen; e->pal = key; e->bytes = n * 4; e->used = ++ht_tick;
+    e->stamp = gs_gen++; e->pal = key; e->bytes = n * 4; e->used = ++ht_tick;
+    if (npg) {
+        e->copy = (u8 *)malloc((size_t)npg * PAGE_BYTES);
+        if (e->copy) {
+            for (k = 0; k < npg; k++)
+                memcpy(e->copy + (size_t)k * PAGE_BYTES, gs_mem.b + (size_t)pg[k] * PAGE_BYTES,
+                       PAGE_BYTES);
+            e->npages = npg;
+            e->chash = chash;
+            ht_copy_bytes += npg * PAGE_BYTES;
+        }
+    }
     ht_bytes += e->bytes;
     st.tex_bytes += e->bytes;
     return e->h;
@@ -985,6 +1077,7 @@ void gs_hw_set_backend(const GSHwBackend *b)
         for (i = 0; i < NHT; i++) if (ht[i].h) tex_drop(&ht[i]);
     memset(ht, 0, sizeof ht);
     ht_bytes = 0;
+    ht_copy_bytes = 0;
     memset(tg, 0, sizeof tg);
     ntg = 0;
     memset(&st, 0, sizeof st);

@@ -206,6 +206,35 @@ static void trx_next(GSTransfer *t)
     }
 }
 
+/* the common formats inline: gs_mem_write's store and page touch, then
+ * trx_next (a texture upload is a few hundred thousand of these a frame
+ * on some screens) */
+static inline void trx_put8(GSTransfer *t, u32 v)
+{
+    u32 a = gs_a8(t->bp, t->bw, (t->x0 + t->x) & 2047, (t->y0 + t->y) & 2047);
+    gs_mem.b[a] = (u8)v;
+    gs_page_touch(a >> 13);
+    trx_next(t);
+}
+
+static inline void trx_put4(GSTransfer *t, u32 v)
+{
+    u32 a = gs_a4(t->bp, t->bw, (t->x0 + t->x) & 2047, (t->y0 + t->y) & 2047);
+    u8 *p = &gs_mem.b[a >> 1];
+    int sh = (a & 1) * 4;
+    *p = (u8)((*p & ~(15 << sh)) | ((v & 15) << sh));
+    gs_page_touch(a >> 14);
+    trx_next(t);
+}
+
+static inline void trx_put32(GSTransfer *t, u32 v)
+{
+    u32 a = gs_a32(gs_tab32, t->bp, t->bw, (t->x0 + t->x) & 2047, (t->y0 + t->y) & 2047);
+    gs_mem.w[a] = v;
+    gs_page_touch(a >> 11);
+    trx_next(t);
+}
+
 static void trx_put(GSTransfer *t, u32 v)
 {
     gs_mem_write(t->psm, t->bp, t->bw, (int)((t->x0 + t->x) & 2047),
@@ -337,6 +366,22 @@ void gs_trx_write(const u8 *d, size_t n)
     gs.stats.transfers_bytes += n;
     switch (bits) {
     case 32:
+        if (t->psm == GS_PSMCT32) {
+            while (i < n && t->dir == 0 && t->npend) {
+                t->pend[t->npend++] = d[i++];
+                if (t->npend == 4) {
+                    trx_put32(t, (u32)t->pend[0] | (u32)t->pend[1] << 8 |
+                                 (u32)t->pend[2] << 16 | (u32)t->pend[3] << 24);
+                    t->npend = 0;
+                }
+            }
+            for (; i + 4 <= n && t->dir == 0; i += 4)
+                trx_put32(t, (u32)d[i] | (u32)d[i + 1] << 8 | (u32)d[i + 2] << 16 |
+                             (u32)d[i + 3] << 24);
+            while (i < n && t->dir == 0)
+                t->pend[t->npend++] = d[i++];
+            break;
+        }
         while (i < n && t->dir == 0) {
             t->pend[t->npend++] = d[i++];
             if (t->npend == 4) {
@@ -365,9 +410,20 @@ void gs_trx_write(const u8 *d, size_t n)
         }
         break;
     case 8:
-        while (i < n && t->dir == 0) trx_put(t, d[i++]);
+        if (t->psm == GS_PSMT8)
+            while (i < n && t->dir == 0) trx_put8(t, d[i++]);
+        else
+            while (i < n && t->dir == 0) trx_put(t, d[i++]);
         break;
     case 4:
+        if (t->psm == GS_PSMT4) {
+            while (i < n && t->dir == 0) {
+                trx_put4(t, d[i] & 15);
+                if (t->dir == 0) trx_put4(t, d[i] >> 4);
+                i++;
+            }
+            break;
+        }
         while (i < n && t->dir == 0) {
             trx_put(t, d[i] & 15);
             if (t->dir == 0) trx_put(t, d[i] >> 4);

@@ -194,7 +194,15 @@ int main(void)
         gs_mem_write(GS_PSMT8, 0x3000, 2, 3, 3, 7);
         reg(GS_TEXFLUSH, 0);
         vtx(0, 0, 0); vtx(16, 16, 0);
-        CHECK(ntex == 2 && nfree == 1, "texture re-decoded after a write (%d %d)", ntex, nfree);
+        CHECK(ntex == 2 && nfree == 0, "texture re-decoded after a write, the old one kept for its "
+              "contents (%d %d)", ntex, nfree);
+        /* the old contents back (a game streaming textures through one
+         * area): the first decode is found by content */
+        gs_mem_write(GS_PSMT8, 0x3000, 2, 3, 3, 3 * 16 + 3);
+        reg(GS_TEXFLUSH, 0);
+        vtx(0, 0, 0); vtx(16, 16, 0);
+        CHECK(ntex == 2 && nfree == 0 && (lasttex[1] & 0xffffff) == 0x010101,
+              "texture found again by content (%d %d)", ntex, nfree);
     }
 
     /* render to texture: sampling the frame buffer downloads it */
