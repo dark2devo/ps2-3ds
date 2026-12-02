@@ -165,6 +165,7 @@ static size_t kick_exec(const uint8_t *mem, size_t ring, size_t start)
 }
 
 static void kick_queue(const VUState *vu, size_t start);
+static void fs_kick_serial(const uint8_t *mem, size_t start);
 
 void vu_xgkick(VUState *vu, uint16_t addr)
 {
@@ -173,6 +174,8 @@ void vu_xgkick(VUState *vu, uint16_t addr)
         kick_queue(vu, start);
         return;
     }
+    if (rt.frameskip)
+        fs_kick_serial(vu->mem.b, start);
     size_t n = kick_exec(vu->mem.b, 1024, start);
     rt_trace(RT_T_GS, "XGKICK %03x: %u qwords\n", (unsigned)start,
              (unsigned)n);
@@ -494,8 +497,8 @@ static void q2_commit(uint32_t size)
  * qwords): a GIFtag, or as much of the current tag's data as there is up
  * to limit qwords (skipped in one step unless the tag has an A+D). Returns
  * the qwords taken; *sig is set if an A+D among them writes SIGNAL or
- * FINISH; apply (VU thread): the A+D writes to SIGNAL, FINISH and LABEL
- * go to the register shadow. */
+ * FINISH; apply: LABEL too, and (1, the VU thread) the A+D writes to
+ * SIGNAL, FINISH and LABEL go to the register shadow. */
 static uint32_t gif_walk_step(GifWalk *w, const uint8_t *mem, uint32_t mask,
                               uint32_t i, uint32_t limit, int *sig, int apply)
 {
@@ -532,9 +535,10 @@ static uint32_t gif_walk_step(GifWalk *w, const uint8_t *mem, uint32_t mask,
             if (((w->regs >> (4 * r)) & 15) == 0xe) {
                 const uint8_t *q = mem + ((i + j) & mask) * 16;
                 uint8_t a = q[8];
-                if (a == GS_SIGNAL || a == GS_FINISH)
+                if (a == GS_SIGNAL || a == GS_FINISH ||
+                    (apply && a == GS_LABEL))
                     *sig = 1;
-                if (apply && a >= GS_SIGNAL && a <= GS_LABEL) {
+                if (apply == 1 && a >= GS_SIGNAL && a <= GS_LABEL) {
                     uint64_t v;
                     memcpy(&v, q, 8);
                     vs_reg(a, v);
@@ -559,20 +563,75 @@ static uint32_t gif_walk_step(GifWalk *w, const uint8_t *mem, uint32_t mask,
     return c;
 }
 
+/* ---- frame skip (rt.frameskip) ---- */
+
+/* per VU1 program start (micro address / 8): FS_RAN once a run of it has
+ * ended, FS_SIG once one of its XGKICK packets wrote SIGNAL, FINISH or
+ * LABEL (set before FS_RAN). Written where VU1 runs, read by the EE. */
+#define FS_RAN 1u
+#define FS_SIG 2u
+static uint8_t fs_prog[2048];
+static uint32_t fs_cur;             /* the VU1 program running: its slot */
+static int fs_last_skipped;         /* EE: the last VU1 start was skipped */
+
+static void fs_mark(uint32_t slot, uint8_t bits)
+{
+    __atomic_fetch_or(&fs_prog[slot & 2047u], bits, __ATOMIC_SEQ_CST);
+}
+
+/* the EE: may this VU1 start (~0: MSCNT, where the last one stopped) be
+ * skipped in a stretch that is not shown? Only programs that have run
+ * before and never wrote SIGNAL, FINISH or LABEL: their packets only
+ * draw, and the GS registers the EE reads stay as they would be. */
+static int fs_skippable(uint32_t addr)
+{
+    if (addr == ~0u)
+        return fs_last_skipped;
+    return __atomic_load_n(&fs_prog[(addr >> 3) & 2047u], __ATOMIC_SEQ_CST)
+           == FS_RAN;
+}
+
+int ps2rt_frame_shown(void)
+{
+    if (!rt.frameskip)
+        return 1;
+    /* the picture shown now was drawn in the stretch before the one that
+     * has just ended (the game draws into the buffer it shows next) */
+    int shown = rt.vu_skip;
+    rt.vu_skip = !rt.vu_skip;
+    return shown;
+}
+
 /* the length of the PATH1 packet at start, as gs_gif_kick will take it
  * (its loop, without the registers); its SIGNAL/FINISH/LABEL writes go to
- * the register shadow */
-static size_t kick_len(const uint8_t *mem, size_t start)
+ * the register shadow; *sig: it has some */
+static size_t kick_len(const uint8_t *mem, size_t start, int *sig)
 {
     uint32_t i = 0;
-    int sig = 0;
     while (i < 1024) {
         i += gif_walk_step(&p1s, mem, 0x3ffu, (uint32_t)start + i, 1024 - i,
-                           &sig, 1);
+                           sig, 1);
         if (!p1s.active && p1s.eop)
             return i;
     }
     return 1024;
+}
+
+/* serial mode, frame skip on: does the packet write SIGNAL, FINISH or
+ * LABEL (each packet ends with its last GIFtag, so p1s, unused in serial
+ * mode, starts it idle) */
+static void fs_kick_serial(const uint8_t *mem, size_t start)
+{
+    int sig = 0;
+    uint32_t i = 0;
+    while (i < 1024) {
+        i += gif_walk_step(&p1s, mem, 0x3ffu, (uint32_t)start + i, 1024 - i,
+                           &sig, 2);
+        if (!p1s.active && p1s.eop)
+            break;
+    }
+    if (sig)
+        fs_mark(fs_cur, FS_SIG);
 }
 
 /* GIF data the EE queues for PATH2 or PATH3: whether it writes SIGNAL or
@@ -600,7 +659,10 @@ static void gif_data_apply(int path, const uint8_t *p, uint32_t nqw)
 /* XGKICK on the VU thread: the packet, copied out of VU1 memory */
 static void kick_queue(const VUState *vu, size_t start)
 {
-    uint32_t n = (uint32_t)kick_len(vu->mem.b, start);
+    int sig = 0;
+    uint32_t n = (uint32_t)kick_len(vu->mem.b, start, &sig);
+    if (sig)
+        fs_mark(fs_cur, FS_SIG);
     uint32_t size = 16u + n * 16u, first = 1024u - (uint32_t)start;
     uint8_t *p = q2_reserve(size);
     QHdr *h = (QHdr *)(void *)p;
@@ -963,11 +1025,15 @@ static void vu_go(int unit, uint32_t addr, uint32_t top, uint32_t itop)
     uint64_t t0 = prof ? prof_t0() : 0;
     if (prof)
         rt.prof_in_vu++;
+    if (unit == 1)
+        fs_cur = addr >> 3;
     int why = vu_exec(vu, addr);
     if (prof) {
         rt.prof_in_vu--;
         rt.prof_vu += rt.clock() - t0;
     }
+    if (unit == 1 && why == VU_STOP_END)
+        fs_mark(fs_cur, FS_RAN);
     vu_runs[unit]++;
     rt_trace(RT_T_DMA, "VU%d exec %04x -> %d tpc %04x\n", unit, addr, why,
              vu->tpc);
@@ -990,6 +1056,13 @@ static void vu_run(int unit, uint32_t addr)
         /* double buffering: the next TOPS is the other half */
         v->dbf ^= 1;
         v->tops = v->base + (v->dbf ? v->ofst : 0);
+        /* frame skip: a stretch not shown (or MSCNT after a skip) */
+        if ((rt.vu_skip || addr == ~0u) && fs_skippable(addr)) {
+            fs_last_skipped = 1;
+            rt.vu_skipped++;
+            return;
+        }
+        fs_last_skipped = 0;
         if (threaded) {
             q1_put(R_VU1, addr, top | itop << 16, NULL, 0);
             irq_due_vu = 1;

@@ -217,6 +217,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.clock = cfg->clock;
     rt.prof_detail = cfg->clock && cfg->prof_detail;
     rt.gs_thread = cfg->gs_thread;
+    rt.frameskip = cfg->frameskip;
     if (!rt.ram || !rt.spr || !rt.iop_ram) {
         rt_log("out of memory\n");
         return 1;
@@ -249,6 +250,8 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt_log("stopped: exit code %d, cycle %llu, vsync %u, frame steps %u, "
            "flips %u\n", rt.exit_code, (unsigned long long)rt_cycles,
            rt.vsync_count, rt.frame_steps, rt.flips);
+    if (rt.frameskip)
+        rt_log("frame skip: %u VU1 programs skipped\n", rt.vu_skipped);
     rt_dump_threads();
     return rt.exit_code;
 }

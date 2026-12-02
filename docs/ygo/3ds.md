@@ -73,6 +73,9 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   picture, either GS), for unattended runs. The citro3d frame is ended
   early when the vertex arena or the 1 MB GPU command buffer is nearly
   full (a screen of ~5 500 batches a frame overflowed it once).
+* **Frame skip** (off by default): `frameskip=1` in the config file
+  draws and shows every second game frame; the game itself runs
+  unchanged (`perf.md`, "Frame skip").
 * **Panics**: the app links with `--wrap=svcBreak`, so a libctru panic
   (`svcBreak`, e.g. a full GPU command buffer) first writes its reason,
   caller, the command buffer's fill and the vsync to the log.

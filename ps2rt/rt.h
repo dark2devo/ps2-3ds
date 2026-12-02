@@ -154,6 +154,9 @@ typedef struct Rt {
     EECtx   *poll_ctx;              /* the context of the last poll */
     uint32_t frame_steps;           /* calls of the game's frame step */
     uint32_t flips;                 /* DISPFB changes */
+    int      frameskip;             /* Ps2rtConfig.frameskip */
+    int      vu_skip;               /* frameskip: this stretch is not shown */
+    uint32_t vu_skipped;            /* VU1 programs skipped so far */
 
     /* per-frame callback (the platform writes images) */
     void   (*on_frame)(uint32_t vsync, void *user);

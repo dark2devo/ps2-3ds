@@ -570,7 +570,9 @@ static void on_frame(uint32_t vsync, void *user)
         s_last_flips = rt.flips;
         s_last_steps = rt.frame_steps;
         s_last_present_vsync = vsync;
-        present();
+        /* "frameskip=1": every second picture, its VU1 work skipped */
+        if (ps2rt_frame_shown())
+            present();
     }
     uint64_t now = svcGetSystemTick();
     if (now - s_prev.tick >= TICKS_PER_SEC) {
@@ -648,7 +650,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "prof=1" (the VU/GS split in the speed lines: two clock reads per VU
      * program, GIF transfer and XGKICK, which cost a few per cent);
      * "prof=2" also times the PICA back end's callbacks (a "pica" line;
-     * two clock reads per batch, several per cent more) */
+     * two clock reads per batch, several per cent more);
+     * "frameskip=1" draws and shows every second game frame only (VU1
+     * programs that only draw are skipped in between; docs/ygo/perf.md,
+     * "Frame skip") */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0;
     FILE *cf = fopen(CONFIG_FILE, "r");
     if (cf) {
@@ -662,6 +667,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 cfg.prof_detail = 1;
             else if (!strncmp(line, "prof=2", 6))
                 cfg.prof_detail = want_pica_prof = 1;
+            else if (!strncmp(line, "frameskip=1", 11))
+                cfg.frameskip = 1;
             else if (!strncmp(line, "vsyncs=", 7))
                 cfg.max_vsyncs = strtoull(line + 7, NULL, 10);
             else if (!strncmp(line, "shots=", 6)) {
@@ -678,8 +685,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         }
         fclose(cf);
         printf("config: %s: GS %s, threads %d, vsyncs %llu, %d shots, "
-               "prof %d\n", CONFIG_FILE, want_hw ? "hw" : "sw", want_threads,
-               (unsigned long long)cfg.max_vsyncs, s_nshots, cfg.prof_detail);
+               "prof %d, frameskip %d\n", CONFIG_FILE,
+               want_hw ? "hw" : "sw", want_threads,
+               (unsigned long long)cfg.max_vsyncs, s_nshots, cfg.prof_detail,
+               cfg.frameskip);
     }
     hidScanInput();
     if (hidKeysHeld() & KEY_R)

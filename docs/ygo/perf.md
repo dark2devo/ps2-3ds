@@ -880,12 +880,76 @@ GS stage was not on the critical path (it runs while the EE waits for
 VU1). It is the ground for anything that lets the GS stage run behind
 the EE.
 
+## Select Area: VU1 in float locals (tried, slower); the EE side
+
+**VU1's code with the registers in C floats** (tried, not kept): the fast
+mode's generated code keeps every VF lane in a `uint32_t` local, so each
+operation moves its operands into the VFP and the result back to test
+the exponent. A version of `vurecomp.py` with `float` locals (helpers
+`vu_y*` on floats; the exponent-255 test as `!(fabsf(r) <= FLT_MAX)`)
+gave byte-identical PC frames and Azahar screenshots, but gcc's register
+allocation of the big blocks got worse (LIGHT_INFINITE_4_MC_AD: 4 712
+instructions instead of 3 653, values copied between stack slots) and
+Select Area went **5.94 -> 5.36** vsync/s. VU1's code needs a different
+approach (smaller C functions, or a hand-written vertex loop per hot
+module) before the representation pays.
+
+**The EE side** (gprof of the PC runner, serial, the difference between
+runs to vsync 4250 and 6250, i.e. 2 000 vsyncs of Select Area): the
+recompiled game's time is spread thin (no function above 0.1 s of the
+2 000 vsyncs; the PC's software GS is 90 % of the run), VIF1 UNPACK and
+the DMA come next. No busy-wait loop to fast-forward: when no EE thread
+is ready the scheduler already jumps to the next event, and the time is
+real game work (logic and the render list). EE : VU1 time is about 1 : 2
+here, as on the 3DS.
+
+## Frame skip (`frameskip=1`, off by default)
+
+`frameskip=1` in `sdmc:/ygocmc_config.txt` (PC: `--frameskip`) draws and
+shows every second game frame only. The game runs unchanged; between the
+pictures shown, the VU1 programs whose packets only draw are not run:
+
+* The platform calls `ps2rt_frame_shown()` where it would present a new
+  picture (once per game frame, or after 60 fields without flips); it
+  says whether to show it and starts the next stretch, skipped or not. The
+  picture on screen was drawn in the stretch before the one just ended
+  (the game draws into the buffer it shows next), so the stretches drawn
+  are the ones shown.
+* In a skipped stretch, a VU1 start (MSCAL/MSCALF, `ctc2 vi31`; MSCNT
+  after a skipped program) is dropped on the EE side if that program has
+  run to its end before and none of its XGKICK packets ever wrote SIGNAL,
+  FINISH or LABEL (`fs_prog`, kept where VU1 runs: the VU thread's packet
+  walk, or in serial mode a walk of each packet). On Select Area that
+  keeps the program at 0x230 (the SIGNAL/LABEL/FINISH packets) and drops
+  the render list's drawing ones. VIF1's own state (TOPS double buffering,
+  MARK, the EE cycles of each start) and UNPACK/MPG go on as before, so
+  the EE and the GS registers it reads see exactly what they would.
+* The GS still gets everything else (PATH2/PATH3 uploads and state).
+
+Checks (PC, threads=2, the Select Area script to vsync 4700):
+`--wav`, the cycle count, frame steps and flips identical to a run
+without frame skip; 335 000 VU1 programs skipped; every picture shown on
+Select Area (113 from vsync 4250) byte-identical to the reference run's
+display at that vsync. 9 pictures shown during the boot and loading
+fades differ (a transition between two shown pictures). With frame skip
+off, PC frames, `index.txt` and `--wav` byte-identical (serial and
+threads=2) and Azahar's screenshots unchanged.
+
+Azahar, 100 % clock, threads=2, `prof=1`: Select Area **5.94 -> 8.34**
+vsync/s (main thread: EE 46 %, GS stage 28 %, idle 21 %; VU thread: VU1
+48 %, idle 41 %); the menu 44 -> 50. The island map looks the same
+(screenshot at 4600); motion is at 15 pictures a second of game time.
+
 ## Where I am
 
 Working on Free Battle's Select Area (the island map) only, at Azahar's
 100 % clock (global `cpu_clock_percentage=100`, default; the per-title
-file uses the global setting): 5.94 vsync/s. Done: the GS registers
-(CSR, IMR, SIGLBLID) kept by the VU thread, so no wait is for the GS
-stage's tail (no speed change: EE and VU1 are serial there, see "Select
-Area: why it is serial"). Next: VU1's code (67 % of the VU thread, all
-on the critical path), then the EE side.
+file uses the global setting). Exact: 5.94 vsync/s (the GS registers now
+come from the VU thread, no speed change: EE and VU1 are serial there,
+"Select Area: why it is serial"; VU1 in float locals was slower and is
+not kept). Reduction options, off by default: `frameskip=1` 8.34 vsync/s
+(every second game frame drawn and shown). Next: VU1's code (smaller C
+functions or hand-written vertex loops for LIGHT_INFINITE_4_MC_AD,
+VIEWPORT_KICK_END_ARRAY, TRANS_MVP_SCALE: all of VU1 is on the critical
+path); further reductions (effects, fewer lights) need the draws
+identified first.

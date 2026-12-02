@@ -38,13 +38,34 @@
 #include "vu_state.h"
 #include "../../gs/tools/png_write.h"
 
-/* each vsync: the displayed picture as a PNG when it changed */
+/* --frameskip: the 3DS's pictures (platform/3ds-ygo/game3ds.c, on_frame):
+ * once per game frame, or every 60 fields when nothing flips; 1 if this
+ * vsync shows one */
+static int fs_shown(uint32_t vsync)
+{
+    static uint32_t last_flips, last_steps, last_vsync;
+    if ((rt.flips != last_flips && rt.frame_steps != last_steps) ||
+        vsync - last_vsync >= 60) {
+        last_flips = rt.flips;
+        last_steps = rt.frame_steps;
+        last_vsync = vsync;
+        return ps2rt_frame_shown();
+    }
+    return 0;
+}
+
+/* each vsync: the displayed picture as a PNG when it changed; with
+ * --frameskip, looked at only where the 3DS would show a picture */
 static void on_frame(uint32_t vsync, void *user)
 {
     static uint8_t rgba[GS_OUT_W * GS_OUT_H * 4];
     static uint64_t last_hash;
     const char *dir = (const char *)user;
     int w = 0, h = 0;
+    if (rt.frameskip && !fs_shown(vsync))
+        return;
+    if (!dir)
+        return;
     ps2rt_gs_sync();
     if (!gs_readback_display(rgba, &w, &h))
         return;
@@ -280,7 +301,7 @@ static void usage(void)
             "              [--input SCRIPT] [--trace LIST] [--dump-dir DIR]\n"
             "              [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR]\n"
             "              [--memcard DIR|none] [--wav FILE] [--profile N]\n"
-            "              [--threads 1|2]\n"
+            "              [--threads 1|2] [--frameskip]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
     exit(64);
 }
@@ -309,6 +330,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--memcard") && v) memcard = argv[++i];
         else if (!strcmp(a, "--profile") && v)
             prof_every = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(a, "--frameskip")) cfg.frameskip = 1;
         else if (!strcmp(a, "--threads") && v) {
             int n = atoi(argv[++i]);
             if (n != 1 && n != 2)
@@ -336,9 +358,10 @@ int main(int argc, char **argv)
     }
     if (cfg.dump_dir) {
         mkdir(cfg.dump_dir, 0777);
-        cfg.on_frame = on_frame;
         cfg.on_frame_user = (void *)cfg.dump_dir;
     }
+    if (cfg.dump_dir || cfg.frameskip)
+        cfg.on_frame = on_frame;
     if (prof_every) {
         cfg.clock = clock_ns;
         cfg.prof_detail = 1;
