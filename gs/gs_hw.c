@@ -2,6 +2,7 @@
  * textures, render-target tracking and the display, for a GPU back end
  * (gs_hw.h). Portable C99; the PICA200 back end is
  * platform/3ds-ygo/gs_pica.c, the unit tests' mock is in gs/tests. */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,6 +84,9 @@ static u32 rgba_from_mem(const Target *t, int x, int y)
     return (v & 0xffffff) | (a > 255 ? 255u : a) << 24;
 }
 
+/* an open batch is closed before any other back-end call (gs_hw.h) */
+static void batch_close(void);
+
 static void do_upload(Target *t)
 {
     int w = t->ux1 - t->ux0 + 1, h = t->uy1 - t->uy0 + 1, x, y;
@@ -94,6 +98,7 @@ static void do_upload(Target *t)
     for (y = 0; y < h; y++)
         for (x = 0; x < w; x++)
             buf[y * w + x] = rgba_from_mem(t, t->ux0 + x, t->uy0 + y);
+    batch_close();
     be->upload(t->h, t->ux0, t->uy0, w, h, buf);
     free(buf);
     st.uploads++;
@@ -107,6 +112,7 @@ static void do_download(Target *t)
     if (t->isz || !t->h || w <= 0) return;
     buf = (u32 *)malloc((size_t)w * h * 4);
     if (!buf) return;
+    batch_close();
     if (be->download(t->h, 0, 0, w, h, buf)) {
         for (y = 0; y < h; y++)
             for (x = 0; x < w; x++) {
@@ -137,6 +143,7 @@ static Target *target(u32 bp, u32 bw, int psm, int isz, int maxy)
     t = &tg[ntg];
     memset(t, 0, sizeof *t);
     t->bp = bp; t->bw = bw; t->psm = psm; t->isz = isz; t->maxy = maxy;
+    batch_close();
     t->h = isz ? be->depth_create(bp, bw, psm) : be->target_create(bp, bw, psm);
     if (!t->h) return NULL;
     ntg++;
@@ -299,7 +306,7 @@ static u32 ht_copy_bytes;
 
 static void tex_drop(HwTex *e)
 {
-    if (e->h) { be->tex_free(e->h); ht_bytes -= e->bytes; st.tex_evictions++; }
+    if (e->h) { batch_close(); be->tex_free(e->h); ht_bytes -= e->bytes; st.tex_evictions++; }
     if (e->copy) { free(e->copy); ht_copy_bytes -= e->npages * PAGE_BYTES; }
     memset(e, 0, sizeof *e);
 }
@@ -451,6 +458,7 @@ static void *texture(u64 t0)
         tex_drop(victim);
     }
     if (!e) return NULL;
+    batch_close();
     e->h = be->tex_create(scratch, w, h);
     if (!e->h) return NULL;
     e->bp = bp; e->bw = bw; e->psm = psm; e->tw = tw; e->th = th;
@@ -703,6 +711,7 @@ static void conv(GSHwVertex *o, const GSVertex *g, const GSVertex *col)
     o->y = (float)(g->y - S_ofy) * (1.0f / 16.0f);
     o->z = (float)(g->z > S_zmax ? S_zmax : g->z) * S_zscale;
     o->r = col->r; o->g = col->g; o->b = col->b; o->a = col->a;
+    o->f = S.fog ? g->f : 255;   /* F is interpolated, also with flat shading */
     o->id = 0;
     if (!S.tme) {
         o->q = 1.0f; o->u = 0.0f; o->v = 0.0f;
@@ -761,15 +770,12 @@ void gs_hw_kick(int prim, const GSVertex *const *vq)
           : prim == GS_POINT ? 1 : 2, k;
     const GSVertex *last = vq[n - 1];
     if (!be) return;
+    batch_close();
     if (!S_ok || S_gen != gs.regs_gen) {
         S_ok = 0;
         if (!build_state()) return;
     }
     if (S_t->up) apply_pending_upload(S_t);
-    if (S.fog && S.fogf != last->f) {
-        S.fogf = last->f;
-        S.serial = ++S_serial;
-    }
     if (prim == GS_SPRITE || prim == GS_POINT || prim == GS_LINE || prim == GS_LINESTRIP) {
         conv(&a, vq[0], S_iip ? vq[0] : last);
         conv(&b, last, last);
@@ -820,8 +826,13 @@ void gs_hw_kick(int prim, const GSVertex *const *vq)
 /* ---- the batched path: PACKED ST, RGBAQ, XYZ loops ---- */
 
 int gs_hw_fast;
+#define BATCH_MIN 256   /* triangles a new batch has room for */
 
-static GSHwOutVertex *B_v;       /* the open batch (B_v NULL: none) */
+/* The open batch (B_v NULL: none), drawn with B_s. It stays open across
+ * GIFtags and transfers while the state stays the same, and is closed
+ * before any other back-end call or a state with other GPU state. */
+static GSHwOutVertex *B_v;
+static GSHwState B_s;
 static u16 *B_i;
 static u32 B_base;
 static int B_nv, B_ni, B_cv, B_ci;
@@ -844,6 +855,7 @@ static inline void out(GSHwOutVertex *o, const GSHwVertex *v)
     o->z = v->z * X.kz * w;
     o->w = w;
     o->r = v->r; o->g = v->g; o->b = v->b; o->a = v->a;
+    o->f = v->f;
     o->s = v->u * X.ku;
     o->t = v->v * X.kv;
 }
@@ -890,6 +902,12 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
     u32 j, vid0 = gs.vid;
     GSVertex tmp;
     if (prim < GS_TRIANGLE || prim > GS_TRIFAN || !be) return 0;
+    /* the open batch's vertices are converted as they arrive: with the
+     * current state */
+    if (B_v && (!S_ok || S_gen != gs.regs_gen)) {
+        S_ok = 0;
+        if (!build_state() || memcmp(&S, &B_s, offsetof(GSHwState, serial))) batch_close();
+    }
     for (k = 0; k < nq; k++) { src[k] = -1 - gs.qs[k]; idx[k] = -1; }
     for (j = 0; j < loops; j++) {
         const gs_u128 *l = q + 3 * j;
@@ -907,24 +925,24 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
         if (++nq < 3) continue;
         if (!adc) {
             const GSVertex *lastg;
-            u8 f = xyz == 4 ? (u8)(l[2].hi >> 36) : (u8)(gs.fog >> 56);
             gs.stats.prims++;
             if (!S_ok || S_gen != gs.regs_gen) {
-                batch_close();
                 S_ok = 0;
-                if (!build_state()) goto shift;
+                if (!build_state()) { batch_close(); goto shift; }
+                if (B_v && memcmp(&S, &B_s, offsetof(GSHwState, serial))) batch_close();
             }
             if (S_t->up) { batch_close(); apply_pending_upload(S_t); }
-            if (S.fog && S.fogf != f) {
-                batch_close();
-                S.fogf = f;
-                S.serial = ++S_serial;
-            }
             if (B_v && (B_ni + 3 > B_ci || B_nv + 3 > B_cv)) batch_close();
             if (!B_v) {
-                int left = (int)(loops - j);
+                int left = (int)(loops - j), want;
                 if (left > 4096) left = 4096;
-                B_v = be->batch(&S, S_iip ? left + 3 : 3 * left, 3 * left, &B_i, &B_base, &X);
+                want = left < BATCH_MIN ? BATCH_MIN : left;   /* room for the next tags */
+                memcpy(&B_s, &S, sizeof S);
+                B_v = be->batch(&B_s, S_iip ? want + 3 : 3 * want, 3 * want, &B_i, &B_base, &X);
+                if (!B_v && want > left)
+                    B_v = be->batch(&B_s, S_iip ? left + 3 : 3 * left, 3 * left, &B_i, &B_base, &X);
+                else
+                    left = want;
                 if (!B_v) goto shift;
                 B_cv = S_iip ? left + 3 : 3 * left;
                 B_ci = 3 * left;
@@ -973,7 +991,7 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
         default: nq = 0; break;
         }
     }
-    batch_close();
+    /* the batch stays open */
     /* the registers and the queue as the register path leaves them */
     {
         const gs_u128 *l = q + 3 * (loops - 1);
@@ -1013,6 +1031,7 @@ int gs_hw_present(void)
     int alp = (int)(gs.pmode >> 8) & 255;
     struct { int on, ox, oy, w, lines, dbx, dby; Target *t; } c[2];
     if (!be) return 0;
+    batch_close();
     for (i = 0; i < 2; i++) {
         u64 fb = gs.dispfb[i], d = gs.display[i];
         int magh = GS_BITS(d, 23, 4) + 1, magv = GS_BITS(d, 27, 2) + 1;
@@ -1064,17 +1083,22 @@ int gs_hw_present(void)
 void gs_hw_sync_all(void)
 {
     int i;
+    batch_close();
     for (i = 0; i < ntg; i++)
         if (tg[i].dirty) do_download(&tg[i]);
 }
+
+void gs_hw_flush(void) { if (be) batch_close(); }
 
 /* ---- setup ---- */
 
 void gs_hw_set_backend(const GSHwBackend *b)
 {
     int i;
-    if (be)
+    if (be) {
+        batch_close();
         for (i = 0; i < NHT; i++) if (ht[i].h) tex_drop(&ht[i]);
+    }
     memset(ht, 0, sizeof ht);
     ht_bytes = 0;
     ht_copy_bytes = 0;

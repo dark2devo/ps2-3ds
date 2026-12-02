@@ -69,7 +69,7 @@ enum { GSHW_NEVER, GSHW_ALWAYS, GSHW_LESS, GSHW_LEQUAL, GSHW_EQUAL,
 #define GSHW_APPROX_FRAME16   (1u << 8)   /* 16/24-bit frame buffer */
 #define GSHW_APPROX_REGION    (1u << 9)   /* REGION_CLAMP/REPEAT */
 #define GSHW_APPROX_MIPMAP    (1u << 10)  /* MXL > 0: level 0 only */
-#define GSHW_APPROX_FOG       (1u << 11)  /* F differs across a primitive */
+#define GSHW_APPROX_FOG       (1u << 11)  /* (unused: F is a vertex attribute) */
 #define GSHW_APPROX_TEXTURE   (1u << 12)  /* texture not decodable */
 #define GSHW_APPROX_PRIM      (1u << 13)  /* lines/points as thin quads */
 #define GSHW_APPROX_COUNT     14
@@ -91,8 +91,8 @@ typedef struct GSHwState {
     uint8_t tme, tfx, tcc; /* texture function (MODULATE, DECAL, ...) */
     uint8_t linear;        /* bilinear (MMAG; MMIN for minification) */
     uint8_t clamp_s, clamp_t;
-    uint8_t fog;           /* fog on: colour = f*c + (1-f)*fogcol */
-    uint8_t fogf;          /* F of the primitive (last vertex) */
+    uint8_t fog;           /* fog on: colour = f*c + (1-f)*fogcol, f = F/255
+                            * interpolated from the vertices' F */
     uint32_t fogcol;       /* 0x00BBGGRR */
     int16_t sc_x0, sc_y0, sc_x1, sc_y1;   /* scissor, inclusive, pixels */
     uint32_t approx;       /* GSHW_APPROX_* bits */
@@ -105,11 +105,12 @@ typedef struct GSHwState {
  * is sampled at (px, py), as on the GS), z in [0, 1] (Z / 2^bits), u, v
  * texture coordinates in texels at this vertex (already divided by Q),
  * q > 0 the perspective weight (1/w: attributes are interpolated as
- * (attr*q) / q; 1 for affine), r, g, b, a the GS colour (0x80 = 1.0). */
+ * (attr*q) / q; 1 for affine), r, g, b, a the GS colour (0x80 = 1.0),
+ * f the fog coefficient F (255 = no fog; 255 when the state has no fog). */
 typedef struct GSHwVertex {
     float x, y, z, q;
     float u, v;
-    uint8_t r, g, b, a;
+    uint8_t r, g, b, a, f;
     /* nonzero: the same id means the same x, y, z, q, u, v for one value
      * of GSHwState.serial (a strip's vertex in its three triangles); the
      * colour may differ (flat shading) */
@@ -118,11 +119,12 @@ typedef struct GSHwVertex {
 
 /* The batched path (optional). A vertex as the back end's GPU takes it:
  * with w = 1/q (GSHwVertex), x = (x*kx + bx)*w, y = (y*ky + by)*w,
- * z = (z*kz)*w, s = u*ku, t = v*kv (GSHwXform, per state), colour as in
- * GSHwVertex. */
+ * z = (z*kz)*w, s = u*ku, t = v*kv (GSHwXform, per state), colour and F as
+ * in GSHwVertex (pad_ is not written). */
 typedef struct GSHwOutVertex {
     float x, y, z, w;
     uint8_t r, g, b, a;
+    uint8_t f, pad_[3];
     float s, t;
 } GSHwOutVertex;
 typedef struct GSHwXform { float kx, bx, ky, by, kz, ku, kv; } GSHwXform;
@@ -162,7 +164,8 @@ typedef struct GSHwBackend {
      * the first vertex, *xf the state's mapping. batch_done: how many
      * were written (the triangles are drawn in index order, after
      * everything handed over before). No other back-end call comes
-     * between the two. */
+     * between the two; a batch may stay open across GIF transfers until
+     * the next back-end call or gs_hw_flush(). */
     GSHwOutVertex *(*batch)(const GSHwState *s, int nv, int ni, uint16_t **idx,
                             uint32_t *base, GSHwXform *xf);
     void (*batch_done)(int nv, int ni);
@@ -176,6 +179,10 @@ int gs_hw_active(void);
 /* Composes the displayed picture through the back end (no CPU readback).
  * Returns 0 when no circuit is on (the back end got BGCOLOR alone). */
 int gs_hw_present(void);
+
+/* Closes the open batch (batch_done), e.g. before the back end ends its
+ * frame on its own. */
+void gs_hw_flush(void);
 
 /* Writes every dirty target back to local memory (e.g. before a software
  * readback of the display, for checking the GPU path). */

@@ -18,7 +18,9 @@
  *  - Colour: the combiner doubles the alpha it outputs (GS 0x80 -> 0xff),
  *    so the blender's SRC/DST_ALPHA and the alpha test see GS alpha/128.
  *    MODULATE is tex*vtx x2 (alpha x4 with TCC), DECAL tex, HIGHLIGHT a
- *    second stage tex*vtx*2 + a; fog two stages (c*f, + fogcol*(1-f));
+ *    second stage tex*vtx*2 + a; fog one stage, c*f + fogcol*(1-f), with
+ *    f per pixel from a ramp texture on unit 1 sampled at the vertices'
+ *    F (texcoord1), so F changes need no new draw;
  *    Cs*(1+X) (A=Cs B=0/Cd D=Cs) a stage c + c*X before the blender.
  *  - Frames: a citro3d frame begins at the first draw after a present
  *    (waiting for the previous one: vertex arena, textures freed since
@@ -50,7 +52,7 @@ extern const u32 gs_pica_shbin_size;
      GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |                               \
      GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
 
-typedef GSHwOutVertex PV;   /* x, y, z, w; r, g, b, a; s, t */
+typedef GSHwOutVertex PV;   /* x, y, z, w; r, g, b, a; f, pad; s, t */
 
 typedef struct PDepth { void *buf; } PDepth;
 typedef struct PTarget {
@@ -84,6 +86,7 @@ static u64 s_wait_ticks, s_frames, s_draws, s_splits;
 static int s_shot_pending;
 static char s_shot_path[96];
 static u32 s_combiner_key[8];
+static C3D_Tex s_fogramp;              /* 256x8 L8: texel x = x (F/255) */
 static int s_combiner_ok;
 
 /* ---- tiling ---- */
@@ -142,6 +145,7 @@ static void frame_begin(void)
     C3D_SetBufInfo(&s_buf);
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthMap(true, -1.0f, 0.0f);
+    C3D_TexBind(1, &s_fogramp);
 }
 
 static void flush(void)
@@ -265,7 +269,7 @@ static void env_reset(int from)
 /* the combiner for s: texture function, fog, the Cs*(1+X) stage */
 static void set_combiner(const GSHwState *s)
 {
-    u32 key[8] = { s->tme, s->tfx, s->tcc, s->fog, s->fog ? s->fogf : 0,
+    u32 key[8] = { s->tme, s->tfx, s->tcc, s->fog, 0,
                    s->fog ? s->fogcol : 0, s->src_scale, s->src_scale ? s->bfix : 0 };
     if (s_combiner_ok && !memcmp(key, s_combiner_key, sizeof key))
         return;
@@ -318,20 +322,12 @@ static void set_combiner(const GSHwState *s)
         }
     }
     if (s->fog) {
-        u32 f = s->fogf, nf = 255 - f;
-        u32 fc = s->fogcol;
-        u32 r = (fc & 255) * nf / 255, g = ((fc >> 8) & 255) * nf / 255,
-            b = ((fc >> 16) & 255) * nf / 255;
+        /* c*f + fogcol*(1-f), f = the ramp at the interpolated F */
         e = C3D_GetTexEnv(n++);
         C3D_TexEnvInit(e);
-        C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
-        C3D_TexEnvFunc(e, C3D_RGB, GPU_MODULATE);
-        C3D_TexEnvColor(e, f | f << 8 | f << 16 | 0xff000000u);
-        e = C3D_GetTexEnv(n++);
-        C3D_TexEnvInit(e);
-        C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
-        C3D_TexEnvFunc(e, C3D_RGB, GPU_ADD);
-        C3D_TexEnvColor(e, r | g << 8 | b << 16 | 0xff000000u);
+        C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, GPU_TEXTURE1);
+        C3D_TexEnvFunc(e, C3D_RGB, GPU_INTERPOLATE);
+        C3D_TexEnvColor(e, (s->fogcol & 0xffffffu) | 0xff000000u);
     }
     if (s->src_scale) {
         /* c + c*X with X = As (the doubled output alpha) or FIX */
@@ -508,6 +504,7 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
             if (k < 4) {
                 *o = s_pvc[k].pv;
                 o->r = v[i].r; o->g = v[i].g; o->b = v[i].b; o->a = v[i].a;
+                o->f = v[i].f;
                 continue;
             }
         }
@@ -517,6 +514,7 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
         o->z = -v[i].z * w;
         o->w = w;
         o->r = v[i].r; o->g = v[i].g; o->b = v[i].b; o->a = v[i].a;
+        o->f = v[i].f;
         o->s = v[i].u * iu;
         o->t = v[i].v * iv;
         if (v[i].id) {
@@ -596,6 +594,7 @@ static void quad_pv(PV *o, float x0, float y0, float x1, float y1, float s0, flo
         c[k].z = -0.5f;
         c[k].w = 1.0f;
         c[k].r = c[k].g = c[k].b = c[k].a = 255;
+        c[k].f = 255;
         c[k].s = (k & 1) ? s1 : s0;
         c[k].t = (k & 2) ? t1 : t0;
     }
@@ -814,6 +813,7 @@ int gs_pica_init(void)
     AttrInfo_AddLoader(&s_attr, 0, GPU_FLOAT, 4);
     AttrInfo_AddLoader(&s_attr, 1, GPU_UNSIGNED_BYTE, 4);
     AttrInfo_AddLoader(&s_attr, 2, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(&s_attr, 3, GPU_UNSIGNED_BYTE, 4);   /* F (and padding) */
     s_arena = linearAlloc(ARENA_BYTES + MAX_I * sizeof(u16));
     if (!s_arena) {
         printf("gspica: no linear memory for the vertex arena\n");
@@ -821,7 +821,18 @@ int gs_pica_init(void)
     }
     s_idx = (u16 *)((u8 *)s_arena + ARENA_BYTES);
     BufInfo_Init(&s_buf);
-    BufInfo_Add(&s_buf, s_arena, sizeof(PV), 3, 0x210);
+    BufInfo_Add(&s_buf, s_arena, sizeof(PV), 4, 0x2310);
+    /* the fog ramp: texel x holds x, sampled at (F + 0.5) / 256 */
+    if (!C3D_TexInit(&s_fogramp, 256, 8, GPU_L8)) {
+        printf("gspica: no memory for the fog ramp\n");
+        return 0;
+    }
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 256; x++)
+            ((u8 *)s_fogramp.data)[tile_off(x, y, 256, 8)] = (u8)x;
+    C3D_TexFlush(&s_fogramp);
+    C3D_TexSetFilter(&s_fogramp, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&s_fogramp, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     gs_hw_set_log(hw_log);
     /* the Free Battle loading screen streams ~20 MB (decoded) of textures
      * through VRAM each frame: 24 MB keeps them all (gs_hw.c finds them
@@ -851,6 +862,7 @@ void gs_pica_stats(GSPicaStats *s)
 
 void gs_pica_exit(void)
 {
+    gs_hw_flush();
     frame_end();
     gs_hw_set_backend(NULL);
     C3D_Fini();

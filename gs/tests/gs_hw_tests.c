@@ -73,7 +73,7 @@ static void c_out(const GSHwState *s, const GSHwVertex *v)
     GSHwOutVertex *o = &cap[capk][ncap[capk]++ & 255];
     float w = 1.0f / v->q, iu = s->tme ? 1.0f / s->tex_w : 0.0f, iv = s->tme ? 1.0f / s->tex_h : 0.0f;
     o->x = (v->x * 0.5f + 0.25f) * w; o->y = (v->y * 0.75f - 1.0f) * w; o->z = -v->z * w; o->w = w;
-    o->r = v->r; o->g = v->g; o->b = v->b; o->a = v->a;
+    o->r = v->r; o->g = v->g; o->b = v->b; o->a = v->a; o->f = v->f;
     o->s = v->u * iu; o->t = v->v * iv;
 }
 static void c_draw(const GSHwState *s, const GSHwVertex *v, int n) { int i; for (i = 0; i < n; i++) c_out(s, &v[i]); }
@@ -99,7 +99,7 @@ static void packed_run(int k, uint64_t prim, int flat)
     gs_hw_set_backend(k ? &b : &a);
     base_state();
     reg(GS_PRMODECONT, 0);
-    reg(GS_PRMODE, (flat ? 0 : 1u << 3) | 1u << 5);    /* fog: F changes split batches */
+    reg(GS_PRMODE, (flat ? 0 : 1u << 3) | 1u << 5);    /* fog: F per vertex */
     /* GIFtag: NLOOP 9, EOP, PRE, PRIM, PACKED, NREG 3: ST RGBAQ XYZF2 */
     q[0].lo = 9 | 1u << 15 | 1ull << 46 | prim << 47 | 3ull << 60;
     q[0].hi = 0x412;
@@ -121,6 +121,7 @@ static void packed_run(int k, uint64_t prim, int flat)
     /* and the strip carried on by the register path */
     reg(GS_RGBAQ, 0x80102030ull | 0x3f800000ull << 32);
     vtx(5, 5, 7);
+    gs_hw_flush();   /* a batch may still be open */
 }
 
 int main(void)

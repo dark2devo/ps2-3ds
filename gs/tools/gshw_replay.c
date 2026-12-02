@@ -82,7 +82,7 @@ static uint64_t sum64(const uint32_t *p, size_t n)
  * each new draw, which state fields changed */
 enum { BR_FOG, BR_TEX, BR_TARGET, BR_BLEND, BR_TESTS, BR_SCISSOR, BR_TEXMODE, BR_APPROX,
        BR_UPLOAD, BR_PRESENT, BR_N };
-static const char *const br_name[BR_N] = { "fog F/colour", "texture", "target/depth",
+static const char *const br_name[BR_N] = { "fog on/colour", "texture", "target/depth",
     "blend", "z/alpha test, mask", "scissor", "tex function/filter/size", "approx bits",
     "upload", "present" };
 static uint64_t br[BR_N], gpu_draws, draw_calls[8], batch_calls, batch_tris1;
@@ -95,7 +95,7 @@ static void gpu_state(const GSHwState *b)
     if (gpu_ok && !memcmp(a, b, offsetof(GSHwState, serial))) return;
     gpu_draws++;
     if (gpu_ok) {
-        if (DIFF(fog) || DIFF(fogf) || DIFF(fogcol)) br[BR_FOG]++;
+        if (DIFF(fog) || DIFF(fogcol)) br[BR_FOG]++;
         if (DIFF(tex)) br[BR_TEX]++;
         if (DIFF(target) || DIFF(depth)) br[BR_TARGET]++;
         if (DIFF(blend) || DIFF(bop) || DIFF(bsrc) || DIFF(bdst) || DIFF(bfix) || DIFF(src_scale))
@@ -131,7 +131,7 @@ static void m_state(const GSHwState *s)
 }
 /* the vertex as platform/3ds-ygo/gs_pica.c hands it to the GPU (clip
  * coordinates times w), for a target scaled by 0.8 x 1.0 into 512x512 */
-typedef struct PV { float x, y, z, w; uint8_t r, g, b, a; float s, t; } PV;
+typedef struct PV { float x, y, z, w; uint8_t r, g, b, a, f, pad[3]; float s, t; } PV;
 static const float kx = 2.0f * 0.8f / 512, ky = 2.0f * 1.0f / 512,
                    bx = (0.5f * 0.8f) * (2.0f / 512) - 1.0f, by = (0.5f * 1.0f) * (2.0f / 512) - 1.0f;
 static void m_vert(const GSHwState *s, const GSHwVertex *v)
@@ -143,7 +143,8 @@ static void m_vert(const GSHwState *s, const GSHwVertex *v)
     o.y = (v->y * ky + by) * w;
     o.z = -v->z * w;
     o.w = w;
-    o.r = v->r; o.g = v->g; o.b = v->b; o.a = v->a;
+    o.r = v->r; o.g = v->g; o.b = v->b; o.a = v->a; o.f = v->f;
+    memset(o.pad, 0, sizeof o.pad);
     o.s = v->u * iu;
     o.t = v->v * iv;
     hash(&o, sizeof o);
@@ -224,7 +225,8 @@ static void m_batch_done(int nv, int ni)
         PV o;
         const GSHwOutVertex *v = &bv[bi[i] - 7];
         o.x = v->x; o.y = v->y; o.z = v->z; o.w = v->w;
-        o.r = v->r; o.g = v->g; o.b = v->b; o.a = v->a;
+        o.r = v->r; o.g = v->g; o.b = v->b; o.a = v->a; o.f = v->f;
+        memset(o.pad, 0, sizeof o.pad);
         o.s = v->s; o.t = v->t;
         hash(&o, sizeof o);
     }

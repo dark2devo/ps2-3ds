@@ -510,6 +510,84 @@ the GS stage is the front end, for ~120 000 PATH1 qwords (~38 000
 vertices) and 30-100 000 PATH3 qwords a frame on these screens (the duel
 arena: ~46 000 and 80-108 000).
 
+## Batches on the 3D screens
+
+`gshw_replay DUMP --from N` (new) counts, per field from field N on, the
+batches gs_hw.c opens and the GPU draws gs_pica.c would issue (consecutive
+batches with equal state bytes share one `C3D_DrawElements`), with the
+state fields that changed at each new draw. On the PC Free Battle dump
+(`freebattle_psv.txt`, 6 600 fields), per field:
+
+| screen (fields) | triangles | batches (of one triangle) | GPU draws | broken by fog F | texture | blend | tex mode |
+|---|---|---|---|---|---|---|---|
+| NOW LOADING (3340-3480) | 10 845 | 7 797 (7 268) | 1 925 | 1 858 | 76 | 13 | 34 |
+| Select Area (4220-4400) | 11 161 | 7 606 (7 022) | 838 | 784 | 59 | 12 | 24 |
+| Area 1, opponents (4400-5100) | 7 698 | 4 712 (4 312) | 53 | 7 | 46 | 14 | 18 |
+| duel arena (6100-6600) | 3 360 | 1 742 (1 490) | 43 | 0 | 39 | 12 | 16 |
+
+Sprites and A+D register-list primitives are not a factor (11 `draw()`
+calls a field); A+D writes between strips rebuild the state ~30 times a
+field but mostly to equal GPU state. The two causes:
+
+* **Fog F per triangle.** The fogged classes carry their own F in each
+  XYZF2, and F was part of the state (a combiner constant): every new F
+  closed the batch, and gs_pica.c re-set the combiner and issued a draw.
+  F is now a vertex attribute (`GSHwVertex.f`, `GSHwOutVertex.f`, a
+  ubyte4 attribute): the shader turns it into texcoord1 = (F + 0.5) / 256,
+  unit 1 samples a 256x8 L8 ramp (texel x = x, nearest), and one combiner
+  stage interpolates `c*f + fogcol*(1-f)` (`GPU_INTERPOLATE` with the fog
+  colour as constant). F is interpolated across the triangle, as the GS
+  and gs_draw.c do (before: the last vertex's F for the whole triangle,
+  in two stages). The vertex grows from 28 to 32 bytes.
+* **A batch per GIFtag.** The game sends its strips as ~6-loop PACKED
+  tags; `gs_hw_packed_stq` opened and closed a batch per tag (every
+  `be_batch` a `prep()` in gs_pica.c). The batch now stays open across
+  tags and transfers while the GPU state is the same (a state rebuild
+  that gives equal bytes keeps it; `B_s` holds the batch's state), and is
+  closed before any other back-end call (target/texture creation and
+  free, upload, download, `draw()`, present) or by `gs_hw_flush()`
+  (gs_pica_exit). A new batch reserves room for 256 triangles at least.
+
+After both, per field: Select Area 116 batches (16 of one triangle), 60
+GPU draws (was 838); the title/menu dump 45 529 batches instead of 256 715
+in 2 000 fields with the hash unchanged (the batch merge alone leaves the
+mock's hash as it was; per-vertex fog changes it, since each vertex now
+carries F and the state no longer does).
+
+**PATH3 in runs.** `gif_run` handed IMAGE data to `gs_trx_write` one
+qword at a time (90 M calls over 5 100 fields of the Free Battle dump,
+26 % of the replay); on little-endian hosts the qwords are the bytes in
+order, so a GIFtag's run goes in one call. Replay hash unchanged.
+
+Azahar (the global `cpu_clock_percentage` was 400 in these runs: vsync/s
+as measured, and divided by 4 for the 100 % clock), threads=2, `prof=1`,
+the user's save, `freebattle_psv.txt` (to 8 400 with CROSS through the
+duel intro). Before: df075ef, the same SD card and settings:
+
+| screen (vsyncs) | before, 400 % | after, 400 % | before, 100 % | after, 100 % | GS stage of main thread |
+|---|---|---|---|---|---|
+| title (1300-1500) / menu (1550-2000), title.txt | 137.8 / 159.0 | 140.0 / 159.3 | ~46 | ~46 | 25-27 % |
+| NOW LOADING (3340-3480) | 14.63 | 16.08 | 3.66 | 4.02 | 68 -> 50 % |
+| NOW LOADING (3600-4100) | 16.36 | 18.00 | 4.09 | 4.50 | 71 -> 45 % |
+| Select Area (4220-4400) | 17.54 | 18.87 | 4.39 | 4.72 | 57 -> 43 % |
+| Area 1, opponent screens (4400-5100) | 12.71 | 14.36 | 3.18 | 3.59 | 70 -> 63 % |
+| opponent's NOW LOADING (5400-5900) | 33.56 | 37.43 | 8.39 | 9.36 | 48 -> 40 % |
+| duel arena (6300-7000) | 18.89 | 21.03 | 4.72 | 5.26 | 69 -> 64 % |
+| duel dialogue (7000-8400) | 12.91 | 14.31 | 3.23 | 3.58 | 63 -> 57 % |
+
+All 15 screenshots (1400 and 1900 of title.txt; 4300-8398 of the duel
+run) are byte-identical to the previous build's: the missing ground is
+still missing, so the one-triangle batches (gone now) were not its
+cause. PC frames, `index.txt` and `--wav` byte-identical (title/menu
+2 000, campaign 3 000, serial and `--threads 2`).
+
+Where the time goes now: on the loading screens and Select Area the main
+thread idles 23-28 % and core 2 (VU1 44-52 %) 41-50 %: neither is
+saturated, the two wait for each other. On Area 1, the arena and the
+dialogue the GS stage is still 57-64 % of the main thread with core 2
+two-thirds idle: the GS front end (PATH3 texture uploads, ~80-108 000
+qwords a frame in the arena, and their decoding) is the limit there.
+
 ## Status (open bug: missing ground on the 3D screens)
 
 On Azahar the Free Battle 3D screens miss large ground geometry: the
@@ -569,3 +647,11 @@ and citro3d 25-26 %, present 1 %). Next, in order of payoff:
   the title now, 70-86 % on the 2D memory-card screen.
 * Measure on a New 3DS: Azahar models a second core as a full-speed
   parallel core and charges nothing for the GPU (see "The second core").
+
+## Where I am
+
+Batches on the 3D screens done (per-vertex fog, batches across GIFtags,
+PATH3 in runs): +7-14 % on the Free Battle screens. Next: the GS front
+end's texture path on Area 1 / the arena / the dialogue (`prof=2` there,
+the PSMT8/PSMT4 uploads `trx_row8`/`trx_row4` and the content hash),
+then VU1 on the loading screens (`YGO_VU_PROF`).

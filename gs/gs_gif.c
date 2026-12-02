@@ -323,6 +323,15 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
             break;
         }
         default: { /* IMAGE (and the disabled FLG 3): HWREG data */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            /* the qwords are the bytes in order: the whole run at once */
+            size_t k = n - i;
+            if (k > p->nloop) k = p->nloop;
+            gs_trx_write((const u8 *)&qw[i], 16 * k);
+            i += k;
+            p->nloop -= (u32)k;
+            break;
+#else
             u8 b[16];
             memcpy(b, &qw[i].lo, 8);
             memcpy(b + 8, &qw[i].hi, 8);
@@ -330,6 +339,7 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
             gs_trx_write(b, 16);
             p->nloop--;
             break;
+#endif
         }
         }
         if (p->nloop == 0) {
