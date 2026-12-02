@@ -144,6 +144,7 @@ void rt_hw_events(void)
 void rt_hw_vblank_start(void)
 {
     rt.vsync_count++;
+    rt_fs_vblank();
     rt_sound_vblank();
     rt_frame_end();
     rt_intc_raise(2);
@@ -215,6 +216,7 @@ void rt_gs_write(uint32_t addr, uint64_t v)
         int i = (off >> 4) & 15;
         if ((i == 7 || i == 9) && rt_gs_priv_read(off) != v) {
             rt.flips++;
+            rt_fs_flip(v);
             rt_trace(RT_T_GS, "flip %u: %s = %016llx (vsync %u)\n", rt.flips,
                      gs_name(off), (unsigned long long)v, rt.vsync_count);
         }

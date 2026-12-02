@@ -155,7 +155,7 @@ typedef struct Rt {
     uint32_t frame_steps;           /* calls of the game's frame step */
     uint32_t flips;                 /* DISPFB changes */
     int      frameskip;             /* Ps2rtConfig.frameskip */
-    int      vu_skip;               /* frameskip: this stretch is not shown */
+    int      vu_skip;               /* frameskip: VU1 drawing skipped now */
     uint32_t vu_skipped;            /* VU1 programs skipped so far */
 
     /* per-frame callback (the platform writes images) */
@@ -266,6 +266,9 @@ void rt_gif(int path, const uint8_t *p, uint32_t nqw);
 void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee_addr);
 void rt_gs_priv_write(uint32_t off, uint64_t v);
 void rt_gs_vsync(void);
+/* frame skip (gsvu.c): a DISPFB change (the new value), a vblank */
+void rt_fs_flip(uint64_t v);
+void rt_fs_vblank(void);
 void rt_gs_frame_stats(unsigned out[4]);
 void rt_vu1_start(uint32_t addr);
 uint64_t rt_gs_priv_read(uint32_t off);

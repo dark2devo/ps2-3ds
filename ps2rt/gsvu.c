@@ -573,6 +573,8 @@ static uint32_t gif_walk_step(GifWalk *w, const uint8_t *mem, uint32_t mask,
 static uint8_t fs_prog[2048];
 static uint32_t fs_cur;             /* the VU1 program running: its slot */
 static int fs_last_skipped;         /* EE: the last VU1 start was skipped */
+/* fields without a flip after which skipping stops */
+#define FS_STALL 8u
 
 static void fs_mark(uint32_t slot, uint8_t bits)
 {
@@ -591,15 +593,57 @@ static int fs_skippable(uint32_t addr)
            == FS_RAN;
 }
 
+/* Skipping goes by the game's own flips (a DISPFB write that changes the
+ * displayed buffer, in the EE's program order): the VU1 work between two
+ * flips -- one frame, drawn into the buffer the second flip shows -- is
+ * skipped or drawn as a whole, every second one skipped, and a picture is
+ * shown only if nothing of the frame on display was skipped. (Toggling
+ * where the platform asks, at a vblank after the flip, cut a frame whose
+ * drawing ran over into the next field in two: the NOW LOADING screen
+ * after Free Battle draws the island's 3D scene and then covers it, and
+ * the cover was skipped.) */
+static int fs_frame_skipped;        /* a VU1 start skipped since the flip */
+static int fs_shown_ok;             /* the frame on display is complete */
+static uint32_t fs_disp_fbp = ~0u;  /* DISPFB's FBP at the last flip */
+static uint32_t fs_flip_vsync;      /* the vsync of the last flip */
+static uint32_t fs_skip_vsync;      /* the vsync of the last VU1 skip */
+static uint32_t fs_seen_flips;      /* rt.flips at the last frame_shown */
+
+/* a DISPFB1/2 write that changed it (value v) */
+void rt_fs_flip(uint64_t v)
+{
+    uint32_t fbp = (uint32_t)v & 0x1ffu;
+    if (!rt.frameskip || fbp == fs_disp_fbp)
+        return;                     /* the other DISPFB of the same flip */
+    fs_disp_fbp = fbp;
+    fs_flip_vsync = rt.vsync_count;
+    fs_shown_ok = !fs_frame_skipped;
+    fs_frame_skipped = 0;
+    /* a complete frame shown: skip the next one; else draw it */
+    rt.vu_skip = fs_shown_ok;
+}
+
+/* each vblank: no flip for a while (a game drawing into the buffer on
+ * display, or one long frame): stop skipping */
+void rt_fs_vblank(void)
+{
+    if (rt.frameskip && rt.vu_skip &&
+        rt.vsync_count - fs_flip_vsync >= FS_STALL)
+        rt.vu_skip = 0;
+}
+
 int ps2rt_frame_shown(void)
 {
     if (!rt.frameskip)
         return 1;
-    /* the picture shown now was drawn in the stretch before the one that
-     * has just ended (the game draws into the buffer it shows next) */
-    int shown = rt.vu_skip;
-    rt.vu_skip = !rt.vu_skip;
-    return shown;
+    if (rt.flips != fs_seen_flips) {
+        fs_seen_flips = rt.flips;
+        return fs_shown_ok;
+    }
+    /* no flip since the last picture (the platform's every-60-fields
+     * one): the buffer on display is drawn into; only if nothing was
+     * skipped lately */
+    return rt.vsync_count - fs_skip_vsync > FS_STALL;
 }
 
 /* the length of the PATH1 packet at start, as gs_gif_kick will take it
@@ -1056,9 +1100,11 @@ static void vu_run(int unit, uint32_t addr)
         /* double buffering: the next TOPS is the other half */
         v->dbf ^= 1;
         v->tops = v->base + (v->dbf ? v->ofst : 0);
-        /* frame skip: a stretch not shown (or MSCNT after a skip) */
+        /* frame skip: a skipped frame (or MSCNT after a skip) */
         if ((rt.vu_skip || addr == ~0u) && fs_skippable(addr)) {
             fs_last_skipped = 1;
+            fs_frame_skipped = 1;
+            fs_skip_vsync = rt.vsync_count;
             rt.vu_skipped++;
             return;
         }

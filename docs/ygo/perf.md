@@ -909,12 +909,17 @@ here, as on the 3DS.
 shows every second game frame only. The game runs unchanged; between the
 pictures shown, the VU1 programs whose packets only draw are not run:
 
+* The stretches are the game's own frames: they start at a flip (a
+  DISPFB write that changes the displayed buffer, in the EE's program
+  order, `rt_fs_flip`), and every second one is skipped. The VU1 work
+  between two flips is the frame the second flip shows (the game draws
+  into the other buffer), so the drawn stretches are the shown ones.
 * The platform calls `ps2rt_frame_shown()` where it would present a new
   picture (once per game frame, or after 60 fields without flips); it
-  says whether to show it and starts the next stretch, skipped or not. The
-  picture on screen was drawn in the stretch before the one just ended
-  (the game draws into the buffer it shows next), so the stretches drawn
-  are the ones shown.
+  answers 1 only if no VU1 start was skipped in the frame on display (the
+  previous picture stays on screen otherwise). With no flip for 8 fields
+  skipping stops (`rt_fs_vblank`), and a picture without a flip is shown
+  only if nothing was skipped in the last 8 fields.
 * In a skipped stretch, a VU1 start (MSCAL/MSCALF, `ctc2 vi31`; MSCNT
   after a skipped program) is dropped on the EE side if that program has
   run to its end before and none of its XGKICK packets ever wrote SIGNAL,
@@ -934,6 +939,24 @@ display at that vsync. 9 pictures shown during the boot and loading
 fades differ (a transition between two shown pictures). With frame skip
 off, PC frames, `index.txt` and `--wav` byte-identical (serial and
 threads=2) and Azahar's screenshots unchanged.
+
+**Flicker on the NOW LOADING screen (fixed).** The first version
+toggled the stretch where the platform asked, at the vblank after the one
+with the flip and the frame step. On the loading screen after Free
+Battle's Load Data (vsync ~3320-3420) the game draws the island's 3D
+scene and then covers it with the loading picture, and that frame's VU1
+work often runs over into the next field (5 fields for one frame at
+3358-3363): the toggle fell inside it, so the 3D scene was drawn and the
+cover skipped, and the picture shown had the island (or parts of it, the
+rest stale) where NOW LOADING belongs. PC, serial: pictures at 3348 and
+3363 showed the island where the reference shows NOW LOADING. With the
+toggle at the flip: every picture shown to vsync 4700 (Select Area
+included) byte-identical to the reference's display at that vsync,
+serial and threads=2; VU1 programs skipped 313 607 (was 313 443); EE
+cycles, frame steps and flips unchanged; frame skip off: frames and
+`index.txt` byte-identical to the build before. Azahar (threads=2,
+`prof=1`, `frameskip=1`): NOW LOADING clean on the shots at 3330-3450,
+then Select Area 7.6-9.3 vsync/s, as before.
 
 Azahar, 100 % clock, threads=2, `prof=1`: Select Area **5.94 -> 8.34**
 vsync/s (main thread: EE 46 %, GS stage 28 %, idle 21 %; VU thread: VU1

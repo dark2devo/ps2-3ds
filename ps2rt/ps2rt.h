@@ -50,8 +50,9 @@ typedef struct Ps2rtConfig {
     const Ps2rtThreadOps *gs_thread;
     /* 1: draw every second picture only (docs/ygo/perf.md, "Frame skip"):
      * VU1 programs that never wrote SIGNAL, FINISH or LABEL are not run
-     * between the pictures the platform does not show
-     * (ps2rt_frame_shown); the EE sees nothing of it */
+     * in every second game frame (flip to flip), whose pictures the
+     * platform does not show (ps2rt_frame_shown); the EE sees nothing of
+     * it */
     int         frameskip;
 } Ps2rtConfig;
 
@@ -67,8 +68,8 @@ int ps2rt_run(const Ps2rtConfig *cfg);
  * which belongs to the thread that draws) */
 void ps2rt_gs_sync(void);
 /* the platform is about to show a new picture (once per game frame): 0 if
- * it should not, with frameskip on (its VU1 work was skipped); also starts
- * the next stretch, skipped or not. Always 1 with frameskip off. */
+ * it should not, with frameskip on (the frame on display had VU1 work
+ * skipped; the previous picture stays). Always 1 with frameskip off. */
 int ps2rt_frame_shown(void);
 void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len);
 
