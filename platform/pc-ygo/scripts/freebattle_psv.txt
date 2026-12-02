@@ -1,0 +1,15 @@
+# Free Battle from an imported save (tools/ygo_psv.py "PS2 Files/BASLUS-20940.PSV" <savedir>/mc0).
+# With system data on the card the title menu is Campaign / Free Battle / Versus.
+1500 0008
+1510 0
+1700 0040
+1710 0
+1760 4000
+1770 0
+# Please select MEMORY CARD slot: slot 1
+2620 4000
+2630 0
+# Load Data: file 01
+2800 4000
+2810 0
+# vsync ~4200: Free Battle "Select Area" island map, Entrance Hall selected
