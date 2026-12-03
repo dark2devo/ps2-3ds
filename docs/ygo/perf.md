@@ -1248,9 +1248,121 @@ held the game's disc reads 14-23 s), and the log is written once a
 second instead of every 100 ms, without `O_APPEND`, with a
 once-a-minute summary of its SD writes' cost.
 
+## Run 10: the GPU waits, the clock reads, the log
+
+**Hardware, run 10** (`hwlogs/run10.txt`, not committed; `threads=2`,
+`prof=1`, `gscore=2`, a2fee0a):
+
+* **One 10 s hang** at vsync 5278: a disc read of `D_AUDIO.BIN` took
+  9 597 ms and the log's 1 824-byte write at offset 491 255 took
+  9 978 ms at the same time -- the SD card itself stalled (the stall
+  watchdog: EE +0 cycles, the main thread held in the read). Otherwise
+  log writes averaged 20-25 ms, with bursts of 100-300 ms and one of
+  1 132 ms.
+* **Heavy 3D screens**: the GS thread is never idle. `gst`: gpuwait
+  20-40 %, "other" up to 40 % (mostly wall time while the VU thread, above
+  it on core 2, runs: 40-55 % of the core), tex 8-25 % (content
+  compares), upload 8-20 %, vertex 8-15 %. citro3d's drawing time was
+  43-65 ms a frame in Area 1, ~100 draws a frame.
+* **Area 1 pan** (MARK 1, ~22 vsync/s): "gif" alone 33-45 %, upload 0,
+  with ~127 000 part switches a second (94-97 000 elsewhere).
+
+**The GPU waits** (`3ds.md`, "Frames in pieces"). citro3d keeps a
+frame's command lists until `C3D_FrameEnd`, so the GPU started on a
+frame only when the GS thread had built all of it, and the next
+`C3D_FrameBegin` waited for all of its GPU time. Now every 12 draws or
+6 144 vertices (and before the present, where the white-triangle fix
+already split the frame) the commands so far go out with
+`C3D_FrameSplit(GX_CMDLIST_FLUSH)` and citro3d's GX queue (the first
+member of `__C3D_Context`, checked at init) is run: the GPU draws while
+the CPU builds the rest, and the next frame begin waits for the last
+piece only. Safe because within a frame the vertex arena is
+append-only and the command buffer is not reused (`GPUCMD_Split`
+continues after the last list) until that wait; textures are still
+freed after it. The arena is flushed out of the data cache by hand
+(only what was written) and `C3D_FrameEnd` no longer flushes all of
+linear memory (`GX_CMDLIST_FLUSH`). The `gpu time` line's draw time is
+now the GX queue's busy time per frame (citro3d's counts from the frame
+end only) and it counts the `kicks`. Expected: the gpuwait part drops
+to the GPU's last piece when the CPU is the slower side; where the GPU
+is (the stretch before MARK 1: 43-45 ms GPU, 28 ms CPU a frame, gpuwait
+42 %) a frame takes about the GPU's time instead of the sum.
+
+**Why the GPU takes 43-65 ms** (`gshw_replay --render-stats` now counts
+the GPU's work in the PICA model). Select Area, per field at the
+model's 512x448: ~19 800 triangles (4 400 under a pixel), 1.82 M pixels
+covered (overdraw ~8), 1.41 M past the depth test, 0.73 M textured,
+0.31 M blended; the textured triangles cover 1.2 M pixels and 7.8 M
+texels: 6.5 texels a pixel, ~19 at the 3DS's 320x240 (0.335 of the
+pixels). With no mipmaps nearly every pixel reads its texels from
+another part of a 256x256 RGBA8 texture in FCRAM -- the likeliest cause.
+The game's textures of 32x32 and up now get mipmap levels down to 8x8
+(the rounded mean of four, made on the CPU when the texture is made;
+nearest level), while more than 6 MB of linear memory stays free;
+`mip=0` turns them off (`3ds.md`, "Mipmaps"). A third more linear memory
+per texture; the `gpu time` line counts the textures made with them.
+Also cheap: untextured draws run with texture unit 0 unbound (it
+fetched texels for nothing). Not the cause: render targets are the
+picture area's 320x240 in 512x256, the only per-frame clear is the top
+screen's colour, readbacks were 0 %. Unit 1 (the fog ramp, 2 KB) stays
+bound: citro3d's `C3D_TexBind` reads the texture of units 1 and 2, so
+it cannot be unbound with NULL.
+
+**The clock reads.** With a profiling clock every part switch reads it
+(`svcGetSystemTick`, a system call on the 3DS). On the PC replay the
+switches are almost all GIF to VERTEX and back, two for each PACKED
+strip (~23 000 strips a field in Select Area, ~6 vertices each), and
+the clock reads were most of the "gif" part there too (x86, `--cats`):
+
+| part (ms a field) | Select Area (3700-4300) before | after | Area 1 (4400-5100) before | after |
+|---|---|---|---|---|
+| switches a field | 8 095 | 1 177 | 5 408 | 851 |
+| gif | 0.180 | 0.079 | 0.110 | 0.040 |
+| vertex | 0.300 | 0.267 | 0.206 | 0.241 |
+
+`gif_run` now stays in VERTEX across consecutive batched strips (the
+GIFtags between two strips count as VERTEX), and entering the part
+already on reads no clock. On the 3DS `prof=1` measures once what a
+clock read costs (`gst: a clock read (svcGetSystemTick) takes N ns`)
+and the `gst` line ends with `clock ~N`, the switches' estimated share
+of the wall time. Run 10's MARK 1 "gif" of 33-45 % is therefore
+probably mostly clock reads; the next run says how much.
+
+**GIF decode** (exact): a GIFtag unpacks only the registers its loop
+reads (3 for a strip, not 16), and PRE writes PRIM directly instead of
+through `gs_write_reg`'s dispatch. On the PC the rest of the GIF work
+(tags, A+D writes, the per-register path for sprites and lines) is
+small next to the strips themselves (gprof over the whole dump: the
+GIF loop with its tags ~1-2 % of the replay, `gs_write_reg` and the
+per-register vertex path well under 0.1 %). Replay without
+`--cats`, best of 3, interleaved: Select Area window 0.95-1.02 -> 0.88-0.92
+ms a field. Hash unchanged (`56364da7abb6ad1b` to field 5100,
+`0fd1575929f96871` to 4300), `--render` 4370-4420 and `--check-batch`
+identical; PC runner frames and `index.txt` to vsync 4300 byte-identical
+(serial and `--threads 2`).
+
+**The log** (`3ds.md`): the file is now made 4 MB long ahead of the
+text (written with newlines when the log opens, 4 MB more when the text
+reaches the end), so no log write grows the file into a new cluster;
+the writer writes every 5 s (or at 64 KB) instead of every second; a
+clean exit, a fatal error or `svcBreak` cut the file at the text's end,
+a crash leaves blank lines after it (at most 5 s of text lost).
+
+**Next run** (same config): the `gst` line's `clock ~N` and gif part;
+gpuwait and the `gpu time` line (busy ms a frame, kicks, mipmapped
+textures) against run 10's 43-65 ms; the `gspica` start line and
+`linear free` for the mipmaps' memory; any `no ...x... texture` line.
+If the GPU time does not drop with mipmaps, `mip=0` gives the
+comparison.
+
 ## Where I am
 
-**Latest:** run 9 on hardware: the GS thread is now the limit (85-96 %
+**Latest:** run 10 on hardware ("Run 10: the GPU waits, the clock
+reads, the log"): frames now go to the GPU in pieces while the GS thread
+builds the rest, the game's textures get mipmaps (the GPU's 43-65 ms a
+frame: ~19 texels a pixel), the profiling clock is read ~7x less often,
+the log file is reserved ahead and written every 5 s. Before that: run 9
+on hardware: the GS thread is now the limit (85-96 %
 busy on the heavy screens); `prof=1`'s new `gst` line splits its time by
 part for the next run ("Run 9: the GS thread is the limit"); the column
 uploads are cheaper (PC replay Area 1 -23 %, on the ARM11 less); the tap

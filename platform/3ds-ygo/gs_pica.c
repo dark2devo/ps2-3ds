@@ -114,7 +114,7 @@ static gxCmdQueue_s *s_q;
 static void (*s_q_done)(gxCmdQueue_s *);  /* citro3d's own callback */
 /* the GPU's busy time: from the moment work is given to an idle queue
  * to the moment the queue has done everything (GSP's event thread) */
-static volatile u64 s_busy_t0, s_busy_ticks;
+static u64 s_busy_t0, s_busy_ticks;     /* 64-bit atomics (LDREXD/STREXD) */
 static u64 s_busy_seen;
 /* what has been flushed out of the CPU's data cache since the frame
  * began: vertices in the current segment, indices; draws and vertices
@@ -176,7 +176,7 @@ static void frame_begin(void)
     if (s_q) {
         /* the GPU has done everything given to it so far: its busy time
          * since the last frame begin is the last frame's */
-        u64 b = s_busy_ticks, d = b - s_busy_seen;
+        u64 b = __atomic_load_n(&s_busy_ticks, __ATOMIC_ACQUIRE), d = b - s_busy_seen;
         s_busy_seen = b;
         if (d) {
             u32 us = (u32)(d * 1000000u / SYSCLOCK_ARM11);
@@ -211,10 +211,10 @@ static void frame_begin(void)
  * busy stretch */
 static void q_done(gxCmdQueue_s *q)
 {
-    u64 t0 = s_busy_t0;
+    u64 t0 = __atomic_load_n(&s_busy_t0, __ATOMIC_ACQUIRE);
     if (t0) {
-        s_busy_ticks += svcGetSystemTick() - t0;
-        s_busy_t0 = 0;
+        __atomic_fetch_add(&s_busy_ticks, svcGetSystemTick() - t0, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_busy_t0, 0, __ATOMIC_RELEASE);
     }
     if (s_q_done)
         s_q_done(q);
@@ -224,8 +224,8 @@ static void q_done(gxCmdQueue_s *q)
  * queue holds what was added since the frame began, or is running) */
 static void busy_mark(void)
 {
-    if (s_q && !s_busy_t0)
-        s_busy_t0 = svcGetSystemTick();
+    if (s_q && !__atomic_load_n(&s_busy_t0, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&s_busy_t0, svcGetSystemTick(), __ATOMIC_RELEASE);
 }
 
 /* the vertices and indices written since the last time out of the CPU's
