@@ -163,6 +163,7 @@ static const float kx = 2.0f * 0.8f / 512, ky = 2.0f * 1.0f / 512,
  * field. --clip: the triangles go through the 3DS back end's clipping to
  * the target (gs_pica_clip) first, as gs_pica.c does. */
 static int scan, cur_field, do_clip;
+static int render_mip;           /* --render-mip: draws gs_pica_mip_draw takes as 3D tinted red */
 static const char *render_dir;   /* --render DIR */
 static int render_from;
 static float scan_lim = 1024.0f;
@@ -189,6 +190,61 @@ static void scan_tri(const GSHwState *s, const PV *p)
         printf("\n");
     }
 }
+/* --mip-stats N: every N fields, the triangles and their area (GS pixels)
+ * by the draw's features: textured, FST (UV), z test or write, w the same
+ * at every vertex, sprite, texture 32x32 or more; and what
+ * gs_pica_mip_draw (the 3DS back end's choice) makes of them */
+static int mip_every, mip_fst, mip_sprite;
+#define MIPK 64
+static double mip_tris[MIPK], mip_area[MIPK], mip3d_area, mip_tex_area;
+static void mip_note(const GSHwState *s, const PV *v, uint32_t base, const uint16_t *idx, int ni)
+{
+    int i, wconst = 1, zon = s->depth && (s->ztest != GSHW_ALWAYS || s->zwrite);
+    double area = 0.0;
+    float w0 = ni ? v[idx[0] - base].w : 1.0f;
+    for (i = 0; i < ni; i++)
+        if (v[idx[i] - base].w != w0) wconst = 0;
+    for (i = 0; i + 2 < ni; i += 3) {
+        const PV *a = &v[idx[i] - base], *b = &v[idx[i + 1] - base], *c = &v[idx[i + 2] - base];
+        double ax = (a->x / a->w - bx) / kx, ay = (a->y / a->w - by) / ky;
+        double bxx = (b->x / b->w - bx) / kx, byy = (b->y / b->w - by) / ky;
+        double cx = (c->x / c->w - bx) / kx, cy = (c->y / c->w - by) / ky;
+        area += fabs((bxx - ax) * (cy - ay) - (cx - ax) * (byy - ay)) * 0.5;
+    }
+    int big = s->tme && s->tex_w >= 32 && s->tex_h >= 32;
+    int k = s->tme | mip_fst << 1 | zon << 2 | wconst << 3 | mip_sprite << 4 | big << 5;
+    mip_tris[k] += ni / 3;
+    mip_area[k] += area;
+    if (s->tme) {
+        mip_tex_area += area;
+        if (gs_pica_mip_draw(s, (const GSHwOutVertex *)v, base, idx, ni)) mip3d_area += area;
+    }
+}
+static void mip_field(int f)
+{
+    int k;
+    if (!mip_every || f % mip_every) return;
+    printf("mip fields %d-%d: textured area %.0f px a field, %.1f %% of it drawn as 3D "
+           "(mipmaps); by features (tex fst z wconst sprite big: triangles, area a field):\n",
+           f - mip_every + 1, f, mip_tex_area / mip_every,
+           mip_tex_area ? 100.0 * mip3d_area / mip_tex_area : 0.0);
+    for (k = 0; k < MIPK; k++)
+        if (mip_tris[k])
+            printf("  %d %d %d %d %d %d: %8.0f %10.0f\n", k & 1, k >> 1 & 1, k >> 2 & 1,
+                   k >> 3 & 1, k >> 4 & 1, k >> 5 & 1, mip_tris[k] / mip_every,
+                   mip_area[k] / mip_every);
+    memset(mip_tris, 0, sizeof mip_tris);
+    memset(mip_area, 0, sizeof mip_area);
+    mip3d_area = mip_tex_area = 0.0;
+}
+/* the draw's FST and sprite-ness, from the PRIM in effect */
+static void mip_prim(void)
+{
+    uint64_t attr = (gs.prmodecont & 1) ? gs.prim : gs.prmode;
+    mip_fst = (int)(attr >> 8) & 1;
+    mip_sprite = (gs.prim & 7) == 6;
+}
+
 /* the triangles idx[0..ni) of v (index k: v[k - base]): clipped with
  * --clip, then hashed (and scanned) vertex by vertex */
 static uint16_t clip_tmp[3 * 65536];
@@ -200,8 +256,13 @@ static void out_tris(const GSHwState *s, PV *v, uint32_t base, int nv, int max_v
         ni = gs_pica_clip((GSHwOutVertex *)v, base, &nv, max_v, idx, ni, max_i, clip_tmp,
                           &clip_st);
     ps_prim = (int)(gs.prim & 0x7ff);
-    if (render_dir)
+    if (mip_every)
+        mip_note(s, v, base, idx, ni);
+    if (render_dir) {
+        if (render_mip)
+            ps_tint = gs_pica_mip_draw(s, (const GSHwOutVertex *)v, base, idx, ni);
         ps_tris(s, (const GSHwOutVertex *)v, base, idx, ni);
+    }
     for (i = 0; i < ni; i++) {
         PV o = v[idx[i] - base];
         memset(o.pad, 0, sizeof o.pad);
@@ -234,6 +295,7 @@ static void m_draw(const GSHwState *s, const GSHwVertex *v, int n)
     uint16_t ix[64];
     int i;
     int pc = gs_cat_enter(GS_CAT_VERTEX);   /* as gs_pica.c's draw() */
+    if (mip_every) mip_prim();
     m_state(s);
     ndraws++;
     draw_calls[n / 3 < 7 ? n / 3 : 7]++;
@@ -336,6 +398,7 @@ static GSHwOutVertex *m_batch(const GSHwState *s, int nv, int ni, uint16_t **idx
 {
     if (nv > 65536 - 7 || ni > 3 * 65536) return NULL;
     bs = s;
+    if (mip_every) mip_prim();
     if (check_batch) {   /* poisoned: a vertex the front end does not write shows */
         int k;
         for (k = 0; k < nv; k++) bv[k].x = bv[k].w = NAN;
@@ -411,6 +474,96 @@ static void reset_counts(void)
 }
 
 static int want_cats;   /* --cats: the time by part (gs_cat_*, gs.h) */
+static void mip_field(int f);
+
+/* one record into the GS; *f counts the fields */
+static void exec_rec(const Rec *r, int *f)
+{
+    switch (r->type) {
+    case GSDUMP_PRIV: gs_write_priv(r->reg, r->v); break;
+    case GSDUMP_REG: gs_write_reg((int)r->reg, r->v); break;
+    case GSDUMP_GIF: gs_gif_transfer(r->path ? r->path : 3, r->q, r->n); break;
+    case GSDUMP_VRAM: memcpy(gs_vram(), r->q, GS_VRAM_SIZE); break;
+    case GSDUMP_VSYNC:
+        gs_hw_present();
+        gs_vsync();
+        ++*f;
+        cur_field = *f;
+        ps_stats_field();
+        mip_field(*f);
+        ps_field = *f + 1;
+        ps_big_log = 0;
+        if (*f == from_field) reset_counts();
+        break;
+    }
+}
+
+/* the next record of the dump into o (its buffer reused), consecutive GIF
+ * records of one path as one transfer (the PC runner dumps an XGKICK
+ * packet a qword per record; on the 3DS gs_gif_kick takes it whole).
+ * *held: a record read past the one returned, kept for the next call.
+ * 1: a record; 0: the end. */
+static gsdump_rec held_r;
+static uint8_t *held_buf;
+static size_t held_cap;
+static int held;
+static int read_rec(FILE *fp, Rec *o)
+{
+    size_t k;
+    int have = 0;
+    for (;;) {
+        if (!held) {
+            if (gsdump_read(fp, &held_r, &held_buf, &held_cap) != 1) return have;
+            held = 1;
+        }
+        const gsdump_rec *r = &held_r;
+        const uint8_t *buf = held_buf;
+        if (have) {
+            /* only a GIF record of the same path joins the one in o */
+            if (o->type != GSDUMP_GIF || r->type != GSDUMP_GIF || r->path != o->path) return 1;
+        } else {
+            o->type = r->type;
+            o->path = r->path;
+            o->n = 0;
+        }
+        held = 0;
+        switch (r->type) {
+        case GSDUMP_PRIV: case GSDUMP_REG:
+            if (r->len < 16) continue;
+            o->reg = gsdump_get32(buf);
+            o->v = gsdump_get64(buf + 8);
+            return 1;
+        case GSDUMP_GIF: {
+            size_t n = r->len / 16;
+            if (o->n + n + 1 > o->cap) {
+                o->cap = (o->n + n + 1) * 2;
+                o->q = (gs_u128 *)realloc(o->q, o->cap * sizeof *o->q);
+                if (!o->q) exit(1);
+            }
+            for (k = 0; k < n; k++) {
+                o->q[o->n + k].lo = gsdump_get64(buf + k * 16);
+                o->q[o->n + k].hi = gsdump_get64(buf + k * 16 + 8);
+            }
+            o->n += n;
+            have = 1;
+            continue;
+        }
+        case GSDUMP_VRAM:
+            if (r->len != GS_VRAM_SIZE) continue;
+            if (o->cap * sizeof *o->q < GS_VRAM_SIZE) {
+                o->cap = GS_VRAM_SIZE / sizeof *o->q;
+                o->q = (gs_u128 *)realloc(o->q, GS_VRAM_SIZE);
+                if (!o->q) exit(1);
+            }
+            memcpy(o->q, buf, GS_VRAM_SIZE);
+            return 1;
+        case GSDUMP_VSYNC: return 1;
+        default: continue;
+        }
+    }
+}
+
+static FILE *stream_fp;   /* --stream: the dump read as it is replayed */
 static int replay(int fields)
 {
     size_t i;
@@ -431,25 +584,16 @@ static int replay(int fields)
     scan_n = 0;
     gpu_ok = 0;
     ps_field = 1;
-    for (i = 0; i < nrec && f < fields; i++) {
-        const Rec *r = &recs[i];
-        switch (r->type) {
-        case GSDUMP_PRIV: gs_write_priv(r->reg, r->v); break;
-        case GSDUMP_REG: gs_write_reg((int)r->reg, r->v); break;
-        case GSDUMP_GIF: gs_gif_transfer(r->path ? r->path : 3, r->q, r->n); break;
-        case GSDUMP_VRAM: memcpy(gs_vram(), r->q, GS_VRAM_SIZE); break;
-        case GSDUMP_VSYNC:
-            gs_hw_present();
-            gs_vsync();
-            f++;
-            cur_field = f;
-            ps_stats_field();
-            ps_field = f + 1;
-            ps_big_log = 0;
-            if (f == from_field) reset_counts();
-            break;
-        }
+    if (stream_fp) {
+        Rec r;
+        memset(&r, 0, sizeof r);
+        while (f < fields && read_rec(stream_fp, &r))
+            exec_rec(&r, &f);
+        free(r.q);
+        return f;
     }
+    for (i = 0; i < nrec && f < fields; i++)
+        exec_rec(&recs[i], &f);
     return f;
 }
 
@@ -545,21 +689,31 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--render-from") && i + 1 < argc) render_from = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--render-draw-from") && i + 1 < argc) ps_draw_from = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--render-stats")) ps_stats = 1;
+        else if (!strcmp(argv[i], "--render-mip")) render_mip = 1;
         else if (!strcmp(argv[i], "--check-batch")) check_batch = 1;
         else if (!strcmp(argv[i], "--present-info")) present_info = 1;
         else if (!strcmp(argv[i], "--big") && i + 1 < argc) ps_big_frac = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--cats")) want_cats = 1;
+        else if (!strcmp(argv[i], "--stream")) stream_fp = stdin;   /* opened below */
+        else if (!strcmp(argv[i], "--mip-stats") && i + 1 < argc) mip_every = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-batch")) mock.batch = NULL, mock.batch_done = NULL;
         else if (!in) in = argv[i];
         else in = NULL, i = argc;
     }
     if (!in) {
-        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content] [--pica TEXMAX] [--from N] [--clip] [--scan N] [--scan-lim PX] [--check-batch] [--render DIR [--render-from N] [--render-draw-from N] [--big FRAC] [--render-stats] [--present-info]]\n");
+        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content] [--pica TEXMAX] [--from N] [--clip] [--scan N] [--scan-lim PX] [--check-batch] [--render DIR [--render-from N] [--render-draw-from N] [--big FRAC] [--render-stats] [--render-mip] [--present-info]] [--stream] [--mip-stats N]\n");
         return 2;
     }
     fp = fopen(in, "rb");
     if (!fp || gsdump_check_header(fp)) { fprintf(stderr, "%s: not a GS dump\n", in); return 1; }
-    while (gsdump_read(fp, &r, &buf, &cap) == 1) {
+    if (stream_fp) {
+        /* --stream: read while replaying (once): a dump larger than memory */
+        stream_fp = fp;
+        repeat = 1;
+        if (want_tags) fprintf(stderr, "--tags: not with --stream\n");
+        want_tags = 0;
+    }
+    while (!stream_fp && gsdump_read(fp, &r, &buf, &cap) == 1) {
         Rec *o;
         /* nothing past the fields replayed is loaded */
         if (r.type == GSDUMP_VSYNC && ++nvs > fields) break;
@@ -617,7 +771,7 @@ int main(int argc, char **argv)
         }
         nrec++;
     }
-    fclose(fp);
+    if (!stream_fp) fclose(fp);
     free(buf);
     if (want_tags) tag_stats();
     if (scan || render_dir) repeat = 1;

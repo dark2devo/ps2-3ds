@@ -25,6 +25,7 @@ typedef struct GSPicaStats {
     uint64_t splits;       /* frames ended early: arena or command buffer full */
     uint64_t kicks;        /* pieces of frames given to the GPU before their end */
     uint64_t mip_texs;     /* textures made with mipmap levels */
+    uint64_t mip_draws_2d, mip_draws_3d;  /* draws with one: level 0 only (2D), all levels (3D) */
     uint64_t cb_ticks[GSPICA_NCB], cb_calls[GSPICA_NCB];
     /* per-frame timers, in microseconds, summed over frames: the GPU's
      * busy time (its GX queue not empty; citro3d's C3D_GetDrawingTime if

@@ -80,7 +80,10 @@ typedef struct PTarget {
     float sx, sy;
     PDepth *depth;
 } PTarget;
-typedef struct PTex { C3D_Tex tex; } PTex;
+/* levels: the mipmap levels made below level 0 (0: none). tex.maxLevel
+ * (the PICA's LOD range) is set per draw: levels for a 3D draw, 0 (level
+ * 0 only, as on the GS) for a 2D one (flush, gs_pica_mip_draw) */
+typedef struct PTex { C3D_Tex tex; u8 levels; } PTex;
 
 static DVLB_s *s_dvlb;
 static shaderProgram_s s_prog;
@@ -127,6 +130,7 @@ static u32 s_combiner_key[8];
 static C3D_Tex s_fogramp;              /* 256x8 L8: texel x = x (F/255) */
 static int s_combiner_ok;
 static u64 s_mip_texs;                 /* textures made with mipmaps */
+static u64 s_mip_draws[2];             /* draws with them: level 0 only, all levels */
 
 /* ---- tiling ---- */
 
@@ -156,6 +160,7 @@ static inline u32 to_pica(u32 v) { return __builtin_bswap32(v); }
 static void free_deferred(void)
 {
     for (int i = 0; i < s_nfree; i++) {
+        s_free[i]->tex.maxLevel = s_free[i]->levels;
         C3D_TexDelete(&s_free[i]->tex);
         free(s_free[i]);
     }
@@ -263,6 +268,19 @@ static void flush(void)
 {
     if (s_iused > s_ifirst) {
         int pc = gs_cat_enter(GS_CAT_DRAW);
+        /* a mipmapped texture: its smaller levels for a 3D draw only;
+         * 2D drawing (menus, text, cards, pictures) samples level 0 as
+         * before mipmaps */
+        PTex *x = s_app_ok && s_app.tme ? s_app.tex : NULL;
+        if (x && x->levels) {
+            u8 lv = gs_pica_mip_draw(&s_app, s_vbase, 0, s_idx + s_ifirst, s_iused - s_ifirst)
+                        ? x->levels : 0;
+            if (x->tex.maxLevel != lv) {
+                x->tex.maxLevel = lv;
+                C3D_TexBind(0, &x->tex);   /* the unit's registers again */
+            }
+            s_mip_draws[lv != 0]++;
+        }
         C3D_DrawElements(GPU_TRIANGLES, s_iused - s_ifirst, C3D_UNSIGNED_SHORT, s_idx + s_ifirst);
         s_draws++;
         s_kick_draws++;
@@ -811,8 +829,11 @@ static void *tex_create(const uint32_t *rgba, int w, int h, int cap, int mip)
     if (x->tex.maxLevel > 0) {
         mip_fill(&x->tex);
         C3D_Tex2DGetImagePtr(&x->tex, -1, &size);
-        /* the nearest level (no blend between two levels) */
+        /* the nearest level (no blend between two levels), no LOD bias;
+         * level 0 only until a 3D draw uses it (flush) */
         C3D_TexSetFilterMipmap(&x->tex, GPU_NEAREST);
+        x->levels = (u8)x->tex.maxLevel;
+        x->tex.maxLevel = 0;
     }
     GSPGPU_FlushDataCache(x->tex.data, size);
     return x;
@@ -1171,6 +1192,8 @@ void gs_pica_stats(GSPicaStats *s)
     s->splits = s_splits;
     s->kicks = s_kicks;
     s->mip_texs = s_mip_texs;
+    s->mip_draws_2d = s_mip_draws[0];
+    s->mip_draws_3d = s_mip_draws[1];
     s->gpu_draw_us = s_gpu_draw_us;
     s->gpu_cpu_us = s_gpu_cpu_us;
     s->gpu_timed = s_gpu_timed;

@@ -290,3 +290,17 @@ int gs_pica_clip(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *
     gs_cat_leave(pc);
     return r;
 }
+
+int gs_pica_mip_draw(const GSHwState *s, const GSHwOutVertex *v, uint32_t base,
+                     const uint16_t *idx, int ni)
+{
+    int i;
+    float w0;
+    if (!s->tme || ni <= 0)
+        return 0;
+    w0 = v[idx[0] - base].w;
+    for (i = 1; i < ni; i++)
+        if (v[idx[i] - base].w != w0)
+            return 1;
+    return 0;
+}

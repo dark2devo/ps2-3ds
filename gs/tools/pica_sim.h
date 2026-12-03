@@ -36,6 +36,7 @@ static float ps_big_frac = 0.25f;   /* --big: what counts as a big triangle */
 static int ps_draw_from;            /* fields before this are not rasterised */
 /* per field: the extremes of what reaches the GPU (--render-stats) */
 static int ps_stats;
+static int ps_tint;                 /* --render-mip: this draw samples mipmaps (tinted red) */
 static float ps_wmin, ps_wmax, ps_wratio, ps_stmax;
 /* and the GPU's work: triangles, those under a pixel, pixels inside them
  * (scissored), past the depth test, textured, blended; textured
@@ -269,6 +270,11 @@ static void ps_tri(const GSHwState *s, const GSHwOutVertex *v0, const GSHwOutVer
             if (s->src_scale) {
                 float x = s->src_scale == 2 ? ps_dbl(s->bfix) / 255.0f : c[3] / 255.0f;
                 for (k = 0; k < 3; k++) c[k] = fminf(255, c[k] + c[k] * x);
+            }
+            if (ps_tint && s->tme) {
+                c[0] = 128.0f + c[0] * 0.5f;
+                c[1] *= 0.5f;
+                c[2] *= 0.5f;
             }
             a = c[3];
             if (s->atest != GSHW_ALWAYS && !ps_test(s->atest, (float)ps_clamp(a),

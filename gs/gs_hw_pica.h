@@ -46,6 +46,16 @@ typedef struct GSPicaClipStats {
 int gs_pica_clip(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *idx, int ni,
                  int max_i, uint16_t *tmp, GSPicaClipStats *st);
 
+/* Whether a textured draw may sample a mipmapped texture's smaller levels
+ * (1) or must sample level 0 only, as the GS does (0). The triangles
+ * idx[0..ni) of v (index k is v[k - base], as the GPU gets them) are a
+ * 3D draw when their w (1/Q) is not the same at every vertex: a
+ * perspective projection. Screen-space drawing -- the menus, text,
+ * cards, sprites, the 2D pictures, UV (FST=1) or a constant Q -- has
+ * one w, and would only lose sharpness with mipmaps. */
+int gs_pica_mip_draw(const GSHwState *s, const GSHwOutVertex *v, uint32_t base,
+                     const uint16_t *idx, int ni);
+
 #ifdef __cplusplus
 }
 #endif
