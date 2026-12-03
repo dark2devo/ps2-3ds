@@ -35,7 +35,10 @@
  * what they send the GS -- the GIF, the GS front end, every citro3d call
  * and the present -- goes through a second queue to the GS stage, a third
  * thread ("gscore=2", the default: core 2 below the VU thread's priority;
- * "gscore=1": core 1, the system core, at up to 80 % of its time).
+ * "gscore=1": core 1, the system core, at up to 80 % of its time,
+ * "core1limit=N" for another share, up to 89). "vucore=1" puts the VU
+ * thread on core 1 instead (89 % of it asked for, 80 % if refused) and
+ * leaves core 2 to the GS thread.
  * "gsthread=0" runs the GS stage on the main thread while the EE waits,
  * as before. "threads=1" (or the software GS) keeps everything on the
  * main thread, in order.
@@ -115,6 +118,33 @@ static void *s_gs_arg;
 
 static void set_fpscr(void);
 
+/* core 1 (the system core) for an application thread: its share of the
+ * core is APT_SetAppCpuTimeLimit's percentage. s_core1_want (config
+ * "core1limit=N"; 0: 89 with vucore=1, else 80) is asked for first, 80
+ * if that is refused; set once, the value granted is logged */
+static int s_core1_want, s_core1_set;
+
+static void core1_limit(void)
+{
+    if (s_core1_set)
+        return;
+    s_core1_set = 1;
+    u32 want = (u32)s_core1_want;
+    Result r = APT_SetAppCpuTimeLimit(want);
+    if (R_FAILED(r) && want != 80) {
+        printf("core 1: APT_SetAppCpuTimeLimit(%lu) refused (0x%08lx), asking for 80\n",
+               (unsigned long)want, (unsigned long)r);
+        want = 80;
+        r = APT_SetAppCpuTimeLimit(want);
+    }
+    u32 got = 0;
+    if (R_FAILED(APT_GetAppCpuTimeLimit(&got)))
+        got = R_SUCCEEDED(r) ? want : 0;
+    printf("core 1: APT_SetAppCpuTimeLimit(%lu) %s (0x%08lx), limit now %lu %%\n",
+           (unsigned long)want, R_SUCCEEDED(r) ? "accepted" : "refused", (unsigned long)r,
+           (unsigned long)got);
+}
+
 static void gs_entry(void *unused)
 {
     (void)unused;
@@ -122,16 +152,20 @@ static void gs_entry(void *unused)
     s_gs_fn(s_gs_arg);
 }
 
+/* the VU thread's core ("vucore=1": core 1 first, then 2; default 2,
+ * then 1) */
+static int s_vu_want = 2;
+
 static int th_start(void (*fn)(void *arg), void *arg)
 {
-    static const int cores[] = { 2, 1 };
+    int cores[2] = { s_vu_want, s_vu_want == 1 ? 2 : 1 };
     s32 prio = 0x30;
     s_gs_fn = fn;
     s_gs_arg = arg;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     for (size_t i = 0; i < sizeof cores / sizeof cores[0]; i++) {
         if (cores[i] == 1)
-            APT_SetAppCpuTimeLimit(80);
+            core1_limit();
         s_gs_th = threadCreate(gs_entry, NULL, 512 * 1024, prio, cores[i],
                                false);
         if (s_gs_th) {
@@ -172,8 +206,9 @@ static void ev_wait(void *e)
 
 /* the GS stage's thread ("gsthread=1", the default with threads=2): on
  * core s_gss_want (2: below the VU thread's priority, so VU1 -- which the
- * EE waits for -- keeps the core whenever it has work; 1: the system core,
- * APT_SetAppCpuTimeLimit(80)), the other one if refused */
+ * EE waits for -- keeps the core whenever it has work; alone there with
+ * vucore=1; 1: the system core, core1_limit()), the other one if
+ * refused */
 static Thread s_gss_th;
 static int s_gss_core = -1, s_gss_want = 2;
 static void (*s_gss_fn)(void *arg);
@@ -195,7 +230,7 @@ static int th_start_gs(void (*fn)(void *arg), void *arg)
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     for (int i = 0; i < 2; i++) {
         if (cores[i] == 1)
-            APT_SetAppCpuTimeLimit(80);
+            core1_limit();
         /* a lower priority (higher number) than the VU thread's */
         s_gss_th = threadCreate(gss_entry, NULL, 256 * 1024, prio + 1,
                                 cores[i], false);
@@ -1023,7 +1058,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "mip=0": no mipmaps for the game's textures (gs_pica.c, tex_create);
      * "vunative=0" runs the hot VU1 modules as recompiled instead of the
      * hand-written C (docs/ygo/vu-microcode.md, "Native modules"),
-     * "vunative_from=V" switches them on at vsync V; */
+     * "vunative_from=V" switches them on at vsync V; with threads=2,
+     * "gsthread=0|1", "gscore=1|2" (the GS thread's core), "vucore=1|2"
+     * (the VU thread's core) and "core1limit=N" (the share of core 1 asked
+     * for, 5-89; default 89 with vucore=1, else 80); */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
     int res_full = 0, texmax = -1, want_mip = 1;
     FILE *cf = fopen(CONFIG_FILE, "r");
@@ -1039,6 +1077,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_gss = atoi(line + 9) != 0;
             else if (!strncmp(line, "gscore=", 7))
                 s_gss_want = atoi(line + 7) == 1 ? 1 : 2;
+            else if (!strncmp(line, "vucore=", 7))
+                s_vu_want = atoi(line + 7) == 1 ? 1 : 2;
+            else if (!strncmp(line, "core1limit=", 11))
+                s_core1_want = atoi(line + 11);
             else if (!strncmp(line, "prof=1", 6))
                 cfg.prof_detail = 1;
             else if (!strncmp(line, "prof=2", 6))
@@ -1077,8 +1119,19 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         texmax = res_full ? 0 : 256;
     else if (texmax > 0 && texmax < 8)
         texmax = 8;
+    /* core 1's share: 89 % asked for when VU1 runs there, else 80 % (as
+     * before) unless "core1limit=N" says otherwise */
+    if (s_core1_want <= 0)
+        s_core1_want = s_vu_want == 1 ? 89 : 80;
+    else if (s_core1_want < 5)
+        s_core1_want = 5;
+    else if (s_core1_want > 89)
+        s_core1_want = 89;
     if (have_cfg)
-        printf("config: gsthread %d, gscore %d\n", want_gss, s_gss_want);
+        printf("config: gsthread %d, gscore %d, vucore %d, core1limit %d (VU thread on core %d "
+               "first, GS thread on core %d first%s)\n",
+               want_gss, s_gss_want, s_vu_want, s_core1_want, s_vu_want, s_gss_want,
+               s_vu_want == s_gss_want ? ", below the VU thread" : ", alone");
     if (have_cfg)
         printf("config: %s: GS %s, threads %d, vsyncs %llu, %d shots, "
                "prof %d, frameskip %d, res %s, texmax %d, mip %d, vunative %d\n",
