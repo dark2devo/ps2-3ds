@@ -1135,7 +1135,8 @@ says which core is full.
   per vertex instead of four), and once a batch has a clipped triangle,
   the triangles after it that need none are no longer copied vertex by
   vertex.
-* The big-triangle diagnostic (`bigtri=10`, on by default) measured every
+* The big-triangle diagnostic (`bigtri=10`, on by default; since removed
+  with the tap dump) measured every
   drawn triangle with three divisions; a division-free bound
   (|det(x, y, w)| against |w0 w1 w2|) now skips those clearly under the
   limit first.
@@ -1158,9 +1159,102 @@ column no longer counts its waits for room in q2 inside an XGKICK (they
 were counted as both VU and idle, which a GS thread on core 2 that falls
 behind would have made misleading). The CIA builds. Not yet run on a 3DS.
 
+## Run 9: the GS thread is the limit; its time by part
+
+**Hardware, run 9** (`threads=2`, `prof=1`; `hwlogs/run9A` with
+`gscore=2`, `run9B` with `gscore=1`): the GS stage on its own thread
+works (no corruption, no white triangle), and is now the bottleneck.
+Select Area ~9.6 vsync/s (run 7: ~8.9): GS thread 85-95 % busy, the
+main thread waits ~45 %, the VU thread ~37 % VU + 15 % VIF, ~48 % idle.
+Area 1: 14 and 22-25 vsync/s, GS thread 70-85 %, main thread waits
+~25 %; a heavier screen at ~5.7 vsync/s has the GS thread at 96 % and the
+main thread waiting 35 %. `gscore=1` and `gscore=2` hardly differ. So
+the GS stage itself (GIF, the GS memory model's uploads, `gs_hw.c`,
+`gs_hw_pica.c`, citro3d) must get cheaper on the ARM11.
+
+**Measuring it on the 3DS.** `prof=1` now prints a `gst` line every
+second (`3ds.md`, "Testing on a real New 3DS"): the GS stage thread's
+time by part -- GIF parsing and register writes, uploads into the VRAM
+model, the strip vertex path, clipping, state builds and applies,
+textures, citro3d draws and frame submission, GPU waits, the present,
+readbacks, the rest and idle. The parts are exclusive and switched at
+coarse boundaries with one `svcGetSystemTick` each (`gs_cat_enter` /
+`gs_cat_leave`, `gs/gs.h`; the clock is set only with `prof>=1`);
+`switches` counts them (Select Area on the replay: ~7 800 a field, ~5 400
+in Area 1) so their own cost can be estimated (an SVC each, a few
+hundred cycles: ~1-2 % at these rates). `gshw_replay --cats` prints the
+same split on the PC (the mock back end's hashing counts as "other").
+
+**On the PC replay** (`gshw_replay --pica 256 --budget 24576 --clip
+--cats`, the Free Battle dump to field 5100, x86 -O2, ms a field;
+`--cats` adds ~0.1 ms of clock reads):
+
+| part | Select Area (4250-4400) before | after | Area 1 (4400-5100) before | after |
+|---|---|---|---|---|
+| upload (IMAGE into the VRAM model) | 0.28 | 0.15 | 0.69 | 0.39 |
+| vertex (strip path) | 0.29 | 0.29 | 0.22 | 0.20 |
+| gif (tags, registers) | 0.16 | 0.16 | 0.11 | 0.11 |
+| tex (lookups; content compares) | 0.11 | 0.08 | 0.13 | 0.13 |
+| clip | 0.06 | 0.06 | 0.08 | 0.08 |
+| state | 0.006 | 0.006 | 0.005 | 0.005 |
+| mock + replay loop ("other") | 0.26 | 0.25 | 0.12 | 0.12 |
+
+Without `--cats`, best of 4, two interleaved rounds: Select Area
+0.96-0.99 -> 0.86-0.90 ms a field, Area 1 1.17-1.19 -> 0.90-0.93. Hash
+unchanged (`56364da7abb6ad1b` to field 5100, `8db56e5269732a04` to
+4400).
+
+**What changed.** The column uploads (`col8_put`, `col4_put`) loaded
+and stored their words a byte at a time in C (`ld32`/`st32`); ARM GCC
+merged those into word loads and stores, x86 GCC did not (it built each
+word from bytes in registers). They are `memcpy`s of 4 bytes now (one
+load or store on both), and the column helpers (`col8_pair`, `tr4`) are
+forced inline: on the 3DS `col8_pair` was an out-of-line call, four per
+64-byte column. So the x86 gain above is mostly x86's own; on the ARM11
+only the calls go (~5-10 % of the upload part, an estimate). `gs_pica.c`
+is built at `-O3` like `gs/`. The 3DS flags were checked: ARM mode,
+`-march=armv6k -mtune=mpcore -mfloat-abi=hard` with devkitARM's default
+FPU for armv6k being VFPv2 (`.fpu vfp`, `vmla`/`vdiv.f32` in the output);
+no double-precision or soft-float helper in the vertex path; the integer
+divisions (`__aeabi_idiv`, no hardware divide on the ARM11) are per
+texture or target, not per vertex.
+
+**Tried, not kept: skipping uploads equal to the last one.** A copy of
+each host->local transfer's data per destination, and pieces equal to
+it over blocks unwritten since were not written (exact: VRAM ends up
+the same, and the texture cache would have found its entries valid in
+place). On the replay 254 of 1 145 800 bytes a field in Area 1 qualified:
+the game streams different textures through the same VRAM area within a
+frame (A, B, C to X, every frame), so the area never holds the incoming
+data. The texture cache's content hits (22.9 a field in Area 1, 1.55 MB
+compared a field) are the same pattern seen from the other side.
+
+**Next, depending on the `gst` line on hardware.** If upload and tex
+dominate on the ARM11 (on the PC they are half of Area 1): keep, per
+destination, the last few versions of the linear data with the block
+image they produced; an incoming transfer equal to version v (a
+sequential compare of the data, which must be read anyway) copies v's
+blocks in instead of swizzling, and tags its blocks with v's id, so a
+texture made from those blocks is confirmed by the tags instead of a
+1.5 MB compare -- exact, but a larger change. If vertex and clip
+dominate: the clip test in integer compares of the float bits (with the
+VFP's flush-to-zero respected), and fewer per-call costs in
+`gs_hw_packed_stq` (~1.2 loops a call). If draw (citro3d) dominates:
+fewer state calls per batch in `apply()`.
+
+**Also in this change** (`3ds.md`): the tap dump is removed (the white
+triangle is fixed and confirmed; run 9's 3.6 MB PPM write took ~40 s and
+held the game's disc reads 14-23 s), and the log is written once a
+second instead of every 100 ms, without `O_APPEND`, with a
+once-a-minute summary of its SD writes' cost.
+
 ## Where I am
 
-**Latest:** with `threads=2` the GS stage now runs on a third thread
+**Latest:** run 9 on hardware: the GS thread is now the limit (85-96 %
+busy on the heavy screens); `prof=1`'s new `gst` line splits its time by
+part for the next run ("Run 9: the GS thread is the limit"); the column
+uploads are cheaper (PC replay Area 1 -23 %, on the ARM11 less); the tap
+dump is gone. Before that: with `threads=2` the GS stage now runs on a third thread
 (core 2 below the VU thread by default, `gscore=1` for core 1,
 `gsthread=0` for the old split) and the strip vertex path and clipping
 test are cheaper ("The GS stage on a third thread; a cheaper vertex

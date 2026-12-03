@@ -95,8 +95,11 @@ $(LIB): $(GEN_STAMP) $(VU_STAMP) $(RT_OBJ) $(VU_MODE)
 
 gen-objs: $(GEN_OBJ) $(VU_OBJ)
 
-# the GS rasterizer is most of the run time (docs/ygo/3ds.md): -O3
+# the GS stage (gs/ and its PICA back end) is the GS thread's work: -O3
+# (ARM mode, -mtune=mpcore, VFPv2 hard float as everywhere: devkitARM's
+# armv6k default FPU is vfp)
 $(OUT)/gs/%.o: CFLAGS += $(GSOPT)
+$(OUT)/platform/3ds-ygo/gs_pica.o: CFLAGS += $(GSOPT)
 GSOPT ?= -O3
 
 $(OUT)/gen/%.o: $(GEN)/%.c $(ROOT)/ps2recomp/include/ee_ops.h \

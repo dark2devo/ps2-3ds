@@ -247,15 +247,23 @@ static void trx_rows_done(GSTransfer *t)
     if (t->y >= t->h) t->dir = 3;
 }
 
-/* little-endian 32-bit words (a plain load/store on little-endian hosts) */
+/* little-endian 32-bit words: one load or store (the model assumes a
+ * little-endian host; byte by byte, x86 GCC built them from bytes) */
 static inline u32 ld32(const u8 *p)
 {
-    return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
+    u32 v;
+    memcpy(&v, p, 4);
+    return v;
 }
 static inline void st32(u8 *p, u32 v)
 {
-    p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24);
+    memcpy(p, &v, 4);
 }
+#if defined(__GNUC__)
+#define GS_INLINE static inline __attribute__((always_inline))
+#else
+#define GS_INLINE static inline
+#endif
 
 /*
  * A column of a PSMT8 or PSMT4 block (4 rows: 16 pixels of a byte or 32 of
@@ -271,7 +279,7 @@ static inline void st32(u8 *p, u32 v)
  * (As gs_tab8/gs_tab4 lay them out; gs_tests checks the uploads against
  * gs_mem_write's pixel at a time.)
  */
-static void col8_pair(u8 *o, u32 a, u32 c, u32 b, u32 d)
+GS_INLINE void col8_pair(u8 *o, u32 a, u32 c, u32 b, u32 d)
 {
     u32 ac_lo = (a & 0xffffu) | (c << 16), ac_hi = (a >> 16) | (c & 0xffff0000u);
     u32 bd_lo = (b & 0xffffu) | (d << 16), bd_hi = (b >> 16) | (d & 0xffff0000u);
@@ -281,7 +289,7 @@ static void col8_pair(u8 *o, u32 a, u32 c, u32 b, u32 d)
     st32(o + 20, (ac_hi >> 8 & 0x00ff00ffu) | (bd_hi & 0xff00ff00u));
 }
 
-static void col8_put(u8 *o, const u8 *s, u32 w, u32 odd)
+GS_INLINE void col8_put(u8 *o, const u8 *s, u32 w, u32 odd)
 {
     u32 h, sw = odd ? 32 : 0;
     for (h = 0; h < 2; h++) {
@@ -294,7 +302,7 @@ static void col8_put(u8 *o, const u8 *s, u32 w, u32 odd)
 }
 
 /* T[b]: byte b of a, b, c, d */
-static void tr4(u32 a, u32 b, u32 c, u32 d, u32 t[4])
+GS_INLINE void tr4(u32 a, u32 b, u32 c, u32 d, u32 t[4])
 {
     u32 ab_lo = (a & 0x00ff00ffu) | (b & 0x00ff00ffu) << 8;
     u32 ab_hi = (a >> 8 & 0x00ff00ffu) | (b & 0xff00ff00u);
@@ -306,7 +314,7 @@ static void tr4(u32 a, u32 b, u32 c, u32 d, u32 t[4])
     t[3] = (ab_hi >> 16) | (cd_hi & 0xffff0000u);
 }
 
-static void col4_put(u8 *o, const u8 *s, u32 rb, u32 odd)
+GS_INLINE void col4_put(u8 *o, const u8 *s, u32 rb, u32 odd)
 {
     u32 h, k, sw = odd ? 32 : 0;
     for (h = 0; h < 2; h++) {
