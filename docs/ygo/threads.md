@@ -1,10 +1,11 @@
-# Yu-Gi-Oh! CMC -- the GS side on a second core
+# Yu-Gi-Oh! CMC -- the GS side on other cores
 
 VIF1 and VU1 can run on a second host thread -- core 2 of the New 3DS --
 while the main thread runs the recompiled game; what they send the GS (the
-GIF, the GS model and the platform's GS back end, citro3d on the 3DS) comes
-back to the main thread and runs there while the EE waits for the GS side,
-which it does for most of each frame. The game sees exactly what it sees in
+GIF, the GS model and the platform's GS back end, citro3d on the 3DS) --
+the **GS stage** -- runs on a third thread (by default; "The GS stage on a
+thread of its own" below), or with `gsthread=0` back on the main thread
+while the EE waits for the GS side. The game sees exactly what it sees in
 serial mode. Code: `ps2rt/gsvu.c` (the queues and the waits),
 `platform/3ds-ygo/game3ds.c` (libctru thread and LightEvents),
 `platform/pc-ygo/main.c` (pthreads, for debugging). Measurements:
@@ -14,12 +15,60 @@ serial mode. Code: `ps2rt/gsvu.c` (the queues and the waits),
 
 | host | serial (default) | threaded |
 |---|---|---|
-| 3DS | `threads=1` or nothing in `sdmc:/ygocmc_config.txt` | `threads=2` (GPU GS only; `gs=sw` stays serial) |
-| PC runner | `--threads 1` or nothing | `--threads 2` |
+| 3DS | `threads=1` or nothing in `sdmc:/ygocmc_config.txt` | `threads=2` (GPU GS only; `gs=sw` stays serial); with it `gsthread=0` (GS stage on the main thread) or `gsthread=1` (default, its own thread), `gscore=2` (default) or `gscore=1` |
+| PC runner | `--threads 1` or nothing | `--threads 2`, with `--gs-thread 0` or `1` (default) |
 
 `Ps2rtConfig.gs_thread` carries the platform's thread start/join and
 auto-reset event callbacks; NULL is serial, and the serial code path is the
-one from before (same calls, same order).
+one from before (same calls, same order). `start_gs`/`join_gs` in it and
+`Ps2rtConfig.gs_stage_thread` start the GS stage's thread.
+
+## The GS stage on a thread of its own
+
+On the 3D screens the main thread was the limit on hardware (run 7:
+Area 1 EE+runtime 61 %, GS stage 35 %; Select Area 43 % and 36 %) while
+core 2 idled 37-55 %. Splitting the GS stage at the back end (the GS
+model and the vertex work on core 2, only citro3d on the main thread)
+would have needed a queue of GPU operations, a vertex arena shared
+across frames with GPU-retire tracking, textures made without
+`linearAlloc` (libctru's linear allocator has no lock) and synchronous
+round trips for render-target creation and downloads. Nothing in
+citro3d or libctru ties it to the thread that called `C3D_Init`, though
+(its state is global, GX commands go through GSP's shared queue), so the
+whole GS stage -- citro3d included -- moves instead:
+
+* **q2's consumer is a thread** (`gs_stage_main`): it runs q2's records
+  exactly as the main thread's waits did (`q2_run`), sleeps on its own
+  event when q2 is empty (`gss_sleeping`, `ev_gs`; the VU thread's
+  `q2_publish` wakes it), and frees room for the VU thread as before.
+  A QUIT record passes through to it at the end of the run.
+* **The main thread's waits** (`ee_wait_own`) run nothing: they wait for
+  the VU thread (q1's tail), and a full wait also for q2 to be empty
+  (the GS thread signals `ev_done` when it empties q2 while the EE
+  waits). Spin 256 times, then block, as before.
+* **Where**: 3DS `gscore=2` (default) on core 2 at a priority one below
+  the VU thread's, so VU1 -- which the EE waits for at every GS
+  interrupt check -- takes the core whenever it has work and the GS
+  stage gets the rest; `gscore=1` on core 1, the system core, with
+  `APT_SetAppCpuTimeLimit(80)`. Either falls back to the other core.
+* **APT**: citro3d now runs on the GS thread, and the application must
+  not touch the GPU while it is suspended. An APT hook (registered after
+  `C3D_Init`, so it runs before citro3d's) does a full sync on suspend,
+  sleep and exit: the GS thread has done everything queued and waits for
+  work, and nothing new comes while the EE is in `aptMainLoop`. The
+  check before `aptMainLoop` stays.
+* **Platform calls** (`ps2rt_gs_call`: the present, the tap's
+  `gs_pica_mark`, screenshots) run on the GS thread, in order with the
+  GS work, as they ran in the main thread's waits. The PC runner's frame
+  PNGs and `--dump-dir` counters read the GS model after a full sync,
+  as before.
+* **FPU mode**: the GS thread sets the main thread's FPSCR (3DS) / rounding
+  mode (PC), so the GS front end's floats are the same bits.
+
+Nothing the EE sees changes: the register shadow, the waits for VU1 and
+the interrupt checks are those of `threads=2` before; only who runs q2
+moved. PC: frames and `index.txt` of the Free Battle script to vsync 5100
+byte-identical to the serial build's (`--threads 2`, GS thread on).
 
 ## The split
 
@@ -219,8 +268,18 @@ max(E1, W) + E2 instead of E1 + E2 + W.
   message twice or lost.
 * Statistics (`rt.prof_vu`, `rt.prof_gs_idle`) are written by the VU
   thread and read unlocked by the main thread's speed report: a torn or
-  stale value in a report line, nothing else. The GS stage's counters are
-  the main thread's own.
+  stale value in a report line, nothing else. With the GS thread the GS
+  stage's counters (`rt.prof_gs`, `gs_pica_stats`, `gs_hw_stats`, the
+  present's time) are that thread's, read the same way;
+  `gs_pica_stats_reset_max` from the speed report may race with it (a max
+  lost).
+* GS thread (3DS): untested on hardware so far. If citro3d or GSP turn
+  out to mind the thread (a hang or garbage at the first draw, or around
+  HOME/sleep), `gsthread=0` gives the previous split. Core 2 is shared
+  with the VU thread at a lower priority: where VU1 keeps core 2 busy
+  (Select Area: VU+VIF 62 %), the GS stage gets only the rest, and q2
+  fills until the VU thread waits for it; `gscore=1` (the system core) is
+  the alternative there.
 * `YGO_VU_REC` and `YGO_VU_PROF` (PC profiling) read `rt.vsync_count` or
   share counters across threads: use them in serial mode.
 * `rt_trace` output from both threads interleaves.

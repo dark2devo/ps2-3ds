@@ -188,6 +188,10 @@ typedef struct Rt {
     uint64_t prof_wait;
     uint64_t prof_gs_idle, prof_ee_idle;
     uint32_t gs_syncs;
+    /* the GS stage on a thread of its own (gs_stage_thread): 1, and that
+     * thread's time waiting for work; prof_gs is then its GS work */
+    int      gs_stage_thread;
+    uint64_t prof_gss_idle;
 
     /* disc and memory-card I/O (rt_io_begin/rt_io_end), with a clock and
      * clock_hz: host time, bytes and calls per kind (RT_IO_*), and one

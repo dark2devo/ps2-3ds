@@ -123,8 +123,14 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
 * **Second core** (`threads.md`): `threads=2` in the config file runs
   VIF1 and VU1 on a thread on core 2 (core 1 with
   `APT_SetAppCpuTimeLimit(80)` if core 2 is refused); the GIF, the GS front
-  end, citro3d and the present run on the main thread while the EE waits
-  for the GS side. The game sees exactly the serial results (the
+  end, citro3d and the present -- the GS stage -- run on a third thread
+  (`gsthread=1`, the default): `gscore=2` (default) puts it on core 2
+  below the VU thread's priority, `gscore=1` on core 1 (the system core,
+  `APT_SetAppCpuTimeLimit(80)`). `gsthread=0` runs the GS stage on the
+  main thread while the EE waits for the GS side, as before. With the GS
+  thread the speed line reads "main thread: EE+runtime, sound, wait
+  (asleep); VU thread (core N): VU, VIF+other, idle; GS thread (core N):
+  GS, present, other, idle". The game sees exactly the serial results (the
   screenshots are byte-identical). GPU GS only. Default: `threads=1`,
   serial, until it has been tried on hardware. The speed line then shows
   both: main thread (EE+runtime, sound, GS, present, other wait, idle) and

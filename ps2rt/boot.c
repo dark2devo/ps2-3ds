@@ -299,6 +299,8 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.clock_hz = cfg->clock ? cfg->clock_hz : 0;
     rt.prof_detail = cfg->clock && cfg->prof_detail;
     rt.gs_thread = cfg->gs_thread;
+    rt.gs_stage_thread = cfg->gs_thread && cfg->gs_thread->start_gs &&
+                         cfg->gs_stage_thread;
     rt.frameskip = cfg->frameskip;
     if (!rt.ram || !rt.spr || !rt.iop_ram) {
         rt_log("out of memory\n");

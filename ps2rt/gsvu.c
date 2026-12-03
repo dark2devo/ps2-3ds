@@ -14,8 +14,9 @@
  *
  * Threaded mode (rt.gs_thread, docs/ygo/threads.md): VIF1 and VU1 belong
  * to a second host thread (the VU thread); the GIF and the GS model (with
- * the platform's GS back end) to the "GS stage", which runs on the EE
- * thread inside its waits. The EE thread copies what it hands over (VIF1
+ * the platform's GS back end) to the "GS stage", which runs on a third
+ * thread (rt.gs_stage_thread) or on the EE thread inside its waits. The
+ * EE thread copies what it hands over (VIF1
  * and GIF data, privileged register writes, vsyncs, VU1 starts, platform
  * calls) into a queue to the VU thread and goes on; the VU thread passes
  * what goes to the GS (with its XGKICK packets and DIRECT data) on through
@@ -229,6 +230,12 @@ static uint32_t vu_sleeping;        /* the VU thread waits for q1 work */
 static uint32_t vu_space, vu_space_target;  /* ... for q2 tail >= target */
 static uint32_t ee_waiting, ee_target;  /* the EE waits for q1 tail >= target
                                          * or for q2 data */
+/* the GS stage on a thread of its own (rt.gs_stage_thread): it runs q2's
+ * records and sleeps on ev_gs when q2 is empty (gss_sleeping); the EE
+ * thread then only waits */
+static int gs_own;
+static void *ev_gs;
+static uint32_t gss_sleeping;
 /* a GIF path's GIFtag state as the GS will have it: the VU thread's copy
  * of PATH1 (p1s) gives the length of each XGKICK packet, the EE's copies
  * of PATH2 and PATH3 (p2s, p3s) follow the GIF data it queues. Each walk
@@ -358,6 +365,11 @@ static int q2_run(void)
     }
     tail += h->size;
     __atomic_store_n(&q2.tail, tail, __ATOMIC_SEQ_CST);
+    /* the GS stage's own thread: a full wait of the EE ends when q2 is
+     * empty (the EE re-checks; a spare signal only wakes it early) */
+    if (gs_own && __atomic_load_n(&ee_waiting, __ATOMIC_SEQ_CST) &&
+        __atomic_load_n(&q2.head, __ATOMIC_SEQ_CST) == tail)
+        rt.gs_thread->event_signal(ev_done);
     if (__atomic_load_n(&vu_space, __ATOMIC_SEQ_CST) &&
         (int32_t)(tail - __atomic_load_n(&vu_space_target, __ATOMIC_SEQ_CST))
             >= 0)
@@ -368,10 +380,45 @@ static int q2_run(void)
 /* the EE thread waits until the VU thread has consumed q1 up to target,
  * running the GS stage meanwhile; full: and until the GS stage has done
  * everything that came of it */
+static int ee_done(uint32_t target, int full)
+{
+    /* the VU thread publishes q2 before it moves q1's tail */
+    return reached(&q1, target) &&
+           (!full || __atomic_load_n(&q2.tail, __ATOMIC_SEQ_CST) ==
+                         __atomic_load_n(&q2.head, __ATOMIC_SEQ_CST));
+}
+
+/* ee_wait with the GS stage on its own thread: nothing to run here */
+static void ee_wait_own(uint32_t target, int full)
+{
+    uint64_t t0 = rt.clock ? rt.clock() : 0;
+    int spin = 0;
+    while (!ee_done(target, full)) {
+        if (spin++ < 256)
+            continue;
+        spin = 0;
+        __atomic_store_n(&ee_target, target, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&ee_waiting, 1, __ATOMIC_SEQ_CST);
+        if (!ee_done(target, full)) {
+            uint64_t t1 = rt.clock ? rt.clock() : 0;
+            rt.gs_thread->event_wait(ev_done);
+            if (rt.clock)
+                rt.prof_ee_idle += rt.clock() - t1;
+        }
+        __atomic_store_n(&ee_waiting, 0, __ATOMIC_SEQ_CST);
+    }
+    if (rt.clock)
+        rt.prof_wait += rt.clock() - t0;
+}
+
 static void ee_wait(uint32_t target, int full)
 {
     if (!full && reached(&q1, target))
         return;
+    if (gs_own) {
+        ee_wait_own(target, full);
+        return;
+    }
     uint64_t t0 = rt.clock ? rt.clock() : 0;
     int spin = 0;
     for (;;) {
@@ -450,8 +497,12 @@ static void q2_publish(void)
     if (q2.head == q2_head)
         return;
     __atomic_store_n(&q2.head, q2_head, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&ee_waiting, __ATOMIC_SEQ_CST))
+    if (gs_own) {
+        if (__atomic_load_n(&gss_sleeping, __ATOMIC_SEQ_CST))
+            rt.gs_thread->event_signal(ev_gs);
+    } else if (__atomic_load_n(&ee_waiting, __ATOMIC_SEQ_CST)) {
         rt.gs_thread->event_signal(ev_done);
+    }
 }
 
 /* the VU thread waits for q2's tail to reach target */
@@ -780,6 +831,12 @@ static void gs_thread_main(void *arg)
             vs_csr ^= GS_CSR_FIELD;
             vs_csr |= GS_CSR_VSINT;     /* its interrupt: the EE's side */
             goto pass;
+        case R_QUIT:
+            quit = 1;
+            if (!gs_own)
+                break;
+            /* the GS stage's thread stops at it too */
+            /* fall through */
         case R_CALL:
         pass: {
             /* on to the GS stage, as it is */
@@ -788,7 +845,6 @@ static void gs_thread_main(void *arg)
             q2_commit(h->size);
             break;
         }
-        case R_QUIT: quit = 1; break;
         default: break;
         }
         q2_publish();
@@ -798,6 +854,32 @@ static void gs_thread_main(void *arg)
             (int32_t)(tail - __atomic_load_n(&ee_target, __ATOMIC_SEQ_CST))
                 >= 0)
             rt.gs_thread->event_signal(ev_done);
+        if (quit)
+            return;
+    }
+}
+
+/* ---- the GS stage's own thread (rt.gs_stage_thread) ---- */
+
+static void gs_stage_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        uint32_t tail = q2.tail;
+        if (__atomic_load_n(&q2.head, __ATOMIC_ACQUIRE) == tail) {
+            __atomic_store_n(&gss_sleeping, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&q2.head, __ATOMIC_SEQ_CST) == tail) {
+                uint64_t t0 = rt.clock ? rt.clock() : 0;
+                rt.gs_thread->event_wait(ev_gs);
+                if (rt.clock)
+                    rt.prof_gss_idle += rt.clock() - t0;
+            }
+            __atomic_store_n(&gss_sleeping, 0, __ATOMIC_SEQ_CST);
+            continue;
+        }
+        const QHdr *h = (const QHdr *)(const void *)(q2.buf + (tail & (q2.size - 1)));
+        int quit = h->type == R_QUIT;
+        q2_run();
         if (quit)
             return;
     }
@@ -1771,6 +1853,10 @@ static int gs_thread_start(void)
     irq_due_sig = irq_due_vu = 0;
     vu_sleeping = vu_space = vu_space_target = 0;
     ee_waiting = ee_target = pend_irq = 0;
+    gss_sleeping = 0;
+    gs_own = 0;
+    if (rt.gs_stage_thread && !ev_gs && !(ev_gs = th->event_new()))
+        return 0;
     if (!ev_work)
         ev_work = th->event_new();
     if (!ev_done)
@@ -1784,7 +1870,29 @@ static int gs_thread_start(void)
         sh_priv[off >> 4] = gs_read_priv(off);
     vif[1].rec = 1;
     threaded = 1;
+    /* the GS stage's thread first: it only waits for q2 until the VU
+     * thread runs */
+    if (rt.gs_stage_thread) {
+        gs_own = 1;
+        if (th->start_gs(gs_stage_main, NULL) != 0) {
+            gs_own = 0;
+            rt.gs_stage_thread = 0;
+            rt_log("GS side: no thread for the GS stage, it runs in the EE "
+                   "thread's waits\n");
+        }
+    }
     if (th->start(gs_thread_main, NULL) != 0) {
+        if (gs_own) {
+            /* the GS stage's thread stops at a QUIT record */
+            QHdr *h = (QHdr *)(void *)q2.buf;
+            h->type = R_QUIT;
+            h->size = 16;
+            q2_head = 16;
+            q2_publish();
+            th->join_gs();
+            gs_own = 0;
+            rt.gs_stage_thread = 0;
+        }
         threaded = 0;
         vif[1].rec = 0;
         return 0;
@@ -1820,7 +1928,10 @@ void rt_gsvu_init(void)
     threaded = 0;
     if (rt.gs_thread) {
         if (gs_thread_start())
-            rt_log("GS side: own thread (VIF1, VU1, GIF, GS)\n");
+            rt_log(gs_own ? "GS side: VIF1 stores and VU1 on a second thread, "
+                            "the GS stage (GIF, GS model, back end) on a third\n"
+                          : "GS side: VIF1 stores and VU1 on a second thread, "
+                            "the GS stage in the EE thread's waits\n");
         else
             rt_log("GS side: no second thread, serial\n");
     }
@@ -1832,6 +1943,9 @@ void rt_gsvu_close(void)
         q1_put(R_QUIT, 0, 0, NULL, 0);
         ee_wait(q1.head, 1);
         rt.gs_thread->join();
+        if (gs_own)
+            rt.gs_thread->join_gs();
+        gs_own = 0;
         threaded = 0;
         vif[1].rec = 0;
         rt_log("GS side: the EE waited for it %u times\n", rt.gs_syncs);

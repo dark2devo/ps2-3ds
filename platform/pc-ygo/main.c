@@ -5,7 +5,7 @@
  *          [--input SCRIPT] [--trace syscalls,rpc,dma,gs,irq,thread,hw,file]
  *          [--dump-dir DIR] [--probe HEXADDR,...|all[@VSYNC]]
  *          [--savedir DIR] [--memcard DIR|none] [--wav FILE]
- *          [--profile N] [--threads 1|2]
+ *          [--profile N] [--threads 1|2] [--gs-thread 0|1]
  *
  * --profile N: every N vsyncs, host milliseconds per vsync split into EE
  * code (with the rest of the runtime), VU programs, GS work and the SPU2
@@ -22,7 +22,10 @@
  * --threads 2: VIF1, VU1, the GIF and the GS model on a second (POSIX)
  * thread, as on the 3DS (ps2rt/gsvu.c, docs/ygo/threads.md), to check that
  * the threaded mode gives the serial mode's frames and to look for races.
- * The default, --threads 1, is serial and deterministic.
+ * The default, --threads 1, is serial and deterministic. With --threads 2
+ * the GS stage (the GIF and the GS model) runs on a third thread, as on
+ * the 3DS; --gs-thread 0 keeps it in the main thread's waits (the 3DS's
+ * "gsthread=0").
  */
 #include <fenv.h>
 #include <pthread.h>
@@ -146,6 +149,31 @@ static void th_join(void)
     pthread_join(gs_th, NULL);
 }
 
+/* the GS stage's thread (--gs-thread 1, the default with --threads 2) */
+static pthread_t gss_th;
+static void (*gss_fn)(void *arg);
+static void *gss_arg;
+
+static void *gss_entry(void *unused)
+{
+    (void)unused;
+    fesetround(FE_TOWARDZERO);
+    gss_fn(gss_arg);
+    return NULL;
+}
+
+static int th_start_gs(void (*fn)(void *arg), void *arg)
+{
+    gss_fn = fn;
+    gss_arg = arg;
+    return pthread_create(&gss_th, NULL, gss_entry, NULL);
+}
+
+static void th_join_gs(void)
+{
+    pthread_join(gss_th, NULL);
+}
+
 static void *ev_new(void)
 {
     PcEvent *e = (PcEvent *)calloc(1, sizeof *e);
@@ -176,13 +204,13 @@ static void ev_wait(void *p)
 }
 
 static const Ps2rtThreadOps pc_threads = {
-    th_start, th_join, ev_new, ev_signal, ev_wait
+    th_start, th_join, ev_new, ev_signal, ev_wait, th_start_gs, th_join_gs
 };
 
 /* ---- --profile ----------------------------------------------------------- */
 
 static uint32_t prof_every;
-static struct { uint64_t t, vu, gs, gsvu, snd, wait, idle, ee_idle;
+static struct { uint64_t t, vu, gs, gsvu, snd, wait, idle, ee_idle, gss_idle;
                 uint32_t vsync, steps; }
     prof_last;
 
@@ -213,6 +241,18 @@ static void prof_report(void)
         double ee_idle = (double)(rt.prof_ee_idle - prof_last.ee_idle);
         double busy = wall - (double)(rt.prof_gs_idle - prof_last.idle);
         double ee = wall - wait - snd;
+        if (rt.gs_stage_thread) {
+            double gbusy = wall - (double)(rt.prof_gss_idle - prof_last.gss_idle);
+            printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync; main "
+                   "thread: EE %.3f + SND %.3f + wait %.3f (idle %.3f); VU "
+                   "thread: VU %.3f + VIF+other %.3f + idle %.3f; GS thread: "
+                   "GS %.3f + other %.3f + idle %.3f\n",
+                   (unsigned)prof_last.vsync, (unsigned)rt.vsync_count,
+                   (unsigned)(rt.frame_steps - prof_last.steps), wall * k,
+                   ee * k, snd * k, wait * k, ee_idle * k, vu * k,
+                   (busy - vu) * k, (wall - busy) * k, gs * k,
+                   (gbusy - gs) * k, (wall - gbusy) * k);
+        } else
         printf("profile vsync %u..%u (%u frame steps): %.3f ms/vsync; main "
                "thread: EE %.3f + SND %.3f + GS %.3f + other wait %.3f + idle "
                "%.3f; VU thread: VU %.3f + VIF+other %.3f + idle %.3f\n",
@@ -236,6 +276,7 @@ static void prof_report(void)
     prof_last.wait = rt.prof_wait;
     prof_last.idle = rt.prof_gs_idle;
     prof_last.ee_idle = rt.prof_ee_idle;
+    prof_last.gss_idle = rt.prof_gss_idle;
     prof_last.vsync = rt.vsync_count;
     prof_last.steps = rt.frame_steps;
 }
@@ -324,6 +365,7 @@ static void usage(void)
 int main(int argc, char **argv)
 {
     Ps2rtConfig cfg;
+    int gs_stage = 1;
     const char *savedir = "save", *memcard = NULL;
     static char memcard_buf[1024];
     memset(&cfg, 0, sizeof cfg);
@@ -356,6 +398,8 @@ int main(int argc, char **argv)
                 usage();
             cfg.gs_thread = n == 2 ? &pc_threads : NULL;
         }
+        else if (!strcmp(a, "--gs-thread") && v)
+            gs_stage = atoi(argv[++i]) != 0;
         else if (!strcmp(a, "--wav") && v) {
             wav_f = fopen(argv[++i], "wb");
             if (!wav_f) {
@@ -369,6 +413,7 @@ int main(int argc, char **argv)
     }
     if (!cfg.disc_dir)
         usage();
+    cfg.gs_stage_thread = gs_stage;
     if (!memcard) {
         snprintf(memcard_buf, sizeof memcard_buf, "%s/mc0", savedir);
         cfg.memcard_dir = memcard_buf;

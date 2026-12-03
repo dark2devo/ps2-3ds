@@ -17,6 +17,12 @@ typedef struct Ps2rtThreadOps {
     void *(*event_new)(void);
     void  (*event_signal)(void *ev);
     void  (*event_wait)(void *ev);
+    /* optional (both or neither): a third host thread for the GS stage
+     * (the GIF, the GS model, the platform's GS back end), below the
+     * second one's priority if they share a core; NULL: the GS stage runs
+     * on the calling thread inside its waits */
+    int   (*start_gs)(void (*fn)(void *arg), void *arg);
+    void  (*join_gs)(void);
 } Ps2rtThreadOps;
 
 typedef struct Ps2rtConfig {
@@ -51,6 +57,9 @@ typedef struct Ps2rtConfig {
      * through a queue; the EE waits for it only where it could see the
      * difference (gsvu.c, docs/ygo/threads.md) */
     const Ps2rtThreadOps *gs_thread;
+    /* with gs_thread: 1 runs the GS stage on a thread of its own
+     * (gs_thread->start_gs), 0 on the calling thread in its waits */
+    int         gs_stage_thread;
     /* 1: draw every second picture only (docs/ygo/perf.md, "Frame skip"):
      * VU1 programs that never wrote SIGNAL, FINISH or LABEL are not run
      * in every second game frame (flip to flip), whose pictures the
