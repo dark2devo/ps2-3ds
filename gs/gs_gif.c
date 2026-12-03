@@ -52,8 +52,10 @@ void gs_set_prof_clock(uint64_t (*clock)(void))
 }
 int gs_cat_switch(int k)
 {
-    uint64_t t = gs_prof_clock();
     int prev = cat_cur;
+    if (k == prev)
+        return prev;              /* no clock read: the same part goes on */
+    uint64_t t = gs_prof_clock();
     gs_cat_ticks[prev] += t - cat_t;
     cat_t = t;
     cat_cur = k;
@@ -160,6 +162,16 @@ static void vertex(u64 xy, u32 z, int fog, int has_fog, int kick)
     gs_vertex_kick(kick);
 }
 
+/* PRIM: only its attribute bits under PRMODECONT 1 are state (a GIFtag's
+ * PRE writes it for every strip); as gs_write_reg(GS_PRIM, v) */
+static inline void write_prim(u64 v)
+{
+    if ((gs.prmodecont & 1) && ((v ^ gs.prim) & 0x7f8))
+        gs.regs_gen++;
+    gs.prim = v & 0x7ff;
+    gs.nv = 0;
+}
+
 static void write_tex0(int c, u64 v)
 {
     gs.ctx[c].tex0 = v;
@@ -175,7 +187,7 @@ void gs_write_reg(int addr, uint64_t v)
           (addr < GS_XYZF2 || addr > GS_XYZ2) && addr != GS_XYZF3 && addr != GS_XYZ3)
         gs.regs_gen++;
     switch (addr) {
-    case GS_PRIM: gs.prim = v & 0x7ff; gs.nv = 0; break;
+    case GS_PRIM: gs.prim = v & 0x7ff; gs.nv = 0; break;   /* as write_prim */
     case GS_RGBAQ: gs.rgbaq = v; break;
     case GS_ST: gs.st = v; break;
     case GS_UV: gs.uv = v; break;
@@ -286,19 +298,27 @@ static void packed(int reg, const gs_u128 *q)
 static void start_tag(GSPath *p, const gs_u128 *q)
 {
     int i, nreg;
-    p->nloop = (u32)(q->lo & 0x7fff);
-    p->eop = (int)(q->lo >> 15) & 1;
-    p->pre = (int)(q->lo >> 46) & 1;
-    p->prim = (q->lo >> 47) & 0x7ff;
-    p->flg = (int)(q->lo >> 58) & 3;
-    nreg = (int)(q->lo >> 60) & 15;
+    u64 lo = q->lo;
+    u32 hl = (u32)q->hi;
+    p->nloop = (u32)(lo & 0x7fff);
+    p->eop = (int)(lo >> 15) & 1;
+    p->pre = (int)(lo >> 46) & 1;
+    p->prim = (lo >> 47) & 0x7ff;
+    p->flg = (int)(lo >> 58) & 3;
+    nreg = (int)(lo >> 60) & 15;
     p->nreg = nreg ? nreg : 16;
-    for (i = 0; i < 16; i++) p->regs[i] = (u8)((q->hi >> (4 * i)) & 15);
+    /* only the registers the loop reads (p->reg < nreg); the low word
+     * holds the first eight */
+    for (i = 0; i < p->nreg && i < 8; i++) p->regs[i] = (u8)((hl >> (4 * i)) & 15);
+    if (p->nreg > 8) {
+        u32 hh = (u32)(q->hi >> 32);
+        for (; i < p->nreg; i++) p->regs[i] = (u8)((hh >> (4 * (i - 8))) & 15);
+    }
     p->reg = 0;
     /* ST, RGBAQ, XYZF2/XYZ2: the batched path of gs_hw.c can take it */
-    p->stq = p->flg == 0 && p->nreg == 3 && (q->hi & 0xff) == 0x12 &&
+    p->stq = p->flg == 0 && p->nreg == 3 && (hl & 0xff) == 0x12 &&
              (p->regs[2] == 4 || p->regs[2] == 5) ? p->regs[2] : 0;
-    if (p->pre && p->flg != 2) gs_write_reg(GS_PRIM, p->prim);
+    if (p->pre && p->flg != 2) write_prim(p->prim);
     p->active = p->nloop > 0;
 }
 
@@ -308,10 +328,14 @@ int gs_gif_idle(int path)
 }
 
 /* up to n qwords; with stop, only to the end of a GIFtag with EOP.
- * Returns the qwords taken. */
+ * Returns the qwords taken. With a profiling clock the batched strips
+ * count as VERTEX, and so do the GIFtags between two of them (one clock
+ * read at each end of a run of strips, not two a strip: on the 3DS a
+ * clock read is a system call). */
 static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
 {
     size_t i = 0;
+    int pc = -1;                       /* the part before VERTEX, while in it */
     while (i < n) {
         if (!p->active) {
             start_tag(p, &qw[i++]);
@@ -324,21 +348,22 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
             if (p->stq && p->reg == 0 && gs_hw_fast && n - i >= 3) {
                 u32 k = (u32)((n - i) / 3);
                 if (k > p->nloop) k = p->nloop;
-                int pc = gs_cat_enter(GS_CAT_VERTEX);
+                if (pc < 0) pc = gs_cat_enter(GS_CAT_VERTEX);
                 int done = gs_hw_packed_stq(&qw[i], k, p->stq);
-                gs_cat_leave(pc);
                 if (done) {
                     i += 3 * (size_t)k;
                     p->nloop -= k;
                     break;
                 }
             }
+            if (pc >= 0) { gs_cat_leave(pc); pc = -1; }
             packed(p->regs[p->reg], &qw[i++]);
             if (++p->reg == p->nreg) { p->reg = 0; p->nloop--; }
             break;
         case 1: { /* REGLIST: two registers per qword */
             int h;
             const gs_u128 *q = &qw[i++];
+            if (pc >= 0) { gs_cat_leave(pc); pc = -1; }
             for (h = 0; h < 2 && p->nloop; h++) {
                 u64 d = h ? q->hi : q->lo;
                 int r = p->regs[p->reg];
@@ -352,14 +377,16 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
             /* the qwords are the bytes in order: the whole run at once */
             size_t k = n - i;
             if (k > p->nloop) k = p->nloop;
-            int pc = gs_cat_enter(GS_CAT_UPLOAD);
+            if (pc >= 0) { gs_cat_leave(pc); pc = -1; }
+            int pu = gs_cat_enter(GS_CAT_UPLOAD);
             gs_trx_write((const u8 *)&qw[i], 16 * k);
-            gs_cat_leave(pc);
+            gs_cat_leave(pu);
             i += k;
             p->nloop -= (u32)k;
             break;
 #else
             u8 b[16];
+            if (pc >= 0) { gs_cat_leave(pc); pc = -1; }
             memcpy(b, &qw[i].lo, 8);
             memcpy(b + 8, &qw[i].hi, 8);
             i++;
@@ -375,6 +402,8 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
                 break;
         }
     }
+    if (pc >= 0)
+        gs_cat_leave(pc);
     return i;
 }
 

@@ -161,7 +161,8 @@ void gs_set_deinterlace(int weave);
  *   GIF      GIF tag parsing and register writes (gs_gif.c's loop, the
  *            per-register vertex kicks)
  *   UPLOAD   IMAGE data into the VRAM model (gs_trx_write: the swizzle)
- *   VERTEX   the batched PACKED vertex path (gs_hw_packed_stq)
+ *   VERTEX   the batched PACKED vertex path (gs_hw_packed_stq), with the
+ *            GIFtags between two of its strips
  *   CLIP     clipping to the target (gs_pica_clip)
  *   STATE    state builds (gs_hw.c) and the back end's state apply
  *   TEX      texture lookups, decoding, conversion and creation
@@ -169,7 +170,8 @@ void gs_set_deinterlace(int weave);
  *   GPUWAIT  waiting for the GPU (the back end's frame begin)
  *   PRESENT  the present (as the platform layer marks it)
  *   RB       render-target readbacks and uploads (back end)
- * gs_cat_enter returns the part to give back to gs_cat_leave. */
+ * gs_cat_enter returns the part to give back to gs_cat_leave; entering the
+ * part already on reads no clock. */
 enum { GS_CAT_OTHER, GS_CAT_GIF, GS_CAT_UPLOAD, GS_CAT_VERTEX, GS_CAT_CLIP, GS_CAT_STATE,
        GS_CAT_TEX, GS_CAT_DRAW, GS_CAT_GPUWAIT, GS_CAT_PRESENT, GS_CAT_RB, GS_CAT_N };
 void gs_set_prof_clock(uint64_t (*clock)(void));

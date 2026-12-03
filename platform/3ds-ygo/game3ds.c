@@ -618,7 +618,9 @@ static void report_pica(const Snap *a, const Snap *b, const char *what,
  * applies, textures, citro3d draws and frame submission, waits for the
  * GPU, the present, render-target readbacks; "other" is the rest of the
  * thread's busy time (q2 records, platform calls), "idle" its sleep; the
- * clock switches made (each costs a tick read) */
+ * clock switches made (each costs a tick read, a system call: "clock"
+ * is their estimated share of the wall time, from s_tick_cost) */
+static double s_tick_cost;             /* ticks a svcGetSystemTick takes */
 static void report_gst(const Snap *a, const Snap *b, const char *what,
                        double wall)
 {
@@ -642,7 +644,8 @@ static void report_gst(const Snap *a, const Snap *b, const char *what,
         printf(" %s %.1f", name[k], d[k] * 100 / wall);
     if (rt.gs_stage_thread)
         printf(" other %.1f idle %.1f", d[GS_CAT_OTHER] * 100 / wall, idle * 100 / wall);
-    printf(" (%%; %llu switches)\n", (unsigned long long)(b->cat_sw - a->cat_sw));
+    printf(" (%%; %llu switches, clock ~%.1f)\n", (unsigned long long)(b->cat_sw - a->cat_sw),
+           (double)(b->cat_sw - a->cat_sw) * s_tick_cost * 100 / wall);
 }
 
 /* the split of a stretch of wall time a..b, to the log and (row) bottom */
@@ -1104,9 +1107,23 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     s_hw = want_hw && gs_pica_init(res_full, texmax);
     if (s_hw && want_pica_prof)
         gs_pica_set_prof(1);
-    /* the GS stage by part ("gst" line): a tick read at each switch */
-    if (cfg.prof_detail)
+    /* the GS stage by part ("gst" line): a tick read at each switch,
+     * whose own cost is measured here once */
+    if (cfg.prof_detail) {
         gs_set_prof_clock(clock_ticks);
+        u64 best = ~0ull;
+        for (int r = 0; r < 8; r++) {
+            u64 t0 = svcGetSystemTick();
+            for (int i = 0; i < 256; i++)
+                (void)clock_ticks();
+            u64 dt = svcGetSystemTick() - t0;
+            if (dt < best)
+                best = dt;
+        }
+        s_tick_cost = (double)best / 256.0;
+        printf("gst: a clock read (svcGetSystemTick) takes %.0f ns\n",
+               s_tick_cost * 1e9 / (double)TICKS_PER_SEC);
+    }
     /* the texture path's parts ("tex" line): a few clock reads per
      * texture lookup, cheap enough for prof=1 */
     if (s_hw && cfg.prof_detail)
