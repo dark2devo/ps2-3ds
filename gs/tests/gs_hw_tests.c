@@ -8,6 +8,7 @@
 
 #include "../gs.h"
 #include "../gs_hw.h"
+#include "../gs_hw_pica.h"
 
 static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
@@ -294,6 +295,39 @@ int main(void)
                       "PACKED batch = draw(): prim %d flat %d, %d / %d vertices",
                       (int)prims[pi], flat, ncap[0], ncap[1]);
             }
+    }
+    /* gs_pica_clip: the 3DS back end's clipping to the target */
+    {
+        static GSHwOutVertex v[64];
+        static uint16_t ix[64], tmp[64];
+        GSPicaClipStats cs;
+        int nv = 9, ni, i, ok = 1;
+        static const float xy[9][3] = {   /* x, y, w (clip coordinates) */
+            { -0.5f, -0.5f, 1 }, { 0.5f, -0.5f, 1 }, { 0, 0.5f, 1 },       /* inside */
+            { -2, 0, 2 }, { 6, 0, 2 }, { -2, 1, 2 },                       /* x past +w */
+            { 3, 3, 1 }, { 4, 3, 1 }, { 3, 5, 1 } };                       /* wholly out */
+        memset(&cs, 0, sizeof cs);
+        for (i = 0; i < 9; i++) {
+            v[i].x = xy[i][0]; v[i].y = xy[i][1]; v[i].w = xy[i][2];
+            v[i].z = -0.5f * v[i].w;
+            v[i].r = (uint8_t)(i * 20); v[i].s = (float)i;
+            ix[i] = (uint16_t)(100 + i);
+        }
+        ni = gs_pica_clip(v, 100, &nv, 64, ix, 9, 64, tmp, &cs);
+        CHECK(ni == 9 && cs.clipped == 1 && cs.dropped == 1 && cs.added_tris == 1 && nv == 11,
+              "clip: %d indices, %u clipped %u dropped %u added, %d vertices", ni, cs.clipped,
+              cs.dropped, cs.added_tris, nv);
+        CHECK(ix[0] == 100 && ix[1] == 101 && ix[2] == 102, "clip: the inside triangle first, as it was");
+        for (i = 3; i < ni; i++) {
+            const GSHwOutVertex *p = &v[ix[i] - 100];
+            if (p->x > p->w * 1.00001f || -p->x > p->w * 1.00001f || p->y > p->w || -p->y > p->w)
+                ok = 0;
+        }
+        CHECK(ok, "clip: the clipped triangles inside |x|, |y| <= w");
+        /* the cut of the edge (-2,0,2)-(6,0,2) at x = w: t = 1/2 */
+        CHECK(v[9].x == 2.0f && v[9].w == 2.0f && v[9].s == 3.5f && v[9].r == 70,
+              "clip: attributes interpolated in clip space (%g %g %g %d)", v[9].x, v[9].w,
+              v[9].s, v[9].r);
     }
     printf("gs_hw: %d checks, %d failed\n", checks, fails);
     return fails != 0;

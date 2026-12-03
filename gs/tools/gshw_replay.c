@@ -139,29 +139,85 @@ static void m_state(const GSHwState *s)
 typedef struct PV { float x, y, z, w; uint8_t r, g, b, a, f, pad[3]; float s, t; } PV;
 static const float kx = 2.0f * 0.8f / 512, ky = 2.0f * 1.0f / 512,
                    bx = (0.5f * 0.8f) * (2.0f / 512) - 1.0f, by = (0.5f * 1.0f) * (2.0f / 512) - 1.0f;
-static void m_vert(const GSHwState *s, const GSHwVertex *v)
+/* --scan N: triangles as the GPU gets them with a vertex more than
+ * --scan-lim PX (GS pixels, default 1024) outside the 640x448 frame, or
+ * w not positive or not finite: counted, the first N printed with the
+ * field. --clip: the triangles go through the 3DS back end's clipping to
+ * the target (gs_pica_clip) first, as gs_pica.c does. */
+static int scan, cur_field, do_clip;
+static float scan_lim = 1024.0f;
+static uint64_t scan_n;
+static GSPicaClipStats clip_st;
+static void scan_tri(const GSHwState *s, const PV *p)
 {
-    PV o;
+    int k, bad = 0;
+    for (k = 0; k < 3; k++) {
+        float w = p[k].w, X = (p[k].x / w - bx) / kx, Y = (p[k].y / w - by) / ky;
+        if (!(w > 0.0f) || !(w < 1e18f) || !(X >= -scan_lim && X <= 640 + scan_lim) ||
+            !(Y >= -scan_lim && Y <= 448 + scan_lim))
+            bad = 1;
+    }
+    if (!bad) return;
+    if (scan_n++ < (uint64_t)scan) {
+        printf("field %d: tme %d tfx %d tcc %d blend %d atest %d/%02x ztest %d sc %d,%d-%d,%d:",
+               cur_field, s->tme, s->tfx, s->tcc, s->blend, s->atest, s->aref, s->ztest,
+               s->sc_x0, s->sc_y0, s->sc_x1, s->sc_y1);
+        for (k = 0; k < 3; k++)
+            printf(" (%.1f %.1f z%.4f w%g rgba %02x%02x%02x%02x)", (p[k].x / p[k].w - bx) / kx,
+                   (p[k].y / p[k].w - by) / ky, -p[k].z / p[k].w, p[k].w, p[k].r, p[k].g,
+                   p[k].b, p[k].a);
+        printf("\n");
+    }
+}
+/* the triangles idx[0..ni) of v (index k: v[k - base]): clipped with
+ * --clip, then hashed (and scanned) vertex by vertex */
+static uint16_t clip_tmp[3 * 65536];
+static void out_tris(const GSHwState *s, PV *v, uint32_t base, int nv, int max_v, uint16_t *idx,
+                     int ni, int max_i)
+{
+    int i;
+    if (do_clip)
+        ni = gs_pica_clip((GSHwOutVertex *)v, base, &nv, max_v, idx, ni, max_i, clip_tmp,
+                          &clip_st);
+    for (i = 0; i < ni; i++) {
+        PV o = v[idx[i] - base];
+        memset(o.pad, 0, sizeof o.pad);
+        hash(&o, sizeof o);
+    }
+    if (scan)
+        for (i = 0; i + 2 < ni; i += 3) {
+            PV t[3];
+            t[0] = v[idx[i] - base]; t[1] = v[idx[i + 1] - base]; t[2] = v[idx[i + 2] - base];
+            scan_tri(s, t);
+        }
+    ntris += (uint64_t)(ni / 3);
+}
+static void m_vert(const GSHwState *s, const GSHwVertex *v, PV *o)
+{
     float iu = s->tme ? 1.0f / s->tex_w : 0.0f, iv = s->tme ? 1.0f / s->tex_h : 0.0f;
     float w = 1.0f / v->q;
-    o.x = (v->x * kx + bx) * w;
-    o.y = (v->y * ky + by) * w;
-    o.z = -v->z * w;
-    o.w = w;
-    o.r = v->r; o.g = v->g; o.b = v->b; o.a = v->a; o.f = v->f;
-    memset(o.pad, 0, sizeof o.pad);
-    o.s = v->u * iu;
-    o.t = v->v * iv;
-    hash(&o, sizeof o);
+    o->x = (v->x * kx + bx) * w;
+    o->y = (v->y * ky + by) * w;
+    o->z = -v->z * w;
+    o->w = w;
+    o->r = v->r; o->g = v->g; o->b = v->b; o->a = v->a; o->f = v->f;
+    memset(o->pad, 0, sizeof o->pad);
+    o->s = v->u * iu;
+    o->t = v->v * iv;
 }
 static void m_draw(const GSHwState *s, const GSHwVertex *v, int n)
 {
+    PV o[64];
+    uint16_t ix[64];
     int i;
     m_state(s);
     ndraws++;
     draw_calls[n / 3 < 7 ? n / 3 : 7]++;
-    for (i = 0; i < n; i++) m_vert(s, &v[i]);
-    ntris += (uint64_t)(n / 3);
+    for (i = 0; i < n; i++) {
+        m_vert(s, &v[i], &o[i]);
+        ix[i] = (uint16_t)i;
+    }
+    out_tris(s, o, 0, n, 64, ix, n, 64);
 }
 static int pica_cap = -1;
 static uint32_t *pica_buf;
@@ -224,7 +280,7 @@ static const GSHwState *bs;
 static GSHwOutVertex *m_batch(const GSHwState *s, int nv, int ni, uint16_t **idx, uint32_t *base,
                               GSHwXform *xf)
 {
-    if (nv > 65536 || ni > 3 * 65536) return NULL;
+    if (nv > 65536 - 7 || ni > 3 * 65536) return NULL;
     bs = s;
     *idx = bi;
     *base = 7;    /* any base: the indices are taken relative to it */
@@ -235,23 +291,12 @@ static GSHwOutVertex *m_batch(const GSHwState *s, int nv, int ni, uint16_t **idx
 }
 static void m_batch_done(int nv, int ni)
 {
-    int i;
-    (void)nv;
     if (!ni) return;
     m_state(bs);
     ndraws++;
     batch_calls++;
     if (ni == 3) batch_tris1++;
-    for (i = 0; i < ni; i++) {
-        PV o;
-        const GSHwOutVertex *v = &bv[bi[i] - 7];
-        o.x = v->x; o.y = v->y; o.z = v->z; o.w = v->w;
-        o.r = v->r; o.g = v->g; o.b = v->b; o.a = v->a; o.f = v->f;
-        memset(o.pad, 0, sizeof o.pad);
-        o.s = v->s; o.t = v->t;
-        hash(&o, sizeof o);
-    }
-    ntris += (uint64_t)(ni / 3);
+    out_tris(bs, (PV *)bv, 7, nv, 65536 - 7, bi, ni, 3 * 65536);
 }
 
 static GSHwBackend mock = { m_target, m_depth, m_draw, m_tex, m_free, m_down, m_up, m_present,
@@ -299,6 +344,8 @@ static int replay(int fields)
     handles = 0;
     have_s = 0;
     reset_counts();
+    memset(&clip_st, 0, sizeof clip_st);
+    scan_n = 0;
     gpu_ok = 0;
     for (i = 0; i < nrec && f < fields; i++) {
         const Rec *r = &recs[i];
@@ -311,6 +358,7 @@ static int replay(int fields)
             gs_hw_present();
             gs_vsync();
             f++;
+            cur_field = f;
             if (f == from_field) reset_counts();
             break;
         }
@@ -402,12 +450,15 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--from") && i + 1 < argc) from_field = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--budget") && i + 1 < argc)
             gs_hw_set_tex_budget((uint32_t)atoi(argv[++i]) << 10);   /* the 3DS: 6144 */
+        else if (!strcmp(argv[i], "--scan") && i + 1 < argc) scan = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--scan-lim") && i + 1 < argc) scan_lim = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--clip")) do_clip = 1;
         else if (!strcmp(argv[i], "--no-batch")) mock.batch = NULL, mock.batch_done = NULL;
         else if (!in) in = argv[i];
         else in = NULL, i = argc;
     }
     if (!in) {
-        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content] [--pica TEXMAX] [--from N]\n");
+        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content] [--pica TEXMAX] [--from N] [--clip] [--scan N] [--scan-lim PX]\n");
         return 2;
     }
     fp = fopen(in, "rb");
@@ -471,6 +522,7 @@ int main(int argc, char **argv)
     fclose(fp);
     free(buf);
     if (want_tags) tag_stats();
+    if (scan) repeat = 1;
     for (i = 0; i < repeat; i++) {
         double t = now(), d;
         f = replay(fields);
@@ -491,6 +543,13 @@ int main(int argc, char **argv)
                (unsigned long long)(s->tex_hits ), (unsigned long long)(s->tex_misses ),
                (unsigned long long)(s->tex_evictions ),
                (unsigned long long)(s->tex_bytes >> 20));
+        if (do_clip)
+            printf("clip (last replay): %u triangles clipped (%u added), %u dropped, %u left "
+                   "unclipped (no room)\n", clip_st.clipped, clip_st.added_tris, clip_st.dropped,
+                   clip_st.overflow);
+        if (scan)
+            printf("scan: %llu triangles with a vertex over %g pixels outside the frame\n",
+                   (unsigned long long)scan_n, scan_lim);
         if (from_field >= 0 && f > from_field) {
             double nf = f - from_field;
             int k;

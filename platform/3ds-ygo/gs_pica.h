@@ -30,6 +30,9 @@ typedef struct GSPicaStats {
     uint64_t gpu_draw_us, gpu_cpu_us, gpu_timed;
     uint32_t gpu_draw_max_us;   /* the slowest frame since the last
                                    gs_pica_stats_reset_max() */
+    /* triangles clipped to the target on the CPU, dropped (wholly
+     * outside), left unclipped for want of arena room */
+    uint64_t clip_tris, clip_dropped, clip_overflow;
 } GSPicaStats;
 void gs_pica_stats_reset_max(void);
 void gs_pica_set_prof(int on);

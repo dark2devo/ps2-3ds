@@ -136,3 +136,127 @@ int gs_pica_tex_fill(const uint32_t *rgba, int w, int h, int cap, uint32_t *d)
     }
     return 1;
 }
+
+/* ---- clipping to the target (gs_hw_pica.h) ---- */
+
+/* outcode: bit per plane x <= w, -x <= w, y <= w, -y <= w broken */
+static unsigned outcode(const GSHwOutVertex *p)
+{
+    return (p->x > p->w) | (-p->x > p->w) << 1 | (p->y > p->w) << 2 | (-p->y > p->w) << 3;
+}
+
+static float plane_d(const GSHwOutVertex *p, int k)
+{
+    switch (k) {
+    case 0: return p->w - p->x;
+    case 1: return p->w + p->x;
+    case 2: return p->w - p->y;
+    default: return p->w + p->y;
+    }
+}
+
+static uint8_t lerp8(uint8_t a, uint8_t b, float t)
+{
+    float r = (float)a + t * ((float)b - (float)a) + 0.5f;
+    return (uint8_t)(r < 0.0f ? 0.0f : r > 255.0f ? 255.0f : r);
+}
+
+static void lerp_v(GSHwOutVertex *o, const GSHwOutVertex *a, const GSHwOutVertex *b, float t)
+{
+    *o = *a;
+    o->x = a->x + t * (b->x - a->x);
+    o->y = a->y + t * (b->y - a->y);
+    o->z = a->z + t * (b->z - a->z);
+    o->w = a->w + t * (b->w - a->w);
+    o->s = a->s + t * (b->s - a->s);
+    o->t = a->t + t * (b->t - a->t);
+    o->r = lerp8(a->r, b->r, t);
+    o->g = lerp8(a->g, b->g, t);
+    o->b = lerp8(a->b, b->b, t);
+    o->a = lerp8(a->a, b->a, t);
+    o->f = lerp8(a->f, b->f, t);
+}
+
+int gs_pica_clip(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *idx, int ni,
+                 int max_i, uint16_t *tmp, GSPicaClipStats *st)
+{
+    int i, no, first = -1;
+    for (i = 0; i + 2 < ni; i += 3)
+        if (outcode(&v[idx[i] - base]) | outcode(&v[idx[i + 1] - base]) |
+            outcode(&v[idx[i + 2] - base])) {
+            first = i;
+            break;
+        }
+    if (first < 0)
+        return ni;
+    for (i = first; i < ni; i++)
+        tmp[i] = idx[i];
+    no = first;
+    for (i = first; i + 2 < ni; i += 3) {
+        /* the polygon: vertices (a copy) and their index, -1 when new */
+        GSHwOutVertex pa[8], pb[8], *in = pa, *out = pb, *sw;
+        int ia[8], ib[8], *iin = ia, *iout = ib, *isw;
+        unsigned oc[3], all_or, all_and;
+        int n = 3, k, j, m, need_v = 0, ntri;
+        for (k = 0; k < 3; k++) {
+            ia[k] = tmp[i + k];
+            pa[k] = v[tmp[i + k] - base];
+            oc[k] = outcode(&pa[k]);
+        }
+        all_or = oc[0] | oc[1] | oc[2];
+        all_and = oc[0] & oc[1] & oc[2];
+        if (!all_or) {
+            if (no + 3 > max_i) goto keep;
+            for (k = 0; k < 3; k++) idx[no++] = tmp[i + k];
+            continue;
+        }
+        if (all_and) {   /* wholly outside one plane: nothing to draw */
+            st->dropped++;
+            continue;
+        }
+        for (k = 0; k < 4 && n >= 3; k++) {
+            if (!(all_or >> k & 1)) continue;
+            m = 0;
+            for (j = 0; j < n; j++) {
+                const GSHwOutVertex *a = &in[j], *b = &in[(j + 1) % n];
+                float da = plane_d(a, k), db = plane_d(b, k);
+                if (da >= 0.0f) { out[m] = *a; iout[m++] = iin[j]; }
+                if ((da >= 0.0f) != (db >= 0.0f)) {
+                    lerp_v(&out[m], a, b, da / (da - db));
+                    iout[m++] = -1;
+                }
+            }
+            sw = in; in = out; out = sw;
+            isw = iin; iin = iout; iout = isw;
+            n = m;
+        }
+        if (n < 3) {
+            st->dropped++;
+            continue;
+        }
+        for (k = 0; k < n; k++)
+            if (iin[k] < 0) need_v++;
+        ntri = n - 2;
+        if (*nv + need_v > max_v || no + 3 * ntri > max_i ||
+            base + (uint32_t)(*nv + need_v) > 65536u)
+            goto keep;
+        for (k = 0; k < n; k++)
+            if (iin[k] < 0) {
+                v[*nv] = in[k];
+                iin[k] = (int)(base + (uint32_t)(*nv)++);
+            }
+        for (k = 1; k + 1 < n; k++) {
+            idx[no++] = (uint16_t)iin[0];
+            idx[no++] = (uint16_t)iin[k];
+            idx[no++] = (uint16_t)iin[k + 1];
+        }
+        st->clipped++;
+        st->added_tris += (uint32_t)(ntri - 1);
+        continue;
+    keep:
+        st->overflow++;
+        if (no + 3 <= max_i)
+            for (k = 0; k < 3; k++) idx[no++] = tmp[i + k];
+    }
+    return no;
+}

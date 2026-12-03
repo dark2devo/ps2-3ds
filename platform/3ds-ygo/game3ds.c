@@ -557,10 +557,14 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
     /* the max is reset after every once-a-second report */
     double mx = what[0] == 'l' ? b->pica.gpu_draw_max_us / 1000.0 : 0.0;
     printf("  gpu time %s: %llu frames, draw avg %.2f ms max %.2f ms, "
-           "cpu-in-frame avg %.2f ms, GPU busy %.1f%%, splits %llu\n", what,
+           "cpu-in-frame avg %.2f ms, GPU busy %.1f%%, splits %llu, clipped %llu "
+           "(dropped %llu, no room %llu)\n", what,
            (unsigned long long)n, draw / n / 1000.0, mx, cpu / n / 1000.0,
            draw * 100.0 / wall_us,
-           (unsigned long long)(b->pica.splits - a->pica.splits));
+           (unsigned long long)(b->pica.splits - a->pica.splits),
+           (unsigned long long)(b->pica.clip_tris - a->pica.clip_tris),
+           (unsigned long long)(b->pica.clip_dropped - a->pica.clip_dropped),
+           (unsigned long long)(b->pica.clip_overflow - a->pica.clip_overflow));
 }
 
 static void report(const Snap *a, const Snap *b, const char *what, int row)

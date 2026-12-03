@@ -7,6 +7,8 @@
 
 #include <stdint.h>
 
+#include "gs_hw.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,6 +25,26 @@ void gs_pica_tex_size(int w, int h, int cap, int *pw, int *ph);
  * average colour of their non-transparent 8-neighbours (alpha kept).
  * Returns 0 when out of memory (dst untouched). */
 int gs_pica_tex_fill(const uint32_t *rgba, int w, int h, int cap, uint32_t *dst);
+
+/* Clipping to the render target. The PICA clips only against w and z:
+ * x/y are taken to the rasteriser's fixed point as they come, and a
+ * vertex far outside the target (the GS's 4096x4096 primitive space, at
+ * the target's scale) can come out wrapped -- a large wrong triangle
+ * (docs/ygo/gs.md, "Clipping"). So the triangles idx[0..ni) (index k is
+ * vertex v[k - base], clip coordinates as the GPU gets them) with a vertex
+ * outside |x| <= w, |y| <= w are clipped to that box on the CPU: new
+ * vertices (every attribute interpolated in clip space, so the PICA's
+ * perspective-correct interpolation sees the same values along the cut)
+ * are appended at v[*nv .. max_v), and the indices are rewritten in their
+ * order (draw order is kept) into idx, up to max_i; triangles wholly
+ * outside are dropped. tmp holds ni indices. A triangle that does not fit
+ * is left as it was (counted in st->overflow). Returns the new index
+ * count. */
+typedef struct GSPicaClipStats {
+    uint32_t clipped, dropped, added_tris, overflow;
+} GSPicaClipStats;
+int gs_pica_clip(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *idx, int ni,
+                 int max_i, uint16_t *tmp, GSPicaClipStats *st);
 
 #ifdef __cplusplus
 }

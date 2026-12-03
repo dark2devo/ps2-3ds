@@ -311,6 +311,38 @@ runner never installs a back end (its output is unchanged).
   perspective-correct too, the GS's are affine), UV as texels. Sprites
   are two triangles, lines and points thin quads, flat shading the last
   colour. Triangles are batched per state: ~22 draw calls a frame.
+* **Clipping**: the GS has none -- every vertex lies in its 4096x4096
+  primitive space (12.4 X/Y minus XYOFFSET, so the game's window is
+  -1728..2368 x -1824..2272 around the 640x448 frame) and the rasteriser
+  just scissors -- and the PICA clips only against w and z: x and y go
+  to its rasteriser's fixed point as they come (Azahar's software
+  rasteriser notes that hardware takes window positions modulo a wrap
+  value, and Azahar itself clips x/y exactly, so it cannot show the
+  effect). Seen on hardware: a large white triangle blinking during the
+  Select Area camera pan (Area 1, then on), one edge a horizontal line
+  across the screen, on a dark background. The PC stream of that route
+  (`gshw_replay --scan`) has nothing broken in it -- no NaN, no w <= 0,
+  no wrapped or saturated coordinate in the pan, every vertex inside the
+  primitive space -- but the island's ground is drawn with vertices up to
+  ~1 700 GS pixels outside the frame (~1 000 target pixels at
+  `res=native`), every frame, so the triangle is the PICA's handling of
+  those. Fix (`gs_pica_clip`, `gs/gs_hw_pica.c`, called by `gs_pica.c`
+  for every batch and draw): a triangle with a vertex outside the render
+  target (|x| > w or |y| > w in clip space) is clipped to it on the CPU
+  (Sutherland-Hodgman against the four planes, every attribute
+  interpolated in clip space, so the PICA's perspective-correct
+  interpolation gives the same values along the cut), the polygon drawn
+  as a fan in the triangle's place (draw order kept); triangles wholly
+  outside are dropped. What reaches the GPU then lies inside the target,
+  as on the GS after the scissor. On the Free Battle route (6 600
+  fields, `gshw_replay --clip`): 1.12 M triangles clipped (0.60 M added
+  by the fans), 6.48 M of 25.6 M dropped as wholly outside, none left
+  unclipped for want of arena room, and no vertex left outside the
+  target (`--scan`). The 3DS log counts them on the `gpu time` line
+  (`clipped N (dropped N, no room N)`) and prints the first 16
+  triangles with a vertex over 4x the target's half-size from its
+  centre (`gspica: far vertex`), so a hardware run shows what reached
+  the clipper if the triangle is ever seen again.
 * **Textures**: `gs_tc_get` (the raw cache, page generations) -> the
   palette or TEXA -> RGBA8 tiled into linear memory, cached per (TBP,
   TBW, PSM, size, a hash of the palette or TEXA); 24 MB budget on the

@@ -533,7 +533,10 @@ static PV *be_batch(const GSHwState *s, int nv, int ni, uint16_t **idx, uint32_t
 {
     if (nv > MAX_V || ni + 8 > MAX_I)
         return NULL;
-    prep(s, nv, ni);
+    /* and room for what clipping adds: 2 vertices and a triangle more for
+     * each triangle (up to 4 and 4; past the room a triangle is drawn
+     * unclipped and counted, "no room" in the log) */
+    prep(s, nv + 2 * (ni / 3) + 16, 2 * ni + 16);
     *idx = s_idx + s_iused;
     *base = (uint32_t)s_used;
     xf->kx = s_kx; xf->bx = s_bx;
@@ -543,15 +546,68 @@ static PV *be_batch(const GSHwState *s, int nv, int ni, uint16_t **idx, uint32_t
     return s_vbase + s_used;
 }
 
+/* ---- clipping to the target ----
+ * The PICA clips against w and z only; a vertex far outside the target
+ * (the GS's primitive space reaches +-2048 pixels around the frame, about
+ * +-1000 target pixels) reaches the rasteriser's fixed point unclipped and
+ * can come out wrapped: a large wrong triangle (seen on hardware: a white
+ * one across the screen during the Select Area camera pan). Triangles with
+ * a vertex outside the target are clipped to it on the CPU
+ * (gs/gs_hw_pica.c, gs_pica_clip; docs/ygo/gs.md, "Clipping"). */
+#define CLIP_TMP (3 * 4096 + 64)
+static u16 s_clip_tmp[CLIP_TMP];
+static GSPicaClipStats s_clip;
+static unsigned s_far_log;
+
+/* the first 16 triangles with a vertex far outside (over 4x the target's
+ * half-size from its centre), to the log: window pixels before clipping */
+static void far_log(const u16 *ix, int ni)
+{
+    for (int i = 0; i + 2 < ni && s_far_log < 16; i += 3) {
+        const PV *p[3] = { &s_vbase[ix[i]], &s_vbase[ix[i + 1]], &s_vbase[ix[i + 2]] };
+        int far = 0;
+        for (int k = 0; k < 3; k++)
+            if (p[k]->x > 4.0f * p[k]->w || -p[k]->x > 4.0f * p[k]->w ||
+                p[k]->y > 4.0f * p[k]->w || -p[k]->y > 4.0f * p[k]->w || !(p[k]->w > 0.0f))
+                far = 1;
+        if (!far)
+            continue;
+        s_far_log++;
+        printf("gspica: far vertex (GPU frame %llu), target px:", (unsigned long long)s_frames);
+        for (int k = 0; k < 3; k++)
+            printf(" (%.0f %.0f w %g rgba %02x%02x%02x%02x)",
+                   (p[k]->x / p[k]->w + 1.0f) * 0.5f * s_rt_w,
+                   (p[k]->y / p[k]->w + 1.0f) * 0.5f * s_rt_h, p[k]->w, p[k]->r, p[k]->g,
+                   p[k]->b, p[k]->a);
+        printf("\n");
+    }
+}
+
+/* the ni indices at s_iused (vertices up to s_used written): clipped,
+ * then counted */
+static void clip_commit(int ni)
+{
+    u16 *ix = s_idx + s_iused;
+    if (s_far_log < 16)
+        far_log(ix, ni);
+    if (ni <= CLIP_TMP) {
+        int used = s_used;
+        ni = gs_pica_clip(s_vbase, 0, &used, MAX_V, ix, ni, MAX_I - 8 - s_iused, s_clip_tmp,
+                          &s_clip);
+        s_used = used;
+    }
+    s_iused += ni;
+}
+
 static void be_batch_done(int nv, int ni)
 {
     s_used += nv;
-    s_iused += ni;
+    clip_commit(ni);
 }
 
 static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
 {
-    prep(s, n, n);
+    prep(s, n + 16, 3 * n + 16);   /* and room for clipping */
     float kx = s_kx, ky = s_ky, bx = s_bx, by = s_by, iu = s_iu, iv = s_iv;
     PV *o = s_vbase + s_used;
     for (int i = 0; i < n; i++, o++) {
@@ -581,7 +637,10 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
             s_pvc_next++;
         }
     }
-    seq(n);
+    s_used += n;
+    for (int i = 0; i < n; i++)
+        s_idx[s_iused + i] = (u16)(s_used - n + i);
+    clip_commit(n);
 }
 
 /* a w x h RGBA8 picture as a PICA texture; above cap (0: none) in either
@@ -943,6 +1002,9 @@ void gs_pica_stats(GSPicaStats *s)
     s->gpu_cpu_us = s_gpu_cpu_us;
     s->gpu_timed = s_gpu_timed;
     s->gpu_draw_max_us = s_gpu_draw_max_us;
+    s->clip_tris = s_clip.clipped;
+    s->clip_dropped = s_clip.dropped;
+    s->clip_overflow = s_clip.overflow;
     memcpy(s->cb_ticks, s_cb_ticks, sizeof s_cb_ticks);
     memcpy(s->cb_calls, s_cb_calls, sizeof s_cb_calls);
 }
