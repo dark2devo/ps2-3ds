@@ -54,7 +54,9 @@ void hle_00286e00(EECtx *ctx)   /* sceOpen(name, flags) */
     } else if (!strncmp(name, "cdrom", 5) &&
                rt_cd_host_path(name, host, sizeof host) == 0 &&
                (flags & 3) == 1) {
+        uint64_t t0 = rt_io_begin();
         FILE *f = fopen(host, "rb");
+        rt_io_end(RT_IO_DISC, t0, 0, "sceOpen %s", name);
         if (f && (fd = fd_alloc()) >= 0)
             fds[fd].f = f;
         else if (f)
@@ -104,7 +106,10 @@ void hle_00287440(EECtx *ctx)   /* sceRead(fd, buf, size) */
         memcpy(dst, fds[fd].mem + fds[fd].pos, (size_t)n);
         fds[fd].pos += (uint32_t)n;
     } else {
+        uint64_t t0 = rt_io_begin();
         n = (int32_t)fread(dst, 1, size, fds[fd].f);
+        rt_io_end(RT_IO_DISC, t0, n > 0 ? (uint32_t)n : 0,
+                  "sceRead %s, %u bytes", fds[fd].name, size);
     }
     rt_trace(RT_T_FILE, "sceRead(%d %s, %08x, %u) = %d\n", fd, fds[fd].name,
              buf, size, n);

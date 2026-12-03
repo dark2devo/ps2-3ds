@@ -179,6 +179,8 @@ typedef struct Snap {
     GSPicaStats pica;
     uint64_t gsfe[GS_PROF_N];       /* prof=2: the GS front end's parts */
     uint64_t vif1;                  /* prof>=1, threads=2: the VIF1 parser */
+    uint64_t io_ticks[2], io_bytes[2];  /* disc, memory card (rt.io_*) */
+    uint32_t io_calls[2];
 } Snap;
 static Snap s_prev, s_first;
 
@@ -451,6 +453,28 @@ static void snap(Snap *s)
     }
     memcpy(s->gsfe, gs_prof_ticks, sizeof s->gsfe);
     s->vif1 = rt.prof_vif1;
+    memcpy(s->io_ticks, rt.io_ticks, sizeof s->io_ticks);
+    memcpy(s->io_bytes, rt.io_bytes, sizeof s->io_bytes);
+    memcpy(s->io_calls, rt.io_calls, sizeof s->io_calls);
+}
+
+/* prof>=1: the disc and memory-card I/O (host time, calls, bytes), when
+ * there was any; the whole run's only at the end */
+static void report_io(const Snap *a, const Snap *b, const char *what,
+                      double wall)
+{
+    uint32_t dc = b->io_calls[0] - a->io_calls[0];
+    uint32_t mc = b->io_calls[1] - a->io_calls[1];
+    if (!rt.prof_detail || (!dc && !mc) || (what[0] == 'r' && s_running))
+        return;
+    printf("  io %s: disc %u calls %llu KB %.1f ms (%.1f%%), memory card "
+           "%u calls %llu KB %.1f ms (%.1f%%)\n", what, (unsigned)dc,
+           (unsigned long long)((b->io_bytes[0] - a->io_bytes[0]) >> 10),
+           (double)(b->io_ticks[0] - a->io_ticks[0]) * 1000.0 / TICKS_PER_SEC,
+           (double)(b->io_ticks[0] - a->io_ticks[0]) * 100 / wall, (unsigned)mc,
+           (unsigned long long)((b->io_bytes[1] - a->io_bytes[1]) >> 10),
+           (double)(b->io_ticks[1] - a->io_ticks[1]) * 1000.0 / TICKS_PER_SEC,
+           (double)(b->io_ticks[1] - a->io_ticks[1]) * 100 / wall);
 }
 
 /* prof=2, GPU GS: the PICA back end's callbacks (gs_pica.c), % of wall
@@ -545,6 +569,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                (unsigned)(b->draws - a->draws));
         report_gpu(a, b, what, wall);
         report_pica(a, b, what, wall);
+        report_io(a, b, what, wall);
         fflush(stdout);
         fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row,
                 what, vps, vps * 100.0 / 59.94);
@@ -569,6 +594,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                (double)(b->gpu_wait - a->gpu_wait) * 100 / wall);
     report_gpu(a, b, what, wall);
     report_pica(a, b, what, wall);
+    report_io(a, b, what, wall);
     fflush(stdout);
     fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row, what,
             vps, vps * 100.0 / 59.94);
@@ -593,11 +619,18 @@ static void on_frame(uint32_t vsync, void *user)
      * application suspended either way. */
     if (aptShouldJumpToHome() || aptShouldClose() || !aptIsActive())
         ps2rt_gs_sync();
+    uint64_t t_apt = svcGetSystemTick();
     if (!aptMainLoop()) {
         printf("APT: exit requested at vsync %u\n", (unsigned)vsync);
         rt.quit = 1;
         return;
     }
+    /* the application suspended (HOME, sleep, a system applet): that
+     * time shows as EE+runtime in the speed line */
+    t_apt = svcGetSystemTick() - t_apt;
+    if (t_apt >= TICKS_PER_SEC / 10)
+        printf("APT: suspended %u ms at vsync %u\n",
+               (unsigned)(t_apt * 1000 / TICKS_PER_SEC), (unsigned)vsync);
     /* a new picture: once per game frame (the game flips every field and
      * steps every other one), or every 60 fields when nothing flips */
     if ((rt.flips != s_last_flips && rt.frame_steps != s_last_steps) ||
@@ -676,6 +709,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     cfg.on_frame = on_frame;
     cfg.pad_read = pad_read;
     cfg.clock = clock_ticks;
+    cfg.clock_hz = TICKS_PER_SEC;
     cfg.memcard_dir = MEMCARD_DIR;
     printf("memory card (slot 1): %s\n", MEMCARD_DIR);
     if (stat(INPUT_SCRIPT, &st) == 0) {

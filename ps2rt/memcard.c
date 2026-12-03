@@ -76,6 +76,12 @@ typedef struct McCard {
     char list_dir[1024];            /* card path of the listed directory */
     char list_pat[64];
     int  list_pos;
+    /* card_formatted and free_clusters, kept until a call that may change
+     * the card (rt_mc_rpc): the game polls sceMcGetInfo, and walking the
+     * card's directory costs a file-system request per entry (~0.4 s a
+     * call in Azahar, more on a console's SD card) */
+    int  cached, formatted;
+    uint32_t free;
 } McCard;
 
 static McCard cards[2];
@@ -121,8 +127,13 @@ static int exists(const char *host, rt_fs_stat *st)
 static int card_formatted(const McCard *c)
 {
     char p[1024];
+    if (c->cached & 1)
+        return c->formatted;
     snprintf(p, sizeof p, "%s/.mcunformatted", c->root);
-    return c->present && !exists(p, NULL);
+    McCard *w = (McCard *)c;
+    w->formatted = c->present && !exists(p, NULL);
+    w->cached |= 1;
+    return c->formatted;
 }
 
 /* card path (absolute or relative to the port's current directory) ->
@@ -341,8 +352,13 @@ static uint32_t dir_clusters(const char *host, int depth)
 
 static uint32_t free_clusters(const McCard *c)
 {
+    if (c->cached & 2)
+        return c->free;
     uint32_t used = dir_clusters(c->root, 0);
-    return used >= MC_ALLOC_CLUSTERS ? 0 : MC_ALLOC_CLUSTERS - used;
+    McCard *w = (McCard *)c;
+    w->free = used >= MC_ALLOC_CLUSTERS ? 0 : MC_ALLOC_CLUSTERS - used;
+    w->cached |= 2;
+    return c->free;
 }
 
 /* ---- directory listing (sorted: deterministic on every host) ----------- */
@@ -816,7 +832,8 @@ int rt_mc_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
     uint32_t dorigin = get32(send, 20), dbuf = get32(send, 24);
     uint32_t dparam = get32(send, 28);
     McCard *c;
-    McFd *d;
+    McFd *d = NULL;
+    uint64_t t0 = rt_io_begin();
 
     switch (fno) {
     case 0xfe:
@@ -930,6 +947,16 @@ int rt_mc_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
     else
         rt_trace(RT_T_FILE, "MC %s(fd/port %u/%u, size %u) -> %d\n",
                  fno_name(fno), dfd, dport, dsize, r);
+    /* anything but GetInfo, Close, Seek, Read, ChDir, GetDir,
+     * GetEntSpace, ChangeThreadPriority and GetSlotMax may have changed
+     * the card */
+    if (fno != 0x01 && fno != 0x03 && fno != 0x04 && fno != 0x05 &&
+        fno != 0x0c && fno != 0x0d && fno != 0x12 && fno != 0x14 &&
+        fno != 0x15)
+        cards[0].cached = cards[1].cached = 0;
+    rt_io_end(RT_IO_MC, t0, (fno == 0x05 || fno == 0x06) && r > 0 ?
+              (uint32_t)r : 0, "mc %s %s", fno_name(fno),
+              name[0] ? name : d ? d->host : "");
     put32(recv, rsize, 0, (uint32_t)r);
     return 0;
 }

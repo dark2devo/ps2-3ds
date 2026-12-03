@@ -7,7 +7,14 @@
  * LSN 1000; sceCdSearchFile answers with that LSN and sceCdRead reads the
  * sectors back from the host file. Names are matched case-insensitively,
  * ";1" and a "cdrom0:" prefix are ignored.
+ *
+ * Host files stay open (up to CD_OPEN_MAX, least recently used closed
+ * first) and unbuffered: a read of n sectors is one fread straight into
+ * EE memory, i.e. one read call on the host. With stdio's default buffer
+ * (BUFSIZ, 1 KB on newlib) a 2 MB read became ~2 000 calls, each a file
+ * system request on the 3DS -- fast on a PC, very slow on a real SD card.
  */
+#include <stdarg.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -20,17 +27,54 @@
 #define FIRST_LSN 1000u
 #define MAX_FILES 256
 
+#define CD_OPEN_MAX 8
+
 typedef struct {
     char     name[128];     /* "\\IRX\\CDVDSTM.IRX" upper case */
     char     host[512];
     uint32_t lsn, size;
+    FILE    *f;             /* open (unbuffered), or NULL */
+    uint32_t pos;           /* f's position in bytes */
+    uint32_t used;          /* last use (open_clock) */
 } CdFile;
 
 static CdFile files[MAX_FILES];
 static int nfiles;
 static uint32_t next_lsn = FIRST_LSN;
-static FILE *cache_f;
-static int cache_i = -1;
+static int nopen;
+static uint32_t open_clock;
+
+/* ---- I/O timing ------------------------------------------------------------ */
+
+uint64_t rt_io_begin(void)
+{
+    return rt.clock_hz ? rt.clock() : 0;
+}
+
+void rt_io_end(int kind, uint64_t t0, uint32_t bytes, const char *fmt, ...)
+{
+    if (!rt.clock_hz)
+        return;
+    uint64_t dt = rt.clock() - t0;
+    rt.io_ticks[kind] += dt;
+    rt.io_bytes[kind] += bytes;
+    rt.io_calls[kind]++;
+    if (dt < rt.clock_hz / 10)
+        return;
+    /* a call of 100 ms or more: one line (the first 200 of them) */
+    if (++rt.io_slow > 200) {
+        if (rt.io_slow == 201)
+            rt_log("slow io: more than 200, no more logged\n");
+        return;
+    }
+    char what[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(what, sizeof what, fmt, ap);
+    va_end(ap);
+    rt_log("slow io: %s: %u ms at vsync %u\n", what,
+           (unsigned)(dt * 1000 / rt.clock_hz), rt.vsync_count);
+}
 
 static int cmp_names(const void *a, const void *b)
 {
@@ -125,6 +169,33 @@ int rt_cd_search(const char *name, uint32_t *lsn, uint32_t *size)
     return 1;
 }
 
+/* the host file of files[fi], open */
+static FILE *cd_open(int fi)
+{
+    CdFile *f = &files[fi];
+    f->used = ++open_clock;
+    if (f->f)
+        return f->f;
+    if (nopen >= CD_OPEN_MAX) {
+        int lru = -1;
+        for (int i = 0; i < nfiles; i++)
+            if (files[i].f && (lru < 0 || files[i].used < files[lru].used))
+                lru = i;
+        fclose(files[lru].f);
+        files[lru].f = NULL;
+        nopen--;
+    }
+    uint64_t t0 = rt_io_begin();
+    f->f = fopen(f->host, "rb");
+    rt_io_end(RT_IO_DISC, t0, 0, "cd open %s", f->name);
+    if (!f->f)
+        return NULL;
+    setvbuf(f->f, NULL, _IONBF, 0);
+    f->pos = 0;
+    nopen++;
+    return f->f;
+}
+
 int rt_cd_read(uint32_t lsn, uint32_t sectors, uint8_t *dst)
 {
     while (sectors) {
@@ -144,23 +215,27 @@ int rt_cd_read(uint32_t lsn, uint32_t sectors, uint8_t *dst)
             continue;
         }
         CdFile *f = &files[fi];
-        if (cache_i != fi) {
-            if (cache_f)
-                fclose(cache_f);
-            cache_f = fopen(f->host, "rb");
-            cache_i = cache_f ? fi : -1;
-        }
+        FILE *h = cd_open(fi);
         uint32_t ns = (f->size + 2047u) / 2048u;
         uint32_t k = f->lsn + ns - lsn;
         if (k > sectors)
             k = sectors;
-        memset(dst, 0, (size_t)k * 2048u);
-        if (cache_f) {
-            fseek(cache_f, (long)(lsn - f->lsn) * 2048L, SEEK_SET);
-            if (fread(dst, 1, (size_t)k * 2048u, cache_f) == 0)
+        uint32_t off = (lsn - f->lsn) * 2048u, len = k * 2048u, got = 0;
+        if (h) {
+            uint64_t t0 = rt_io_begin();
+            /* no seek when the last read ended here (sequential reads) */
+            if (f->pos == off || fseek(h, (long)off, SEEK_SET) == 0)
+                got = (uint32_t)fread(dst, 1, len, h);
+            f->pos = got ? off + got : UINT32_MAX;
+            rt_io_end(RT_IO_DISC, t0, got, "cd read %s +0x%x, %u sectors",
+                      f->name, off, k);
+            if (!got)
                 rt_log("cd read: short read in %s\n", f->name);
         }
-        dst += (size_t)k * 2048u;
+        /* the end of the file's last sector (or all of it, unread) */
+        if (got < len)
+            memset(dst + got, 0, len - got);
+        dst += len;
         lsn += k;
         sectors -= k;
     }

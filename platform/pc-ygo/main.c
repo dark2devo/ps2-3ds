@@ -364,6 +364,7 @@ int main(int argc, char **argv)
         cfg.on_frame = on_frame;
     if (prof_every) {
         cfg.clock = clock_ns;
+        cfg.clock_hz = 1000000000u;
         cfg.prof_detail = 1;
         cfg.on_frame = on_frame_prof;
         prof_last.t = clock_ns();

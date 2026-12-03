@@ -42,6 +42,9 @@ typedef struct Ps2rtConfig {
      * side (rt.prof_*); with prof_detail also of VU programs and GS work
      * (two clock reads per VU program, GIF transfer and XGKICK) */
     uint64_t  (*clock)(void);
+    uint64_t    clock_hz;       /* its ticks per second (0: unknown; the
+                                 * disc and memory-card I/O is then not
+                                 * timed) */
     int         prof_detail;
     /* NULL: everything on the calling thread (serial, the default). Else
      * VIF1, VU1, the GIF and the GS model run on a second thread fed

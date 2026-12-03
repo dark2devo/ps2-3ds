@@ -188,6 +188,13 @@ typedef struct Rt {
     uint64_t prof_wait;
     uint64_t prof_gs_idle, prof_ee_idle;
     uint32_t gs_syncs;
+
+    /* disc and memory-card I/O (rt_io_begin/rt_io_end), with a clock and
+     * clock_hz: host time, bytes and calls per kind (RT_IO_*), and one
+     * "slow io" log line per call that took 100 ms or more */
+    uint64_t clock_hz;
+    uint64_t io_ticks[2], io_bytes[2];
+    uint32_t io_calls[2], io_slow;
 } Rt;
 
 extern Rt rt;
@@ -304,6 +311,14 @@ int  rt_sound_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
 void rt_mc_init(const char *dir);
 int  rt_mc_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
                uint8_t *recv, uint32_t rsize);
+
+/* cdvd.c: timing of host file I/O. t0 = rt_io_begin() (0 without a
+ * clock), then rt_io_end(kind, t0, bytes, what...) adds the call to
+ * rt.io_* and logs it when it took >= 100 ms; "what" is formatted only
+ * then */
+enum { RT_IO_DISC, RT_IO_MC };
+uint64_t rt_io_begin(void);
+void rt_io_end(int kind, uint64_t t0, uint32_t bytes, const char *fmt, ...);
 
 /* cdvd.c */
 int  rt_cd_init(const char *disc_dir);

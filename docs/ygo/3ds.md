@@ -307,3 +307,40 @@ Azahar the GPU numbers are the emulator's own timing; read them on a
 console only. A `hw:` line at the start names the console and its free
 memory. Tapping the bottom screen writes `MARK n at vsync v`, to tie the
 numbers to what was on screen; the game does not use the touch screen.
+
+Disc and memory-card I/O (`rt_io_begin`/`rt_io_end` in ps2rt/cdvd.c,
+timed with the console clock whatever `prof` says): any single call that
+takes 100 ms or more writes one line (the first 200),
+
+    slow io: cd read \D_MAP.BIN +0x1a2b000, 1299 sectors: 412 ms at vsync 4180
+    slow io: cd open \D_AUDIO.BIN: 130 ms at vsync 4000
+    slow io: mc GetInfo : 150 ms at vsync 4100
+
+(`cd read FILE +OFFSET, N sectors`, `cd open FILE`, `sceOpen`/`sceRead`
+for files opened by name, `mc OP NAME` for memory-card calls). With
+`prof=1` each speed report also gets, when there was any I/O,
+
+    io last s: disc 12 calls 704 KB 35.2 ms (3.1%), memory card 2 calls 0 KB 4.0 ms (0.4%)
+
+(host time in the calls, and its share of wall time). If the application
+is held inside `aptMainLoop` for 100 ms or more (HOME, sleep, a system
+applet), `APT: suspended N ms at vsync V` is logged: that time otherwise
+shows only as EE+runtime in the speed line.
+
+The disc's host files stay open (up to 8) and unbuffered, so a read of n
+sectors is one read call on the SD card (`cdvd.c`). Before, every read of
+a different file than the last one reopened it, and stdio's 1 KB buffer
+split a 2.6 MB read into ~2 600 file-system requests: free on a PC and in
+Azahar, slow on a console's SD card. Two stalls of 17-21 s with one vsync,
+EE+runtime 100 % and nothing drawn, in Free Battle's Select Area, were
+seen on hardware in three of four runs (`hwlogs/`, not committed); the
+`slow io` lines tell whether disc or memory-card I/O is the cause.
+
+The memory card's `sceMcGetInfo` walked the card's directory (an
+opendir and a stat per entry) on every call; the game polls it, ~25 times
+around Load Data alone, and each call took ~380 ms of emulated time in
+Azahar. memcard.c now keeps the free-cluster count and the formatted
+flag until a call that may change the card (open, write, delete,
+rename, mkdir, format...). The PC runner's frames, GS dump and card are
+byte-identical before and after both changes (Free Battle route to
+vsync 4400).

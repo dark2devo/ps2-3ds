@@ -215,6 +215,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.pad_read = cfg->pad_read;
     rt.pad_user = cfg->pad_user;
     rt.clock = cfg->clock;
+    rt.clock_hz = cfg->clock ? cfg->clock_hz : 0;
     rt.prof_detail = cfg->clock && cfg->prof_detail;
     rt.gs_thread = cfg->gs_thread;
     rt.frameskip = cfg->frameskip;
