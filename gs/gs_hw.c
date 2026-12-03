@@ -1033,6 +1033,66 @@ static inline void decode(GSVertex *g, const gs_u128 *l, int xyz)
     g->v = GS_BITS(gs.uv, 16, 14);
 }
 
+/* decode() then conv_out() of a strip vertex straight from its loop, with
+ * the state and mapping in a local copy (ConvK, conv_k): the same
+ * operations in the same order, so the same bits. conv_out() reads them
+ * from globals the stores into the arena may alias, so each vertex
+ * reloaded them all. */
+typedef struct ConvK {
+    float kx, bx, ky, by, kz, zscale, fs, ft;
+    s32 ofx, ofy;
+    u32 zmax;
+    int mode;           /* 0 untextured, 1 FST (UV: s, t constant), 2 STQ */
+    int xyzf;           /* XYZF2: Z in bits 4..27, F in 36..43 */
+    int fxyz;           /* F from XYZF2 (with fog) */
+    u8 fconst;          /* F otherwise */
+} ConvK;
+
+static void conv_k(ConvK *k, int xyz)
+{
+    k->kx = X.kx; k->bx = X.bx; k->ky = X.ky; k->by = X.by; k->kz = X.kz;
+    k->zscale = S_zscale;
+    k->zmax = S_zmax;
+    k->ofx = S_ofx; k->ofy = S_ofy;
+    k->mode = !S.tme ? 0 : S_fst ? 1 : 2;
+    k->fs = (float)GS_BITS(gs.uv, 0, 14) * (1.0f / 16.0f) * X.ku;
+    k->ft = (float)GS_BITS(gs.uv, 16, 14) * (1.0f / 16.0f) * X.kv;
+    k->xyzf = xyz == 4;
+    k->fxyz = S.fog && xyz == 4;
+    k->fconst = S.fog ? (u8)(gs.fog >> 56) : 255;
+}
+
+static inline void conv_fast(GSHwOutVertex *o, const gs_u128 *l, const ConvK *k)
+{
+    u64 lo = l[2].lo, hi = l[2].hi, c0 = l[1].lo, c1 = l[1].hi;
+    s32 gx = (s32)(lo & 0xffff), gy = (s32)((lo >> 32) & 0xffff);
+    u32 gz = k->xyzf ? (u32)(hi >> 4) & 0xffffff : (u32)hi;
+    float x = (float)(gx - k->ofx) * (1.0f / 16.0f);
+    float y = (float)(gy - k->ofy) * (1.0f / 16.0f);
+    float z = (float)(gz > k->zmax ? k->zmax : gz) * k->zscale;
+    float w, s, t;
+    if (k->mode == 2) {
+        float sv = f32b((u32)l[0].lo), tv = f32b((u32)(l[0].lo >> 32)), q = f32b((u32)l[0].hi);
+        if (q < 0.0f) { sv = -sv; tv = -tv; q = -q; }
+        if (!(q > 1e-20f)) { q = 1.0f; }
+        w = 1.0f / q;
+        s = sv * w;
+        t = tv * w;
+    } else {
+        w = 1.0f;
+        s = k->mode ? k->fs : 0.0f;
+        t = k->mode ? k->ft : 0.0f;
+    }
+    o->x = (x * k->kx + k->bx) * w;
+    o->y = (y * k->ky + k->by) * w;
+    o->z = z * k->kz * w;
+    o->w = w;
+    o->r = (u8)c0; o->g = (u8)(c0 >> 32); o->b = (u8)c1; o->a = (u8)(c1 >> 32);
+    o->f = k->fxyz ? (u8)(hi >> 36) : k->fconst;
+    o->s = s;
+    o->t = t;
+}
+
 /* queue entry src (loop index >= 0, or -1 - slot of gs.vq) as a GSVertex */
 static inline const GSVertex *qv(int src, GSVertex *tmp, const gs_u128 *q, int xyz, u32 vid0)
 {
@@ -1048,6 +1108,8 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
     int src[3], idx[3];        /* the queue: source, index in the batch (-1: none) */
     u32 j, vid0 = gs.vid;
     GSVertex tmp;
+    ConvK K;
+    int kok = 0;        /* K made (lazily: most runs are a loop or two) */
     if (prim < GS_TRIANGLE || prim > GS_TRIFAN || !be) return 0;
     /* the open batch's vertices are converted as they arrive: with the
      * current state */
@@ -1063,8 +1125,8 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
         idx[nq] = -1;
         if (B_v && S_iip && B_nv < B_cv) {
             /* converted once, as it arrives */
-            decode(&tmp, l, xyz);
-            conv_out(&B_v[B_nv], &tmp, &tmp);
+            if (!kok) { conv_k(&K, xyz); kok = 1; }
+            conv_fast(&B_v[B_nv], l, &K);
             idx[nq] = (int)(B_base + (u32)B_nv++);
         }
         if (++nq < 3) continue;
@@ -1075,6 +1137,7 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
                 S_ok = 0;
                 if (!build_state()) { batch_close(); goto shift; }
                 if (B_v && memcmp(&S, &B_s, offsetof(GSHwState, serial))) batch_close();
+                kok = 0;
             }
             if (S_t->up) { batch_close(); apply_pending_upload(S_t); }
             if (B_v && (B_ni + 3 > B_ci || B_nv + 3 > B_cv)) batch_close();
@@ -1089,6 +1152,7 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
                 else
                     left = want;
                 if (!B_v) goto shift;
+                kok = 0;
                 B_cv = S_iip ? left + 3 : 3 * left;
                 B_ci = 3 * left;
                 B_nv = B_ni = 0;
@@ -1097,8 +1161,13 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
             if (S_iip) {
                 for (k = 0; k < 3; k++) {
                     if (idx[k] < 0) {
-                        const GSVertex *g = qv(src[k], &tmp, q, xyz, vid0);
-                        conv_out(&B_v[B_nv], g, g);
+                        if (src[k] >= 0) {
+                            if (!kok) { conv_k(&K, xyz); kok = 1; }
+                            conv_fast(&B_v[B_nv], q + 3 * src[k], &K);
+                        } else {
+                            const GSVertex *g = &gs.vq[-1 - src[k]];
+                            conv_out(&B_v[B_nv], g, g);
+                        }
                         idx[k] = (int)(B_base + (u32)B_nv++);
                     }
                     B_i[B_ni++] = (u16)idx[k];

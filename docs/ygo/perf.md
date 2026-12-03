@@ -1082,7 +1082,90 @@ PC frames, `index.txt` and the GS dump of the 5 100-vsync run
 byte-identical (the PC uses `gs_mem.c`'s block generations too);
 `make -C gs test` passes; the CIA builds. Not yet run on a 3DS.
 
+## The GS stage on a third thread; a cheaper vertex path
+
+**Where the main thread's time went** (hardware, run 7, `threads=2`,
+`prof=1`, % of wall time): Select Area EE+runtime 43, GS stage 36, other
+wait 4, idle 15; core 2 VU 47, VIF+other 15, idle 38. Area 1 EE+runtime
+61, GS stage 35, other wait 1.4, idle 0; core 2 VU 33, VIF+other 15,
+idle 52. The GS stage (GIF, GS model, `gs_hw.c`, the PICA back end,
+citro3d, present) is all CPU work on the 3DS -- GPU drawing is ~23 % busy
+and texture work ~3-6 % -- so the main thread was saturated while core 2
+idled.
+
+On the replay (`gshw_replay --pica 256 --budget 24576 --clip`, the Free
+Battle route's GS dump, x86 -O2; gprof, so only roughly) the GS stage's
+work is: the PACKED vertex path ~40 % (`gs_hw_packed_stq` and its
+conversion, ~1.2 loops per call on these screens, so per-call costs
+count), IMAGE uploads swizzled into VRAM (`gs_trx_write`, PSMT8 columns:
+~1.1 MB a field in Area 1) ~30 %, the mock's per-vertex hashing and the
+clipping ~14 %, GIF parsing, texture lookups and state builds the rest.
+The citro3d calls themselves (~85 draws and their state a game frame)
+are a small part. Splitting the stage at the back end (vertex work on
+core 2, citro3d alone on the main thread) would have moved most of it but
+needed a GPU operation queue, a vertex arena that lives across frames with
+GPU-retire tracking, textures made without `linearAlloc` (libctru's linear
+heap has no lock) and round trips for render targets and downloads; the
+whole stage moves instead (`threads.md`, "The GS stage on a thread of its
+own"): the main thread keeps only the EE, the runtime and sound.
+
+**Expected on hardware** (from run 7's shares; the GS stage keeps its
+cost, plus some for two threads sharing core 2's caches):
+
+| screen | main thread after | core 2 after (`gscore=2`) | frame time | with `gscore=1` |
+|---|---|---|---|---|
+| Select Area | EE 44 % + waits for VU1 | VU+VIF 62 + GS 36 = 98 % | ~unchanged (core 2 full) | GS on core 1 (80 % cap): main and core 2 both under 70 %, +15-30 % |
+| Area 1 | EE+sound 63 % | 48 + 35 = 83 % | x0.83: **+20 %** | x0.65-0.7: +40-50 % |
+
+So `gscore=2` (the default, as asked) helps the main-thread-bound screens
+(Area 1, the duel arena and dialogue, where core 2 idled 50-64 %) and
+leaves Select Area, where core 2 is already busy, about where it was;
+`gscore=1` is worth a run on hardware. The speed line shows the GS thread
+("GS thread (core N): GS, present, other, idle"), so one run with `prof=1`
+says which core is full.
+
+**The vertex path** (`gs_hw.c`, `gs_hw_pica.c`, `gs_pica.c`), all exact:
+
+* A strip vertex is converted straight from its loop's qwords
+  (`conv_fast`) with the state and the mapping in a local copy (`ConvK`,
+  made on the first vertex of a run, not per call): `decode()` into a
+  `GSVertex` and `conv_out()` reloaded every state field from globals the
+  arena stores may alias. Same operations, same bits.
+* Clipping: the test per triangle is `|x| > w or |y| > w` (two compares
+  per vertex instead of four), and once a batch has a clipped triangle,
+  the triangles after it that need none are no longer copied vertex by
+  vertex.
+* The big-triangle diagnostic (`bigtri=10`, on by default) measured every
+  drawn triangle with three divisions; a division-free bound
+  (|det(x, y, w)| against |w0 w1 w2|) now skips those clearly under the
+  limit first.
+
+Replay, ms a field (best of 8, two interleaved rounds; the vertex path's
+share is smaller on x86 than on the ARM11, which pays for the reloads and
+divisions more): Select Area (4250-4400) 1.00-1.01 -> 0.96-0.97 (-4 %),
+Area 1 (4400-5100) 1.19-1.21 -> 1.18-1.19 (-1.5 %). Hash unchanged
+(`56364da7abb6ad1b` over the 5 100 fields with `--clip --pica 256`);
+`make -C gs test` passes.
+
+**Checks.** PC runner, Free Battle script to vsync 5100 with
+`--dump-dir`: `--threads 2` (GS thread on) gives frames and `index.txt`
+byte-identical to the serial build before the change (1 391 files).
+A `--threads 2` run to vsync 7000 (through the duel
+arena's intro) with `--profile 500` ran without a hang (47 043 waits); on
+the PC the GS thread is the busy one (the software rasteriser: 97-100 %
+of its time), the main thread waits 90 % and more. The VU thread's VU
+column no longer counts its waits for room in q2 inside an XGKICK (they
+were counted as both VU and idle, which a GS thread on core 2 that falls
+behind would have made misleading). The CIA builds. Not yet run on a 3DS.
+
 ## Where I am
+
+**Latest:** with `threads=2` the GS stage now runs on a third thread
+(core 2 below the VU thread by default, `gscore=1` for core 1,
+`gsthread=0` for the old split) and the strip vertex path and clipping
+test are cheaper ("The GS stage on a third thread; a cheaper vertex
+path"); expected +20 % in Area 1 on hardware, Select Area about the same
+unless `gscore=1` helps. Earlier:
 
 Working on Free Battle's Select Area (the island map) only, at Azahar's
 100 % clock (global `cpu_clock_percentage=100`, default; the per-title

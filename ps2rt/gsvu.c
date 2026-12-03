@@ -519,8 +519,15 @@ static void q2_wait_space(uint32_t target)
             rt.gs_thread->event_wait(ev_space);
         __atomic_store_n(&vu_space, 0, __ATOMIC_SEQ_CST);
     }
-    if (rt.clock)
-        rt.prof_gs_idle += rt.clock() - t0;
+    if (rt.clock) {
+        uint64_t d = rt.clock() - t0;
+        rt.prof_gs_idle += d;
+        /* a wait inside an XGKICK is idle time, not VU1's: kept out of
+         * the VU column through prof_gs_in_vu (otherwise unused when
+         * threaded) */
+        if (rt.prof_in_vu)
+            rt.prof_gs_in_vu += d;
+    }
 }
 
 /* room for a record of size bytes in q2: where to write it */

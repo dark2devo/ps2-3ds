@@ -1,4 +1,5 @@
 /* gs_hw_pica.c -- the CPU side of a PICA200 texture (gs_hw_pica.h). */
+#include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
 
@@ -145,6 +146,13 @@ static unsigned outcode(const GSHwOutVertex *p)
     return (p->x > p->w) | (-p->x > p->w) << 1 | (p->y > p->w) << 2 | (-p->y > p->w) << 3;
 }
 
+/* outcode() != 0, cheaper: |x| > w is x > w or -x > w (NaN in either:
+ * both false) */
+static int outside(const GSHwOutVertex *p)
+{
+    return (fabsf(p->x) > p->w) | (fabsf(p->y) > p->w);
+}
+
 static float plane_d(const GSHwOutVertex *p, int k)
 {
     switch (k) {
@@ -182,8 +190,8 @@ int gs_pica_clip(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *
 {
     int i, no, first = -1;
     for (i = 0; i + 2 < ni; i += 3)
-        if (outcode(&v[idx[i] - base]) | outcode(&v[idx[i + 1] - base]) |
-            outcode(&v[idx[i + 2] - base])) {
+        if (outside(&v[idx[i] - base]) | outside(&v[idx[i + 1] - base]) |
+            outside(&v[idx[i + 2] - base])) {
             first = i;
             break;
         }
@@ -198,6 +206,14 @@ int gs_pica_clip(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *
         int ia[8], ib[8], *iin = ia, *iout = ib, *isw;
         unsigned oc[3], all_or, all_and;
         int n = 3, k, j, m, need_v = 0, ntri;
+        /* the vertices are copied only for a triangle that is clipped
+         * (v is only appended to, so they stay where they are) */
+        if (!(outside(&v[tmp[i] - base]) | outside(&v[tmp[i + 1] - base]) |
+              outside(&v[tmp[i + 2] - base]))) {
+            if (no + 3 > max_i) goto keep;
+            for (k = 0; k < 3; k++) idx[no++] = tmp[i + k];
+            continue;
+        }
         for (k = 0; k < 3; k++) {
             ia[k] = tmp[i + k];
             pa[k] = v[tmp[i + k] - base];
@@ -205,11 +221,6 @@ int gs_pica_clip(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *
         }
         all_or = oc[0] | oc[1] | oc[2];
         all_and = oc[0] & oc[1] & oc[2];
-        if (!all_or) {
-            if (no + 3 > max_i) goto keep;
-            for (k = 0; k < 3; k++) idx[no++] = tmp[i + k];
-            continue;
-        }
         if (all_and) {   /* wholly outside one plane: nothing to draw */
             st->dropped++;
             continue;

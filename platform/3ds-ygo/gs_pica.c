@@ -30,6 +30,7 @@
  */
 #include <3ds.h>
 #include <citro3d.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -710,8 +711,19 @@ static void big_scan(const u16 *ix, int ni, int first_new)
     float sc = (float)(s->sc_x1 - s->sc_x0 + 1) * t->sx * (float)(s->sc_y1 - s->sc_y0 + 1) * t->sy;
     float lim = 2.0f * s_big_frac * sc;   /* against twice the area */
     float full = 2.0f * 0.40f * sc;
+    /* a first test without divisions: the screen area is hw*hh*|D|/|W|
+     * with D the determinant of the rows (x, y, w) and W = w0*w1*w2; a
+     * triangle clearly under the limit (1 % margin for the rounding) is
+     * skipped, the rest are measured as before. NaNs and W = 0 go on. */
+    float lim_d = lim * (1.0f / 1.01f) / (hw * hh);
     for (int i = 0; i + 2 < ni; i += 3, s_rec_order++) {
         const PV *p[3] = { &s_vbase[ix[i]], &s_vbase[ix[i + 1]], &s_vbase[ix[i + 2]] };
+        float D = p[0]->x * (p[1]->y * p[2]->w - p[2]->y * p[1]->w) -
+                  p[0]->y * (p[1]->x * p[2]->w - p[2]->x * p[1]->w) +
+                  p[0]->w * (p[1]->x * p[2]->y - p[2]->x * p[1]->y);
+        float W = p[0]->w * p[1]->w * p[2]->w;
+        if (W != 0.0f && fabsf(D) <= lim_d * fabsf(W))
+            continue;
         float X[3], Y[3];
         for (int k = 0; k < 3; k++) {
             float iw = 1.0f / p[k]->w;

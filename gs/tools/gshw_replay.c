@@ -507,6 +507,7 @@ int main(int argc, char **argv)
     uint8_t *buf = NULL;
     size_t cap = 0;
     double best = 1e30, best_win = 1e30;
+    int nvs = 0;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--fields") && i + 1 < argc) fields = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
@@ -538,6 +539,8 @@ int main(int argc, char **argv)
     if (!fp || gsdump_check_header(fp)) { fprintf(stderr, "%s: not a GS dump\n", in); return 1; }
     while (gsdump_read(fp, &r, &buf, &cap) == 1) {
         Rec *o;
+        /* nothing past the fields replayed is loaded */
+        if (r.type == GSDUMP_VSYNC && ++nvs > fields) break;
         size_t k;
         if (nrec == caprec) {
             caprec = caprec ? caprec * 2 : 4096;
