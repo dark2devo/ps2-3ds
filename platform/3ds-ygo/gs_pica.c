@@ -48,9 +48,10 @@ extern const u32 gs_pica_shbin_size;
  * 0.8 x 1 */
 static int s_rt_w = 512, s_rt_h = 256, s_res_full;
 static int s_texmax;                   /* textures above this are downsampled */
-#define ARENA_BYTES (1536 * 1024)          /* vertices: under 65536 */
+#define ARENA_BYTES (1536 * 1024)          /* one segment: under 65536 vertices */
+#define NSEG 2                             /* segments a frame can use */
 #define MAX_V (ARENA_BYTES / (int)sizeof(PV))
-#define MAX_I (3 * MAX_V)
+#define MAX_I (3 * MAX_V * NSEG)
 #define MAX_TEX_FREE 256
 
 #define DISPLAY_TRANSFER_FLAGS                                                    \
@@ -72,9 +73,12 @@ typedef struct PTex { C3D_Tex tex; } PTex;
 static DVLB_s *s_dvlb;
 static shaderProgram_s s_prog;
 static C3D_AttrInfo s_attr;
-static C3D_BufInfo s_buf;
+static C3D_BufInfo s_buf[NSEG];       /* one per arena segment */
 static C3D_RenderTarget *s_top;
-static PV *s_arena;
+static PV *s_arena;                    /* NSEG segments of MAX_V vertices */
+static PV *s_vbase;                    /* the segment in use */
+static int s_seg;
+static unsigned s_split_log;
 static u16 *s_idx;                     /* the index arena, after the vertices */
 static int s_used;                     /* vertices in the arena */
 static int s_iused, s_ifirst;          /* indices; the batch's first */
@@ -150,7 +154,9 @@ static void frame_begin(void)
         write_shot();
     C3D_BindProgram(&s_prog);
     C3D_SetAttrInfo(&s_attr);
-    C3D_SetBufInfo(&s_buf);
+    s_seg = 0;
+    s_vbase = s_arena;
+    C3D_SetBufInfo(&s_buf[0]);
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthMap(true, -1.0f, 0.0f);
     C3D_TexBind(1, &s_fogramp);
@@ -195,10 +201,33 @@ static void frame_end(void)
 #define CMD_SLACK_WORDS 0x4000u     /* 64 KB */
 static void need(int nv, int ni)
 {
-    if (s_used + nv <= MAX_V && s_iused + ni + 8 <= MAX_I &&
-        gpuCmdBufOffset + CMD_SLACK_WORDS <= gpuCmdBufSize)
+    int room_i = s_iused + ni + 8 <= MAX_I;
+    int room_cmd = gpuCmdBufOffset + CMD_SLACK_WORDS <= gpuCmdBufSize;
+    if (s_used + nv <= MAX_V && room_i && room_cmd)
         return;
+    if (room_i && room_cmd && s_seg + 1 < NSEG) {
+        /* the next arena segment, in the same frame: a vertex buffer
+         * change is GPU state like any other (16-bit indices address one
+         * segment) */
+        flush();
+        s_seg++;
+        s_vbase = s_arena + s_seg * MAX_V;
+        s_used = 0;
+        C3D_SetBufInfo(&s_buf[s_seg]);
+        return;
+    }
+    /* the frame so far is submitted and the next one waits for it; the
+     * state is set again from scratch (frame_begin clears what apply()
+     * remembers, and the callers apply after need) */
     s_splits++;
+    if (s_split_log < 16) {
+        s_split_log++;
+        printf("gspica: frame split (%s full: %d vertices, %d indices, "
+               "command buffer %lu of %lu words)\n",
+               !room_cmd ? "command buffer" : !room_i ? "index arena" : "vertex arena",
+               s_seg * MAX_V + s_used, s_iused, (unsigned long)gpuCmdBufOffset,
+               (unsigned long)gpuCmdBufSize);
+    }
     frame_end();
     frame_begin();
 }
@@ -510,7 +539,7 @@ static PV *be_batch(const GSHwState *s, int nv, int ni, uint16_t **idx, uint32_t
     xf->ky = s_ky; xf->by = s_by;
     xf->kz = -1.0f;
     xf->ku = s_iu; xf->kv = s_iv;
-    return s_arena + s_used;
+    return s_vbase + s_used;
 }
 
 static void be_batch_done(int nv, int ni)
@@ -523,7 +552,7 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
 {
     prep(s, n, n);
     float kx = s_kx, ky = s_ky, bx = s_bx, by = s_by, iu = s_iu, iv = s_iv;
-    PV *o = s_arena + s_used;
+    PV *o = s_vbase + s_used;
     for (int i = 0; i < n; i++, o++) {
         if (v[i].id) {
             int k;
@@ -757,7 +786,7 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
     replace_combiner(1);
     C3D_TexSetFilter(&x2->tex, GPU_NEAREST, GPU_NEAREST);
     C3D_TexBind(0, &x2->tex);
-    quad_pv(s_arena + s_used, x * t->sx, y * t->sy, (x + w) * t->sx, (y + h) * t->sy, 0.0f, 0.0f,
+    quad_pv(s_vbase + s_used, x * t->sx, y * t->sy, (x + w) * t->sx, (y + h) * t->sy, 0.0f, 0.0f,
             (float)w / pw, (float)h / ph, s_rt_w, s_rt_h);
     seq(6);
     flush();
@@ -804,7 +833,7 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
         float Y0 = c[i].dy * PIC_H, Y1 = Y0 + c[i].dh * PIC_H;
         float s0 = c[i].x * t->sx / s_rt_w, s1 = (c[i].x + c[i].w) * t->sx / s_rt_w;
         float t0 = c[i].y * t->sy / s_rt_h, t1 = (c[i].y + c[i].h) * t->sy / s_rt_h;
-        PV *o = s_arena + s_used;
+        PV *o = s_vbase + s_used;
         PV q[4];
         for (int k = 0; k < 4; k++) {
             float X = (k & 1) ? X1 : X0, Y = (k & 2) ? Y1 : Y0;
@@ -936,14 +965,17 @@ int gs_pica_init(int res_full, int texmax)
     AttrInfo_AddLoader(&s_attr, 1, GPU_UNSIGNED_BYTE, 4);
     AttrInfo_AddLoader(&s_attr, 2, GPU_FLOAT, 2);
     AttrInfo_AddLoader(&s_attr, 3, GPU_UNSIGNED_BYTE, 4);   /* F (and padding) */
-    s_arena = linearAlloc(ARENA_BYTES + MAX_I * sizeof(u16));
+    s_arena = linearAlloc(NSEG * ARENA_BYTES + MAX_I * sizeof(u16));
     if (!s_arena) {
         printf("gspica: no linear memory for the vertex arena\n");
         return 0;
     }
-    s_idx = (u16 *)((u8 *)s_arena + ARENA_BYTES);
-    BufInfo_Init(&s_buf);
-    BufInfo_Add(&s_buf, s_arena, sizeof(PV), 4, 0x2310);
+    s_idx = (u16 *)((u8 *)s_arena + NSEG * ARENA_BYTES);
+    s_vbase = s_arena;
+    for (int i = 0; i < NSEG; i++) {
+        BufInfo_Init(&s_buf[i]);
+        BufInfo_Add(&s_buf[i], s_arena + i * MAX_V, sizeof(PV), 4, 0x2310);
+    }
     /* the fog ramp: texel x holds x, sampled at (F + 0.5) / 256 */
     if (!C3D_TexInit(&s_fogramp, 256, 8, GPU_L8)) {
         printf("gspica: no memory for the fog ramp\n");
@@ -963,7 +995,7 @@ int gs_pica_init(int res_full, int texmax)
     gs_hw_set_backend(&s_be);
     printf("gspica: GS on the GPU (res %s: targets %dx%d, texmax %d, arena %d KB, "
            "texture budget 24 MB), linear %u KB free, VRAM %u KB free\n",
-           res_full ? "full" : "native", s_rt_w, s_rt_h, texmax, ARENA_BYTES >> 10,
+           res_full ? "full" : "native", s_rt_w, s_rt_h, texmax, (NSEG * ARENA_BYTES) >> 10,
            (unsigned)(linearSpaceFree() >> 10), (unsigned)(vramSpaceFree() >> 10));
     return 1;
 }
