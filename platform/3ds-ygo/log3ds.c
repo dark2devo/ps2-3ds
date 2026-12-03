@@ -4,13 +4,21 @@
  *
  * stdout's device (devoptab_list[STD_OUT]) becomes a 256 KB ring in
  * memory: printf costs a memcpy, and the writer thread empties the ring
- * into the file once a second (sooner when 64 KB are waiting). On the
- * user's console every SD write request costs ~60-110 ms whatever its
+ * into the file every 5 s (sooner when 64 KB are waiting). On the
+ * user's console every SD write request costs ~20-110 ms whatever its
  * size, and the file system does one request at a time: the game's disc
  * reads (from the same card) wait behind a log write, so the log is
- * written in few requests -- once a second instead of every 100 ms, and
- * without O_APPEND (libctru's sdmc_write asks the file's size before
- * every append: a second request per write); the offset is kept here.
+ * written in few requests -- every 5 s, and without O_APPEND (libctru's
+ * sdmc_write asks the file's size before every append: a second request
+ * per write); the offset is kept here.
+ *
+ * The file is made long ahead of the text (RESERVE, 4 MB, then 4 MB more
+ * whenever the text reaches it): the reserve is written once, with
+ * newlines, so a log write never makes the file grow (no cluster
+ * allocation in the FAT per write) and a log cut short by a crash or a
+ * power-off ends in blank lines, not in zero bytes or another file's old
+ * data. ygo_log_sync() and ygo_log_close() cut the file at the text's
+ * real end (the next write after a sync reserves again).
  * "log: N SD writes in the last N s ..." (once a minute) says what they
  * cost. On a console an SD write that makes the file
  * grow into a new cluster (every 32 KB on the user's card) took 17-21 s
@@ -33,6 +41,9 @@
 #include "ygo_game.h"
 
 #define RING_SIZE (256u * 1024u)        /* power of two */
+#define RESERVE (4u * 1024u * 1024u)    /* the file's length ahead of the text */
+#define PAD_CHUNK (256u * 1024u)        /* newlines per write of the reserve */
+#define FLUSH_S 5                       /* seconds between writes */
 #define TICKS_PER_MS ((u64)SYSCLOCK_ARM11 / 1000u)
 
 static char s_ring[RING_SIZE];
@@ -41,7 +52,8 @@ static u32 s_dropped, s_dropped_told;
 static LightLock s_put_lock;            /* producers (any thread) */
 static LightLock s_write_lock;          /* the file (writer or sync) */
 static int s_fd = -1;
-static u32 s_file_off;
+static u32 s_file_off;                  /* the text's end */
+static u32 s_file_size;                 /* the file's length on the card */
 static u32 s_nw, s_nw_slow;            /* writes, of them >= 100 ms */
 static u64 s_w_ticks, s_w_max;         /* since the last summary */
 static u64 s_sum_t;
@@ -82,8 +94,55 @@ static const devoptab_t s_dotab = {
     .write_r = log_write_r,
 };
 
+/* the file made at least `need` bytes long, RESERVE at a time, with
+ * newlines; 0 when the card refused (the text is then written past the
+ * end, as before) */
+static int s_no_reserve;
+
+static int reserve(u32 need)
+{
+    if (need <= s_file_size || s_no_reserve)
+        return 1;
+    u32 to = (need + RESERVE - 1) / RESERVE * RESERVE;
+    char *pad = malloc(PAD_CHUNK);
+    if (!pad)
+        return 0;
+    memset(pad, '\n', PAD_CHUNK);
+    u64 t0 = svcGetSystemTick();
+    u32 from = s_file_size;
+    int ok = lseek(s_fd, (off_t)s_file_size, SEEK_SET) == (off_t)s_file_size;
+    while (ok && s_file_size < to) {
+        u32 k = to - s_file_size < PAD_CHUNK ? to - s_file_size : PAD_CHUNK;
+        ssize_t w = write(s_fd, pad, k);
+        if (w <= 0)
+            ok = 0;
+        else
+            s_file_size += (u32)w;
+    }
+    free(pad);
+    s_no_reserve = !ok;
+    char line[128];
+    int k = snprintf(line, sizeof line, "log: file reserved to %lu KB "
+                     "(from %lu KB) in %llu ms%s\n",
+                     (unsigned long)(s_file_size >> 10), (unsigned long)(from >> 10),
+                     (unsigned long long)((svcGetSystemTick() - t0) / TICKS_PER_MS),
+                     ok ? "" : ", the card refused");
+    put(line, (size_t)k);
+    return ok;
+}
+
+/* the file cut at the text's end */
+static void trim(void)
+{
+    if (s_file_size > s_file_off && ftruncate(s_fd, (off_t)s_file_off) == 0)
+        s_file_size = s_file_off;
+}
+
 static void file_write(const char *p, u32 n)
 {
+    reserve(s_file_off + n);
+    if (lseek(s_fd, (off_t)s_file_off, SEEK_SET) != (off_t)s_file_off)
+        return;
     u64 t0 = svcGetSystemTick();
     u32 off = s_file_off, left = n;
     while (left) {
@@ -94,6 +153,8 @@ static void file_write(const char *p, u32 n)
         left -= (u32)k;
         s_file_off += (u32)k;
     }
+    if (s_file_off > s_file_size)
+        s_file_size = s_file_off;
     u64 dt = svcGetSystemTick() - t0, ms = dt / TICKS_PER_MS;
     s_nw++;
     s_w_ticks += dt;
@@ -149,11 +210,12 @@ static void summary(void)
         return;
     char line[160];
     int k = snprintf(line, sizeof line, "log: %lu SD writes in the last %llu s, avg %.0f ms, "
-                     "max %llu ms, %lu of them 100 ms or more; file %lu KB\n",
+                     "max %llu ms, %lu of them 100 ms or more; file %lu KB "
+                     "(%lu KB reserved)\n",
                      (unsigned long)s_nw, (unsigned long long)((now - s_sum_t) / SYSCLOCK_ARM11),
                      (double)s_w_ticks / s_nw / TICKS_PER_MS,
                      (unsigned long long)(s_w_max / TICKS_PER_MS), (unsigned long)s_nw_slow,
-                     (unsigned long)(s_file_off >> 10));
+                     (unsigned long)(s_file_off >> 10), (unsigned long)(s_file_size >> 10));
     put(line, (size_t)k);
     s_nw = s_nw_slow = 0;
     s_w_ticks = s_w_max = 0;
@@ -168,7 +230,7 @@ static void writer(void *arg)
         svcSleepThread(100 * 1000 * 1000LL);
         u32 pending = __atomic_load_n(&s_head, __ATOMIC_ACQUIRE) - s_tail;
         u64 now = svcGetSystemTick();
-        if (now - last < SYSCLOCK_ARM11 && pending < 64u * 1024u)
+        if (now - last < FLUSH_S * (u64)SYSCLOCK_ARM11 && pending < 64u * 1024u)
             continue;
         last = now;
         summary();
@@ -182,6 +244,9 @@ void ygo_log_sync(void)
         return;
     fflush(stdout);
     drain();
+    LightLock_Lock(&s_write_lock);
+    trim();
+    LightLock_Unlock(&s_write_lock);
 }
 
 static void at_exit(void)
@@ -196,7 +261,7 @@ int ygo_log_open(const char *path)
     if (s_fd < 0)
         return -1;
     off_t end = lseek(s_fd, 0, SEEK_END);
-    s_file_off = end > 0 ? (u32)end : 0;
+    s_file_off = s_file_size = end > 0 ? (u32)end : 0;
     s_sum_t = svcGetSystemTick();
     LightLock_Init(&s_put_lock);
     LightLock_Init(&s_write_lock);
@@ -205,6 +270,7 @@ int ygo_log_open(const char *path)
     devoptab_list[STD_OUT] = &s_dotab;
     setvbuf(stdout, NULL, _IOLBF, 1024);
     s_open = 1;
+    reserve(s_file_off + 1);            /* now, before the game reads the card */
     /* above the main thread on its core: it runs for a moment every
      * 100 ms (a memcpy's worth); its SD writes wait without the CPU */
     s32 prio = 0x30;
@@ -229,6 +295,7 @@ void ygo_log_close(void)
         s_thread = NULL;
     }
     drain();
+    trim();
     devoptab_list[STD_OUT] = s_old_tab;
     close(s_fd);
     s_fd = -1;

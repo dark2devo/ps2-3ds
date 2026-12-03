@@ -427,20 +427,27 @@ waits, text is dropped and counted (`log: N bytes dropped (ring full)`).
 A disc read on the same card may still wait behind such a write: it would
 then show as a `slow io` line. Every SD write request costs ~60-110 ms on
 the user's card whatever its size (run 9: 48 log writes of 100 ms or more
-in ~3 minutes), so the writer now writes once a second (or when 64 KB are
+in ~3 minutes), so the writer now writes every 5 s (or when 64 KB are
 waiting) instead of every 100 ms, and with its own offset instead of
 `O_APPEND` (libctru's `sdmc_write` asks the file's size before every
-append, a second request): at most one log request a second for the
+append, a second request): at most one log request every 5 s for the
 disc reads to wait behind. Once a minute it reports what its writes
 cost:
 
     log: N SD writes in the last 60 s, avg N ms, max N ms, N of them 100 ms or more; file N KB
 
-Preallocating the file (`FSFILE_SetSize` ahead of the writes) is not
-done: whether it makes a write cheaper on this card is unknown, the
-allocation itself would block the card in one long request, and a
-crash would leave a log padded with zeros. The once-a-minute line says
-whether it is worth trying.
+Since run 10 the file is also made long ahead of the text: when the log
+opens (before the game boots) 4 MB of newlines are written past the
+text, and 4 MB more whenever the text reaches the end (~40 minutes of
+play each), so no log write makes the file grow into a new cluster
+(`log: file reserved to N KB (from N KB) in N ms`). The writer writes
+every 5 s (or at 64 KB) instead of every second. A clean exit, a fatal
+error and `svcBreak` cut the file at the text's end (`ygo_log_sync`,
+`ygo_log_close`); after a crash or a power-off the log ends in blank
+lines (at most the last 5 s of text are lost). The once-a-minute line
+gives `file N KB (N KB reserved)`. Run 10's one long stall (a 1.8 KB log
+write of 9978 ms while a disc read took 9597 ms) was the card itself
+stalling, not the log's file growing.
 
 **Stall watchdog.** A thread above the main thread on core 0 wakes every
 250 ms. When there has been no vsync for 1.5 s (outside `aptMainLoop`) it
