@@ -37,12 +37,27 @@ static int ps_draw_from;            /* fields before this are not rasterised */
 /* per field: the extremes of what reaches the GPU (--render-stats) */
 static int ps_stats;
 static float ps_wmin, ps_wmax, ps_wratio, ps_stmax;
+/* and the GPU's work: triangles, those under a pixel, pixels inside them
+ * (scissored), past the depth test, textured, blended; textured
+ * triangles' area in pixels and in texels (the minification) */
+static uint64_t ps_w_tri, ps_w_tiny, ps_w_cov, ps_w_z, ps_w_tex, ps_w_blend;
+static double ps_w_tpx, ps_w_ttx;
 static void ps_stats_field(void)
 {
-    if (ps_stats && ps_field >= ps_draw_from && ps_wmax > 0.0f)
+    if (ps_stats && ps_field >= ps_draw_from && ps_wmax > 0.0f) {
         printf("render field %d: w %g..%g, max w ratio in a triangle %g, max |s|,|t| %g\n",
                ps_field, ps_wmin, ps_wmax, ps_wratio, ps_stmax);
+        printf("render field %d: work %llu triangles (%llu under a pixel), pixels %llu "
+               "covered %llu past z %llu textured %llu blended; textured area %.0f px "
+               "%.0f texels (%.2f texels a pixel)\n", ps_field,
+               (unsigned long long)ps_w_tri, (unsigned long long)ps_w_tiny,
+               (unsigned long long)ps_w_cov, (unsigned long long)ps_w_z,
+               (unsigned long long)ps_w_tex, (unsigned long long)ps_w_blend, ps_w_tpx,
+               ps_w_ttx, ps_w_tpx > 0 ? ps_w_ttx / ps_w_tpx : 0.0);
+    }
     ps_wmin = 1e30f; ps_wmax = 0.0f; ps_wratio = 0.0f; ps_stmax = 0.0f;
+    ps_w_tri = ps_w_tiny = ps_w_cov = ps_w_z = ps_w_tex = ps_w_blend = 0;
+    ps_w_tpx = ps_w_ttx = 0.0;
 }
 
 static PsTarget *ps_target(const void *key)
@@ -174,6 +189,14 @@ static void ps_tri(const GSHwState *s, const GSHwOutVertex *v0, const GSHwOutVer
     }
     if (s->tme && s->tex && (size_t)s->tex / 16 < ps_ntex && ps_tex[(size_t)s->tex / 16].rgba)
         tx = &ps_tex[(size_t)s->tex / 16];
+    ps_w_tri++;
+    if (fabsf(area) < 2.0f)
+        ps_w_tiny++;
+    if (tx) {
+        float ta = (v1->s - v0->s) * (v2->t - v0->t) - (v2->s - v0->s) * (v1->t - v0->t);
+        ps_w_tpx += fabsf(area) * 0.5;
+        ps_w_ttx += fabsf(ta) * 0.5 * tx->w * tx->h;
+    }
     /* the scissor as apply() sets it */
     sx0 = (int)(s->sc_x0 * ps_sx); sy0 = (int)(s->sc_y0 * ps_sy);
     sx1 = (int)((s->sc_x1 + 1) * ps_sx + 0.5f); sy1 = (int)((s->sc_y1 + 1) * ps_sy + 0.5f);
@@ -198,9 +221,13 @@ static void ps_tri(const GSHwState *s, const GSHwOutVertex *v0, const GSHwOutVer
             l[1] = ((X[2] - cx) * (Y[0] - cy) - (X[0] - cx) * (Y[2] - cy)) / area;
             l[2] = 1.0f - l[0] - l[1];
             if (l[0] < 0.0f || l[1] < 0.0f || l[2] < 0.0f) continue;
+            ps_w_cov++;
             z = l[0] * Z[0] + l[1] * Z[1] + l[2] * Z[2];
             if (d && s->ztest != GSHW_ALWAYS && !ps_test(s->ztest, z, d->z[py * PS_W + px]))
                 continue;
+            ps_w_z++;
+            ps_w_tex += s->tme != 0;
+            ps_w_blend += s->blend != 0;
             for (k = 0; k < 3; k++) pw[k] = l[k] * iw[k];
             sum = pw[0] + pw[1] + pw[2];
             for (k = 0; k < 3; k++) {

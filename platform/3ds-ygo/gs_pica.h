@@ -24,6 +24,7 @@ typedef struct GSPicaStats {
     uint64_t frames, draws;
     uint64_t splits;       /* frames ended early: arena or command buffer full */
     uint64_t kicks;        /* pieces of frames given to the GPU before their end */
+    uint64_t mip_texs;     /* textures made with mipmap levels */
     uint64_t cb_ticks[GSPICA_NCB], cb_calls[GSPICA_NCB];
     /* per-frame timers, in microseconds, summed over frames: the GPU's
      * busy time (its GX queue not empty; citro3d's C3D_GetDrawingTime if
@@ -37,6 +38,9 @@ typedef struct GSPicaStats {
     uint64_t clip_tris, clip_dropped, clip_overflow;
 } GSPicaStats;
 void gs_pica_stats_reset_max(void);
+/* mipmaps for the game's textures of 32x32 and up (default on; before
+ * gs_pica_init) */
+void gs_pica_set_mip(int on);
 void gs_pica_set_prof(int on);
 void gs_pica_stats(GSPicaStats *s);
 void gs_pica_exit(void);

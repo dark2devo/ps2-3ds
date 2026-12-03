@@ -23,7 +23,9 @@
  * DIR/pica_NNNNN.png (640x448) from field --render-from N on; fields
  * before --render-draw-from N are not rasterised (faster). --big FRAC
  * prints the triangles over FRAC (default 0.25) of the scissor area,
- * --render-stats per field the range of w and texture coordinates.
+ * --render-stats per field the range of w and texture coordinates and
+ * the GPU's work (triangles, pixels covered, past z, textured, blended,
+ * texels a textured pixel).
  * --present-info: from --render-from N on, each present's circuits
  * (target, alpha, rectangles) and PMODE/DISPFB.
  * --check-batch: poisons each batch's vertices and reports indices to

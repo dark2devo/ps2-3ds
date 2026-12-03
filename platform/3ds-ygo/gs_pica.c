@@ -54,6 +54,9 @@ extern const u32 gs_pica_shbin_size;
  * 0.8 x 1 */
 static int s_rt_w = 512, s_rt_h = 256, s_res_full;
 static int s_texmax;                   /* textures above this are downsampled */
+static int s_mip = 1;                  /* mipmaps for the game's textures */
+#define MIP_MIN 32                     /* textures this size and up get them */
+#define MIP_RESERVE (6u << 20)         /* linear memory kept free of them */
 #define ARENA_BYTES (1536 * 1024)          /* one segment: under 65536 vertices */
 #define NSEG 2                             /* segments a frame can use */
 #define MAX_V (ARENA_BYTES / (int)sizeof(PV))
@@ -123,6 +126,7 @@ static char s_shot_path[96];
 static u32 s_combiner_key[8];
 static C3D_Tex s_fogramp;              /* 256x8 L8: texel x = x (F/255) */
 static int s_combiner_ok;
+static u64 s_mip_texs;                 /* textures made with mipmaps */
 
 /* ---- tiling ---- */
 
@@ -602,6 +606,10 @@ static void apply(const GSHwState *s)
         C3D_TexSetWrap(&x->tex, s->clamp_s ? GPU_CLAMP_TO_EDGE : GPU_REPEAT,
                        s->clamp_t ? GPU_CLAMP_TO_EDGE : GPU_REPEAT);
         C3D_TexBind(0, &x->tex);
+    } else if (!s->tme && (!o || o->tme)) {
+        /* no texture unit 0 for untextured draws: it would fetch texels
+         * for every pixel all the same */
+        C3D_TexBind(0, NULL);
     }
     s_app = *s;
     s_app_ok = 1;
@@ -731,20 +739,57 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
     clip_commit(n);
 }
 
+/* the mipmap levels of an RGBA8 texture from its level 0: each texel the
+ * mean of the four below it (rounded, per byte), in the tiled layout */
+static void mip_fill(C3D_Tex *t)
+{
+    int w = t->width, h = t->height;
+    const u32 *src = C3D_Tex2DGetImagePtr(t, 0, NULL);
+    for (int lv = 1; lv <= t->maxLevel; lv++) {
+        u32 *dst = C3D_Tex2DGetImagePtr(t, lv, NULL);
+        int w2 = w >> 1, h2 = h >> 1;
+        for (int y = 0; y < h2; y++)
+            for (int x = 0; x < w2; x++) {
+                u32 a = src[tile_off(2 * x, 2 * y, w, h)];
+                u32 b = src[tile_off(2 * x + 1, 2 * y, w, h)];
+                u32 c = src[tile_off(2 * x, 2 * y + 1, w, h)];
+                u32 d = src[tile_off(2 * x + 1, 2 * y + 1, w, h)];
+                u32 lo = (a & 0x00ff00ffu) + (b & 0x00ff00ffu) + (c & 0x00ff00ffu) +
+                         (d & 0x00ff00ffu) + 0x00020002u;
+                u32 hi = ((a >> 8) & 0x00ff00ffu) + ((b >> 8) & 0x00ff00ffu) +
+                         ((c >> 8) & 0x00ff00ffu) + ((d >> 8) & 0x00ff00ffu) + 0x00020002u;
+                dst[tile_off(x, y, w2, h2)] = ((lo >> 2) & 0x00ff00ffu) |
+                                              (((hi >> 2) & 0x00ff00ffu) << 8);
+            }
+        src = dst;
+        w = w2;
+        h = h2;
+    }
+}
+
 /* a w x h RGBA8 picture as a PICA texture; above cap (0: none) in either
  * direction it is box-filtered down by powers of two (alpha-weighted, so
  * transparent texels add no colour), and transparent texels take their
  * neighbours' colour: gs/gs_hw_pica.c, shared with the PC's gshw_replay
  * --pica. The front end's UVs are normalised (s = u / TW), so the smaller
- * texture is transparent. */
-static void *tex_create(const uint32_t *rgba, int w, int h, int cap)
+ * texture is transparent. With mip (and s_mip, both sides at least
+ * MIP_MIN, linear memory to spare) it gets mipmap levels down to 8x8:
+ * at 320x240 the 3D scenes' textures are minified a lot (Select Area on
+ * the PC replay: ~19 texels a pixel over the textured area), and
+ * without mipmaps every pixel's texels come from a different part of the
+ * texture in FCRAM (run 10: the GPU took 43-65 ms a frame there). */
+static void *tex_create(const uint32_t *rgba, int w, int h, int cap, int mip)
 {
     int pw, ph;
     gs_pica_tex_size(w, h, cap, &pw, &ph);
     PTex *x = calloc(1, sizeof *x);
     if (!x)
         return NULL;
-    if (!C3D_TexInit(&x->tex, (u16)pw, (u16)ph, GPU_RGBA8)) {
+    mip = mip && s_mip && pw >= MIP_MIN && ph >= MIP_MIN &&
+          linearSpaceFree() > MIP_RESERVE + (u32)pw * ph * 6;
+    if (mip && C3D_TexInitMipmap(&x->tex, (u16)pw, (u16)ph, GPU_RGBA8)) {
+        s_mip_texs++;
+    } else if (!C3D_TexInit(&x->tex, (u16)pw, (u16)ph, GPU_RGBA8)) {
         static unsigned fails;
         if (fails++ < 8)
             printf("gspica: no %dx%d texture (linear %u KB free)\n", pw, ph,
@@ -762,13 +807,20 @@ static void *tex_create(const uint32_t *rgba, int w, int h, int cap)
         free(x);
         return NULL;
     }
-    GSPGPU_FlushDataCache(x->tex.data, (u32)pw * ph * 4);
+    u32 size = (u32)pw * ph * 4;
+    if (x->tex.maxLevel > 0) {
+        mip_fill(&x->tex);
+        C3D_Tex2DGetImagePtr(&x->tex, -1, &size);
+        /* the nearest level (no blend between two levels) */
+        C3D_TexSetFilterMipmap(&x->tex, GPU_NEAREST);
+    }
+    GSPGPU_FlushDataCache(x->tex.data, size);
     return x;
 }
 
 static void *be_tex_create(const uint32_t *rgba, int w, int h)
 {
-    return tex_create(rgba, w, h, s_texmax);
+    return tex_create(rgba, w, h, s_texmax, 1);
 }
 
 static void be_tex_free(void *p)
@@ -846,7 +898,7 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
         return;
     for (int j = 0; j < h; j++)
         memcpy(buf + (size_t)j * pw, rgba + (size_t)j * w, (size_t)w * 4);
-    PTex *x2 = tex_create(buf, pw, ph, 0);   /* exact: target contents */
+    PTex *x2 = tex_create(buf, pw, ph, 0, 0);   /* exact: target contents */
     free(buf);
     if (!x2)
         return;
@@ -1029,6 +1081,11 @@ static void hw_log(const char *line)
     printf("%s\n", line);
 }
 
+void gs_pica_set_mip(int on)
+{
+    s_mip = on;
+}
+
 int gs_pica_init(int res_full, int texmax)
 {
     morton_init();
@@ -1094,9 +1151,9 @@ int gs_pica_init(int res_full, int texmax)
      * again by content) */
     gs_hw_set_tex_budget(24u << 20);
     gs_hw_set_backend(&s_be);
-    printf("gspica: GS on the GPU (res %s: targets %dx%d, texmax %d, arena %d KB, "
+    printf("gspica: GS on the GPU (res %s: targets %dx%d, texmax %d, mipmaps %s, arena %d KB, "
            "texture budget 24 MB), linear %u KB free, VRAM %u KB free\n",
-           res_full ? "full" : "native", s_rt_w, s_rt_h, texmax, (NSEG * ARENA_BYTES) >> 10,
+           res_full ? "full" : "native", s_rt_w, s_rt_h, texmax, s_mip ? "on" : "off", (NSEG * ARENA_BYTES) >> 10,
            (unsigned)(linearSpaceFree() >> 10), (unsigned)(vramSpaceFree() >> 10));
     return 1;
 }
@@ -1113,6 +1170,7 @@ void gs_pica_stats(GSPicaStats *s)
     s->draws = s_draws;
     s->splits = s_splits;
     s->kicks = s_kicks;
+    s->mip_texs = s_mip_texs;
     s->gpu_draw_us = s_gpu_draw_us;
     s->gpu_cpu_us = s_gpu_cpu_us;
     s->gpu_timed = s_gpu_timed;

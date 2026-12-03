@@ -110,10 +110,29 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   (a 512x512 one takes 256 KB instead of 1 MB). The front end's UVs are
   normalised, so nothing else changes. At native resolution a 512-texel
   texture drawn at its GS size is minified at least 2x anyway (the PICA
-  path has no mipmaps), so the box filter mostly removes shimmer; the cost
+  path had no mipmaps then), so the box filter mostly removes shimmer; the cost
   is detail on textures drawn magnified. It is aimed at the Entrance Hall,
   where real hardware ran out of linear memory ("gspica: no 512x512
   texture"). The first four are logged (`texture stored as`).
+* **Mipmaps** (on; `mip=0` turns them off): the game's textures of 32x32
+  texels and up get mipmap levels down to 8x8 (each texel the rounded
+  mean of the four below it, made on the CPU when the texture is made;
+  the nearest level is sampled, no blend between two), while more than
+  6 MB of linear memory stays free; a third more memory per texture. At
+  320x240 the 3D screens' textures are minified a lot (Select Area on
+  the PC replay: ~19 texels a pixel over the textured area): without
+  mipmaps each pixel reads its texels from a different part of the
+  texture in FCRAM, and the GPU took 43-65 ms a frame there on hardware
+  (run 10). The GS itself samples level 0 only, so far-away surfaces are
+  smoother than on the PS2 and there is less shimmer. The `gpu time`
+  line counts the textures made with mipmaps. Untextured draws now run
+  with texture unit 0 off.
+* **Frames in pieces**: the draws go to the GPU every 12 draws or 6 144
+  vertices and before the present (`kicks` in the `gpu time` line), so
+  the GPU draws while the GS thread builds the rest of the frame; the
+  next frame's begin waits only for the last piece. The `gpu time`
+  line's draw time is the GPU's busy time per frame (from citro3d's GX
+  queue).
 * **Frame skip** (off by default): `frameskip=1` in the config file
   draws and shows every second game frame; the game itself runs
   unchanged (`perf.md`, "Frame skip").

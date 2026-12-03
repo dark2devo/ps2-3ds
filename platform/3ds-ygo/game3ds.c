@@ -666,11 +666,12 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
     double mx = what[0] == 'l' ? b->pica.gpu_draw_max_us / 1000.0 : 0.0;
     printf("  gpu time %s: %llu frames, draw avg %.2f ms max %.2f ms, "
            "cpu-in-frame avg %.2f ms, GPU busy %.1f%%, splits %llu, kicks %llu, "
-           "clipped %llu (dropped %llu, no room %llu)\n", what,
+           "mipmapped textures %llu, clipped %llu (dropped %llu, no room %llu)\n", what,
            (unsigned long long)n, draw / n / 1000.0, mx, cpu / n / 1000.0,
            draw * 100.0 / wall_us,
            (unsigned long long)(b->pica.splits - a->pica.splits),
            (unsigned long long)(b->pica.kicks - a->pica.kicks),
+           (unsigned long long)(b->pica.mip_texs - a->pica.mip_texs),
            (unsigned long long)(b->pica.clip_tris - a->pica.clip_tris),
            (unsigned long long)(b->pica.clip_dropped - a->pica.clip_dropped),
            (unsigned long long)(b->pica.clip_overflow - a->pica.clip_overflow));
@@ -1016,11 +1017,12 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * picture area's 320x240) or "res=full" (512x512, the GS frame at
      * 0.8 x 1); "texmax=N" (textures above N texels are box-filtered down
      * to N; default 256 with res=native, 0 = no limit with res=full);
+     * "mip=0": no mipmaps for the game's textures (gs_pica.c, tex_create);
      * "vunative=0" runs the hot VU1 modules as recompiled instead of the
      * hand-written C (docs/ygo/vu-microcode.md, "Native modules"),
      * "vunative_from=V" switches them on at vsync V; */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
-    int res_full = 0, texmax = -1;
+    int res_full = 0, texmax = -1, want_mip = 1;
     FILE *cf = fopen(CONFIG_FILE, "r");
     int have_cfg = cf != NULL;
     if (cf) {
@@ -1046,6 +1048,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 res_full = 0;
             else if (!strncmp(line, "texmax=", 7))
                 texmax = atoi(line + 7);
+            else if (!strncmp(line, "mip=", 4))
+                want_mip = atoi(line + 4) != 0;
             else if (!strncmp(line, "vunative=", 9))
                 vu_native_mode = atoi(line + 9) ? 1 : 0;
             else if (!strncmp(line, "vunative_from=", 14))
@@ -1074,10 +1078,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         printf("config: gsthread %d, gscore %d\n", want_gss, s_gss_want);
     if (have_cfg)
         printf("config: %s: GS %s, threads %d, vsyncs %llu, %d shots, "
-               "prof %d, frameskip %d, res %s, texmax %d, vunative %d\n",
+               "prof %d, frameskip %d, res %s, texmax %d, mip %d, vunative %d\n",
                CONFIG_FILE, want_hw ? "hw" : "sw", want_threads,
                (unsigned long long)cfg.max_vsyncs, s_nshots, cfg.prof_detail,
-               cfg.frameskip, res_full ? "full" : "native", texmax,
+               cfg.frameskip, res_full ? "full" : "native", texmax, want_mip,
                vu_native_mode);
     {
         /* the console, for logs from real hardware */
@@ -1096,6 +1100,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     hidScanInput();
     if (hidKeysHeld() & KEY_R)
         want_hw = 0;
+    gs_pica_set_mip(want_mip);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
     if (s_hw && want_pica_prof)
         gs_pica_set_prof(1);
