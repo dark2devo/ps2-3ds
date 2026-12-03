@@ -12,13 +12,16 @@
  * sdmc_write asks the file's size before every append: a second request
  * per write); the offset is kept here.
  *
- * The file is made long ahead of the text (RESERVE, 4 MB, then 4 MB more
- * whenever the text reaches it): the reserve is written once, with
- * newlines, so a log write never makes the file grow (no cluster
- * allocation in the FAT per write) and a log cut short by a crash or a
- * power-off ends in blank lines, not in zero bytes or another file's old
- * data. ygo_log_sync() and ygo_log_close() cut the file at the text's
- * real end (the next write after a sync reserves again).
+ * The file is made long ahead of the text (RESERVE, 1 MB, then 1 MB more
+ * whenever the text reaches it), so a log write never makes the file grow
+ * (no cluster allocation in the FAT per write). The reserve is a size
+ * change (ftruncate: FSFILE_SetSize, which on FAT allocates the clusters
+ * without writing them; run 11's 4 MB of newlines took 97 s at boot), so
+ * what lies past the text is whatever the clusters held. Each write ends
+ * with END_MARK, which the next write overwrites: a log cut short by a
+ * crash or a power-off ends in that line, then old bytes. ygo_log_sync()
+ * and ygo_log_close() cut the file at the text's real end (the next write
+ * after a sync reserves again).
  * "log: N SD writes in the last N s ..." (once a minute) says what they
  * cost. On a console an SD write that makes the file
  * grow into a new cluster (every 32 KB on the user's card) took 17-21 s
@@ -41,8 +44,7 @@
 #include "ygo_game.h"
 
 #define RING_SIZE (256u * 1024u)        /* power of two */
-#define RESERVE (4u * 1024u * 1024u)    /* the file's length ahead of the text */
-#define PAD_CHUNK (256u * 1024u)        /* newlines per write of the reserve */
+#define RESERVE (1024u * 1024u)         /* the file's length ahead of the text */
 #define FLUSH_S 5                       /* seconds between writes */
 #define TICKS_PER_MS ((u64)SYSCLOCK_ARM11 / 1000u)
 
@@ -51,6 +53,11 @@ static u32 s_head, s_tail;              /* bytes put / written, mod 2^32 */
 static u32 s_dropped, s_dropped_told;
 static LightLock s_put_lock;            /* producers (any thread) */
 static LightLock s_write_lock;          /* the file (writer or sync) */
+/* one drain's text in one piece with END_MARK after it: one SD request
+ * per drain (the ring's two pieces and the mark together) */
+#define END_MARK "~~ log: the text ends here (crash or power-off?) ~~\n"
+#define END_LEN ((u32)sizeof END_MARK - 1)
+static char s_out[RING_SIZE + sizeof END_MARK];
 static int s_fd = -1;
 static u32 s_file_off;                  /* the text's end */
 static u32 s_file_size;                 /* the file's length on the card */
@@ -94,9 +101,9 @@ static const devoptab_t s_dotab = {
     .write_r = log_write_r,
 };
 
-/* the file made at least `need` bytes long, RESERVE at a time, with
- * newlines; 0 when the card refused (the text is then written past the
- * end, as before) */
+/* the file made at least `need` bytes long, RESERVE at a time, by a size
+ * change (no data written); 0 when the card refused (the text is then
+ * written past the end, as before) */
 static int s_no_reserve;
 
 static int reserve(u32 need)
@@ -104,22 +111,11 @@ static int reserve(u32 need)
     if (need <= s_file_size || s_no_reserve)
         return 1;
     u32 to = (need + RESERVE - 1) / RESERVE * RESERVE;
-    char *pad = malloc(PAD_CHUNK);
-    if (!pad)
-        return 0;
-    memset(pad, '\n', PAD_CHUNK);
     u64 t0 = svcGetSystemTick();
     u32 from = s_file_size;
-    int ok = lseek(s_fd, (off_t)s_file_size, SEEK_SET) == (off_t)s_file_size;
-    while (ok && s_file_size < to) {
-        u32 k = to - s_file_size < PAD_CHUNK ? to - s_file_size : PAD_CHUNK;
-        ssize_t w = write(s_fd, pad, k);
-        if (w <= 0)
-            ok = 0;
-        else
-            s_file_size += (u32)w;
-    }
-    free(pad);
+    int ok = ftruncate(s_fd, (off_t)to) == 0;
+    if (ok)
+        s_file_size = to;
     s_no_reserve = !ok;
     char line[128];
     int k = snprintf(line, sizeof line, "log: file reserved to %lu KB "
@@ -138,23 +134,26 @@ static void trim(void)
         s_file_size = s_file_off;
 }
 
-static void file_write(const char *p, u32 n)
+/* n bytes of text at p, followed in memory by `mark` bytes (END_MARK),
+ * written after it but not counted: the next write starts on them */
+static void file_write(const char *p, u32 n, u32 mark)
 {
-    reserve(s_file_off + n);
+    reserve(s_file_off + n + mark);
     if (lseek(s_fd, (off_t)s_file_off, SEEK_SET) != (off_t)s_file_off)
         return;
     u64 t0 = svcGetSystemTick();
-    u32 off = s_file_off, left = n;
+    u32 off = s_file_off, left = n + mark, done = 0;
     while (left) {
         ssize_t k = write(s_fd, p, left);
         if (k <= 0)
             break;
         p += k;
         left -= (u32)k;
-        s_file_off += (u32)k;
+        done += (u32)k;
     }
-    if (s_file_off > s_file_size)
-        s_file_size = s_file_off;
+    s_file_off += done < n ? done : n;
+    if (off + done > s_file_size)
+        s_file_size = off + done;
     u64 dt = svcGetSystemTick() - t0, ms = dt / TICKS_PER_MS;
     s_nw++;
     s_w_ticks += dt;
@@ -181,15 +180,13 @@ static void drain(void)
         u32 tail = s_tail;
         if (head == tail)
             break;
-        while (tail != head) {
-            u32 off = tail & (RING_SIZE - 1);
-            u32 n = head - tail;
-            if (n > RING_SIZE - off)
-                n = RING_SIZE - off;
-            file_write(s_ring + off, n);
-            tail += n;
-            __atomic_store_n(&s_tail, tail, __ATOMIC_RELEASE);
-        }
+        u32 n = head - tail, off = tail & (RING_SIZE - 1);
+        u32 k = n < RING_SIZE - off ? n : RING_SIZE - off;
+        memcpy(s_out, s_ring + off, k);
+        memcpy(s_out + k, s_ring, n - k);
+        memcpy(s_out + n, END_MARK, END_LEN);
+        __atomic_store_n(&s_tail, head, __ATOMIC_RELEASE);
+        file_write(s_out, n, END_LEN);
         u32 d = s_dropped;
         if (d != s_dropped_told) {
             char line[64];
