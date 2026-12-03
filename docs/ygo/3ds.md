@@ -132,7 +132,15 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   slower); without it they read 0 and their time is in EE+runtime
   (serial) or VIF+other (VU thread). The main thread's GS column is its
   time in the GS stage less the present either way (with `prof=1`,
-  measured; the rest is "other wait"). `prof=2` adds a "pica" line: the
+  measured; the rest is "other wait"). With the GPU GS, `prof=1` also
+  adds a "tex" line: the texture lookups of the second (one per state
+  build with a texture), hits at the same place (of them, by block
+  generations) and by content, misses by why (new / stale / palette),
+  the compares that confirm content hits (count, KB, failed), texels
+  converted for the GPU, KB of textures created, and the texture path's
+  time by part (lookup, hash, compare, raw VRAM read, convert, create,
+  copy) as % of wall time (`gs_hw_set_clock`; `perf.md`, "Textures by
+  their own blocks"). `prof=2` adds a "pica" line: the
   PICA back end's callbacks (texture creation, batches, draws, uploads,
   downloads, present) as shares of wall time with their counts, and the
   frames ended early (two clock reads per batch: several per cent), and

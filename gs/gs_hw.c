@@ -243,12 +243,12 @@ typedef struct HwTex {
     void *h;
     u32 bytes;
     u64 used;
-    /* indexed textures: the VRAM pages they were decoded from, so the
-     * same contents found again elsewhere or later (a game that streams
-     * its textures through one VRAM area every frame) reuse the entry */
+    /* the VRAM blocks they were decoded from (tex_blocks), so the same
+     * contents found again elsewhere or later (a game that streams its
+     * textures through one VRAM area every frame) reuse the entry */
     u64 chash;           /* content_hash() of copy */
-    u8 *copy;            /* npages * PAGE_BYTES, NULL if none */
-    u32 npages;
+    u8 *copy;            /* nblocks * BLOCK_BYTES, NULL if none */
+    u32 nblocks;
 } HwTex;
 
 #define NHT 96
@@ -301,61 +301,110 @@ static void build_pal(u64 tex0)
     pal_hash = fnv(pal, n, 0xcbf29ce484222325ull);
 }
 
-#define PAGE_BYTES (GS_VRAM_SIZE / GS_PAGES)
-#define COPY_BUDGET (8u << 20)      /* all entries' page copies */
+#define BLOCK_BYTES 256u
+#define NBLOCKS (GS_VRAM_SIZE / BLOCK_BYTES)
+#define COPY_BUDGET (8u << 20)      /* all entries' block copies */
 static u32 ht_copy_bytes;
 
 static void tex_drop(HwTex *e)
 {
     if (e->h) { batch_close(); be->tex_free(e->h); ht_bytes -= e->bytes; st.tex_evictions++; }
-    if (e->copy) { free(e->copy); ht_copy_bytes -= e->npages * PAGE_BYTES; }
+    if (e->copy) { free(e->copy); ht_copy_bytes -= e->nblocks * BLOCK_BYTES; }
     memset(e, 0, sizeof *e);
 }
 
-/* the VRAM pages a texture's level 0 lies in, in order (as rect_pages in
- * gs_draw.c walks them, with the next page too when bp is not
- * page-aligned); 0 if there are more than max */
-#define TEX_MAX_PAGES 256
-static u32 tex_pages(u32 bp, u32 bw, int psm, int w, int h, u32 *pg, u32 max)
+/* The 256-byte blocks a texture's level 0 reads, in a fixed order. Every
+ * swizzle adds BP to an offset that depends on (PSM, BW, x, y) only
+ * (gs_internal.h, gs_a32...gs_a4), so a texel at (x, y) is byte
+ * (x, y)'s offset of block number BP + rel(block) for every BP: two
+ * textures with the same PSM, BW, TW, TH whose blocks hold the same bytes
+ * decode to the same texels, wherever they lie. Only the texture's own
+ * blocks count, not the rest of its pages, which the game fills with
+ * other textures (a 64x64 PSMT8 is 16 blocks; its two pages are 64). */
+#define TEX_MAX_BLOCKS 4096         /* 1 MB: larger ones are not kept */
+static u16 tb_rel[TEX_MAX_BLOCKS];
+static u32 tb_n;
+static int tb_psm = -1, tb_tw, tb_th;
+static u32 tb_bw;
+
+static u32 blk_rel(int psm, u32 bw, u32 x, u32 y)
 {
-    u32 stride = (psm == GS_PSMT8 || psm == GS_PSMT4) ? bw >> 1 : bw, n = 0, k;
-    int ph = page_h(psm), pw = page_w(psm), px, py, extra = (bp & 31) != 0;
-    if (!stride) stride = 1;
-    for (py = 0; py <= (h - 1) / ph; py++)
-        for (px = 0; px <= (w - 1) / pw; px++)
-            for (k = 0; k <= (u32)extra; k++) {
-                if (n == max) return 0;
-                pg[n++] = ((bp >> 5) + (u32)py * stride + (u32)px + k) & (GS_PAGES - 1);
-            }
-    return n;
+    switch (psm) {
+    case GS_PSMZ32: case GS_PSMZ24: return gs_a32(gs_tabz32, 0, bw, x, y) >> 6;
+    case GS_PSMCT16: return gs_a16(gs_tab16, 0, bw, x, y) >> 7;
+    case GS_PSMCT16S: return gs_a16(gs_tab16s, 0, bw, x, y) >> 7;
+    case GS_PSMZ16: return gs_a16(gs_tabz16, 0, bw, x, y) >> 7;
+    case GS_PSMZ16S: return gs_a16(gs_tabz16s, 0, bw, x, y) >> 7;
+    case GS_PSMT8: return gs_a8(0, bw, x, y) >> 8;
+    case GS_PSMT4: return gs_a4(0, bw, x, y) >> 9;
+    default: return gs_a32(gs_tab32, 0, bw, x, y) >> 6;
+    }
 }
 
-/* a quick hash of the pages' contents (every 16th word; a match is
- * confirmed with memcmp) */
-static u64 content_hash(const u32 *pg, u32 n)
+/* tb_rel[0..tb_n) for (psm, bw, 2^tw x 2^th); 0 if too many blocks */
+static u32 tex_blocks(int psm, u32 bw, int tw, int th)
 {
-    u32 a = 0x811c9dc5u, b = 0x9e3779b9u, i, j;
+    int bwid, bhgt, w = 1 << tw, h = 1 << th, x, y;
+    if (psm == tb_psm && bw == tb_bw && tw == tb_tw && th == tb_th) return tb_n;
+    switch (psm) {
+    case GS_PSMCT16: case GS_PSMCT16S: case GS_PSMZ16: case GS_PSMZ16S: bwid = 16; bhgt = 8; break;
+    case GS_PSMT8: bwid = 16; bhgt = 16; break;
+    case GS_PSMT4: bwid = 32; bhgt = 16; break;
+    default: bwid = 8; bhgt = 8; break;
+    }
+    tb_psm = psm; tb_bw = bw; tb_tw = tw; tb_th = th; tb_n = 0;
+    if ((u32)((w + bwid - 1) / bwid) * (u32)((h + bhgt - 1) / bhgt) > TEX_MAX_BLOCKS) return 0;
+    for (y = 0; y < h; y += bhgt)
+        for (x = 0; x < w; x += bwid)
+            tb_rel[tb_n++] = (u16)blk_rel(psm, bw, (u32)x, (u32)y);
+    return tb_n;
+}
+
+static const u32 *blk_ptr(u32 bp, u32 i)
+{
+    return gs_mem.w + (size_t)((bp + tb_rel[i]) & (NBLOCKS - 1)) * (BLOCK_BYTES / 4);
+}
+
+/* the newest write to the blocks of the texture (psm, bw, tw, th) at bp
+ * (gs_blk_gen, and gs_page_cgen for writes that know only pages); ~0 if
+ * it has too many blocks to say */
+static u32 blocks_newest(u32 bp, int psm, u32 bw, int tw, int th)
+{
+    u32 n = tex_blocks(psm, bw, tw, th), i, newest = 0;
+    if (!n) return ~0u;
     for (i = 0; i < n; i++) {
-        const u32 *p = gs_mem.w + (size_t)pg[i] * (PAGE_BYTES / 4);
-        for (j = 0; j < PAGE_BYTES / 4; j += 16) {
-            a = (a ^ p[j]) * 0x01000193u;
-            b = (b + p[j]) * 0x85ebca6bu;
-            b ^= b >> 13;
-        }
+        u32 b = (bp + tb_rel[i]) & (NBLOCKS - 1), g = gs_blk_gen[b], c = gs_page_cgen[b >> 5];
+        if (g < c) g = c;
+        if (g > newest) newest = g;
+    }
+    return newest;
+}
+
+/* a quick hash of the blocks' contents at bp: two words of each block (in
+ * different cache lines), so that it reads a quarter of the lines; a
+ * match is confirmed by content_equal */
+static u64 content_hash(u32 bp, u32 n)
+{
+    u32 a = 0x811c9dc5u, b = 0x9e3779b9u, i;
+    for (i = 0; i < n; i++) {
+        const u32 *p = blk_ptr(bp, i);
+        a = (a ^ p[0]) * 0x01000193u;
+        b = (b + p[33]) * 0x85ebca6bu;
+        b ^= b >> 13;
     }
     return (u64)a << 32 | b;
 }
 
 /* (word compares, 8 at a time: the C library's memcmp is slow on the
  * 3DS's ARM11, and only equality matters) */
-static int content_equal(const HwTex *e, const u32 *pg, u32 n)
+static int content_equal(const HwTex *e, u32 bp, u32 n)
 {
     u32 i, j;
-    if (e->npages != n) return 0;
+    if (e->nblocks != n) return 0;
     for (i = 0; i < n; i++) {
-        const u32 *a = (const u32 *)(const void *)(e->copy + (size_t)i * PAGE_BYTES);
-        const u32 *b = gs_mem.w + (size_t)pg[i] * (PAGE_BYTES / 4);
-        for (j = 0; j < PAGE_BYTES / 4; j += 8)
+        const u32 *a = (const u32 *)(const void *)(e->copy + (size_t)i * BLOCK_BYTES);
+        const u32 *b = blk_ptr(bp, i);
+        for (j = 0; j < BLOCK_BYTES / 4; j += 8)
             if ((a[j] ^ b[j]) | (a[j + 1] ^ b[j + 1]) | (a[j + 2] ^ b[j + 2]) |
                 (a[j + 3] ^ b[j + 3]) | (a[j + 4] ^ b[j + 4]) | (a[j + 5] ^ b[j + 5]) |
                 (a[j + 6] ^ b[j + 6]) | (a[j + 7] ^ b[j + 7]))
@@ -364,18 +413,31 @@ static int content_equal(const HwTex *e, const u32 *pg, u32 n)
     return 1;
 }
 
+/* the texture path's clock (gs_hw_set_clock): lap() charges the time
+ * since *t to part k */
+static uint64_t (*tclk)(void);
+static void lap(int k, uint64_t *t)
+{
+    uint64_t n;
+    if (!tclk) return;
+    n = tclk();
+    st.tex_ticks[k] += n - *t;
+    *t = n;
+}
+
 /* the back-end texture for TEX0 (level 0), NULL when not decodable */
 static void *texture(u64 t0)
 {
     int psm = GS_BITS(t0, 20, 6), tw = GS_BITS(t0, 26, 4), th = GS_BITS(t0, 30, 4);
     u32 bp = GS_BITS(t0, 0, 14), bw = GS_BITS(t0, 14, 6), n, k;
     int w, h, i, ta0 = (int)(gs.texa & 255), aem = (int)(gs.texa >> 15) & 1;
-    int ta1 = (int)((gs.texa >> 32) & 255);
+    int ta1 = (int)((gs.texa >> 32) & 255), why;
     const TexEntry *raw;
     HwTex *e = NULL, *victim;
-    u64 key, chash = 0;
-    u32 newest, pg[TEX_MAX_PAGES], npg = 0;
-    int by_content = psm == GS_PSMT8 || psm == GS_PSMT4;
+    u64 key, chash = 0, tt = tclk ? tclk() : 0;
+    u32 newest, nb = 0, bnewest = 0;
+    int bchecked = 0;
+    st.tex_lookups++;
     if (tw > 10) tw = 10;
     if (th > 10) th = 10;
     w = 1 << tw; h = 1 << th;
@@ -393,38 +455,69 @@ static void *texture(u64 t0)
     } else {
         key = gs.texa & 0xff000080ffull;
     }
+    why = 0;    /* 0 new, 1 stale, 2 palette */
     for (i = 0; i < NHT; i++) {
         HwTex *c = &ht[i];
-        if (c->h && c->bp == bp && c->bw == bw && c->psm == psm && c->tw == tw && c->th == th &&
-            c->pal == key && newest <= c->stamp) {
-            c->used = ++ht_tick;
-            st.tex_hits++;
-            return c->h;
+        if (c->h && c->bp == bp && c->bw == bw && c->psm == psm && c->tw == tw && c->th == th) {
+            int fresh = newest <= c->stamp;
+            if (c->pal == key && !fresh) {
+                /* its pages were written: were its own blocks? */
+                if (!bchecked) { bnewest = blocks_newest(bp, psm, bw, tw, th); bchecked = 1; }
+                fresh = bnewest <= c->stamp;
+                if (fresh) st.tex_hit_block++;
+            }
+            if (c->pal == key && fresh) {
+                c->used = ++ht_tick;
+                st.tex_hits++;
+                st.tex_hit_place++;
+                lap(GSHW_TT_LOOKUP, &tt);
+                return c->h;
+            }
+            if (why < 2) why = newest > c->stamp ? 1 : 2;
         }
     }
-    if (by_content) npg = tex_pages(bp, bw, psm, w, h, pg, TEX_MAX_PAGES);
-    if (npg) {
-        /* the same pages' contents decoded before (here or elsewhere):
+    lap(GSHW_TT_LOOKUP, &tt);
+    nb = tex_blocks(psm, bw, tw, th);
+    if (nb) {
+        /* the same blocks' contents decoded before (here or elsewhere):
          * that entry now stands for this place */
-        chash = content_hash(pg, npg);
+        chash = content_hash(bp, nb);
+        st.tex_hashes++;
+        st.tex_hash_bytes += (u64)nb * 8;
+        lap(GSHW_TT_HASH, &tt);
         for (i = 0; i < NHT; i++) {
             HwTex *c = &ht[i];
             if (c->h && c->copy && c->chash == chash && c->psm == psm && c->tw == tw &&
-                c->th == th && c->bw == bw && (c->bp & 31) == (bp & 31) && c->pal == key &&
-                content_equal(c, pg, npg)) {
+                c->th == th && c->bw == bw && c->pal == key) {
+                int eq = content_equal(c, bp, nb);
+                st.tex_compares++;
+                st.tex_compare_bytes += (u64)nb * BLOCK_BYTES;
+                if (!eq) { st.tex_compare_fails++; continue; }
                 c->bp = bp;
                 c->stamp = gs_gen++;
                 c->used = ++ht_tick;
                 st.tex_hits++;
+                st.tex_hit_content++;
+                lap(GSHW_TT_COMPARE, &tt);
                 return c->h;
             }
         }
+        lap(GSHW_TT_COMPARE, &tt);
     }
     st.tex_misses++;
-    raw = gs_tc_get(psm, bp, bw, w, h);
+    if (why == 0) st.tex_miss_new++;
+    else if (why == 1) st.tex_miss_stale++;
+    else st.tex_miss_pal++;
+    {
+        u64 rt0 = gs_tc_texels;
+        raw = gs_tc_get(psm, bp, bw, w, h);
+        st.tex_raw_texels += gs_tc_texels - rt0;
+    }
+    lap(GSHW_TT_RAW, &tt);
     if (!raw) return NULL;
     /* decode to RGBA8 */
     n = (u32)w * (u32)h;
+    st.tex_texels += n;
     if (scratch_n < n) {
         free(scratch);
         scratch = (u32 *)malloc((size_t)n * 4);
@@ -448,6 +541,7 @@ static void *texture(u64 t0)
         }
         scratch[k] = v;
     }
+    lap(GSHW_TT_CONVERT, &tt);
     /* a slot: free, or the least recently used; keep within the budget */
     for (;;) {
         victim = NULL;
@@ -461,29 +555,30 @@ static void *texture(u64 t0)
             if (!victim || ht[i].used < victim->used) victim = &ht[i];
         }
         if (e && ht_bytes + n * 4 <= tex_budget &&
-            ht_copy_bytes + npg * PAGE_BYTES <= COPY_BUDGET) break;
+            ht_copy_bytes + nb * BLOCK_BYTES <= COPY_BUDGET) break;
         if (!victim) break;
         tex_drop(victim);
     }
-    if (!e) return NULL;
+    if (!e) { lap(GSHW_TT_CREATE, &tt); return NULL; }
     batch_close();
     e->h = be->tex_create(scratch, w, h);
+    lap(GSHW_TT_CREATE, &tt);
     if (!e->h) return NULL;
     e->bp = bp; e->bw = bw; e->psm = psm; e->tw = tw; e->th = th;
     e->stamp = gs_gen++; e->pal = key; e->bytes = n * 4; e->used = ++ht_tick;
-    if (npg) {
-        e->copy = (u8 *)malloc((size_t)npg * PAGE_BYTES);
+    if (nb) {
+        e->copy = (u8 *)malloc((size_t)nb * BLOCK_BYTES);
         if (e->copy) {
-            for (k = 0; k < npg; k++)
-                memcpy(e->copy + (size_t)k * PAGE_BYTES, gs_mem.b + (size_t)pg[k] * PAGE_BYTES,
-                       PAGE_BYTES);
-            e->npages = npg;
+            for (k = 0; k < nb; k++)
+                memcpy(e->copy + (size_t)k * BLOCK_BYTES, blk_ptr(bp, k), BLOCK_BYTES);
+            e->nblocks = nb;
             e->chash = chash;
-            ht_copy_bytes += npg * PAGE_BYTES;
+            ht_copy_bytes += nb * BLOCK_BYTES;
         }
     }
     ht_bytes += e->bytes;
     st.tex_bytes += e->bytes;
+    lap(GSHW_TT_COPY, &tt);
     return e->h;
 }
 
@@ -1147,4 +1242,5 @@ const GSHwStats *gs_hw_stats(void)
 }
 void gs_hw_set_log(gs_hw_log_fn fn) { logfn = fn; }
 void gs_hw_set_tex_budget(uint32_t bytes) { tex_budget = bytes; }
+void gs_hw_set_clock(uint64_t (*clock)(void)) { tclk = clock; }
 void gs_hw_set_min_size(float px) { min_size = px < 1.0f ? 1.0f : px; }

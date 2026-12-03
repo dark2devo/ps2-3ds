@@ -312,9 +312,26 @@ runner never installs a back end (its output is unchanged).
   are two triangles, lines and points thin quads, flat shading the last
   colour. Triangles are batched per state: ~22 draw calls a frame.
 * **Textures**: `gs_tc_get` (the raw cache, page generations) -> the
-  palette or TEXA -> RGBA8 tiled into linear memory, cached per (raw
-  entry, its generation, a hash of the palette); 6 MB budget, LRU, freed
-  only after the GPU finished the frame. Sizes below 8 are stretched,
+  palette or TEXA -> RGBA8 tiled into linear memory, cached per (TBP,
+  TBW, PSM, size, a hash of the palette or TEXA); 24 MB budget on the
+  3DS, LRU, freed only after the GPU finished the frame. An entry is
+  valid at its place while none of the 256-byte blocks the texture
+  reads was written since it was made: the transfers and `gs_mem_write`
+  keep a write generation per block (`gs_blk_gen`) beside the page ones,
+  writes that know only their pages (the software rasteriser, a VRAM
+  reset) mark the whole page (`gs_page_cgen`). Otherwise the texture's
+  blocks are hashed (two words a block) and compared word for word with
+  each candidate's copy of its blocks: every swizzle adds BP to an
+  offset that depends on (PSM, BW, x, y) only, so equal blocks decode to
+  equal texels wherever they lie -- the game streams its textures
+  through the same VRAM every frame, and those re-uploads are found
+  again instead of decoded (any PSM; textures up to 4096 blocks, 1 MB).
+  Only the texture's own blocks count: before (whole 8 KB pages) a
+  64x64 PSMT8 at a BP that is not page-aligned was keyed by 16 KB, most
+  of it other textures uploaded beside it, so it missed every frame
+  (`perf.md`, "Textures by their own blocks"). The CPU conversion for
+  the PICA (downscale, transparent-texel colours, Morton tiling) is
+  `gs/gs_hw_pica.c`, shared with `gshw_replay --pica`. Sizes below 8 are stretched,
   sizes above `texmax` (256 by default) box-filtered down (`3ds.md`),
   alpha-weighted. Fully transparent texels (alpha 0) get the average
   colour of their non-transparent neighbours (8-neighbourhood; alpha

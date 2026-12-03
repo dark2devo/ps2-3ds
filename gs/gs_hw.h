@@ -20,7 +20,10 @@
  *    points thin quads, flat shading copies the last colour;
  *  - textures: level 0 read through gs_draw.c's raw decoded-texture cache
  *    (validated by the 8 KB page write generations), the palette or TEXA
- *    applied, cached per (raw entry, palette hash) as back-end textures;
+ *    applied, cached as back-end textures per (place, size, palette
+ *    hash), valid while the texture's own 256-byte blocks are unwritten,
+ *    and found again by the blocks' contents (hash, then an exact
+ *    compare against a copy) when the game uploads them again;
  *  - frame buffers: a render target per (FBP, FBW, PSM) and a depth
  *    buffer per ZBP. A target the GPU drew into is "dirty": its pages in
  *    local memory are stale. Anything that reads those pages on the CPU
@@ -188,6 +191,14 @@ void gs_hw_flush(void);
  * readback of the display, for checking the GPU path). */
 void gs_hw_sync_all(void);
 
+/* Parts of the texture path timed with gs_hw_set_clock: LOOKUP the page
+ * generations, palette and place lookup; HASH tex_pages + content_hash;
+ * COMPARE content_equal; RAW gs_tc_get (VRAM read out of the swizzle);
+ * CONVERT the palette/TEXA to RGBA8; CREATE the back end's tex_create
+ * (and tex_free); COPY the page copies kept for content hits. */
+enum { GSHW_TT_LOOKUP, GSHW_TT_HASH, GSHW_TT_COMPARE, GSHW_TT_RAW, GSHW_TT_CONVERT,
+       GSHW_TT_CREATE, GSHW_TT_COPY, GSHW_TT_N };
+
 /* Counters since the back end was installed. */
 typedef struct GSHwStats {
     uint64_t prims, tris, state_builds;
@@ -195,6 +206,21 @@ typedef struct GSHwStats {
     uint64_t downloads, uploads;
     uint64_t rb_texture, rb_clut, rb_local_host, rb_local_local, wr_host_local, wr_local_local;
     uint64_t approx[GSHW_APPROX_COUNT];   /* primitives per GSHW_APPROX_ bit */
+    /* Texture lookups (one per state build with TME): hits at the same
+     * place, hits by content (the same VRAM contents decoded before,
+     * found by hash and compare), misses by why: new (no entry at that
+     * place and size), stale (one, its pages written since), palette
+     * (one, its pages current, decoded with another palette or TEXA).
+     * tex_texels: texels converted to RGBA8 for the back end; raw_texels:
+     * read out of the swizzled VRAM (gs_tc_get misses). */
+    uint64_t tex_lookups, tex_hit_place, tex_hit_content;
+    uint64_t tex_hit_block;    /* of tex_hit_place: its pages were written,
+                                * its own blocks were not */
+    uint64_t tex_miss_new, tex_miss_stale, tex_miss_pal;
+    uint64_t tex_hashes, tex_hash_bytes, tex_compares, tex_compare_bytes, tex_compare_fails;
+    uint64_t tex_texels, tex_raw_texels;
+    /* with gs_hw_set_clock: clock ticks in the texture path by part */
+    uint64_t tex_ticks[GSHW_TT_N];
 } GSHwStats;
 const GSHwStats *gs_hw_stats(void);
 
@@ -202,6 +228,10 @@ const GSHwStats *gs_hw_stats(void);
  * approximation (one line each, no newline). */
 typedef void (*gs_hw_log_fn)(const char *line);
 void gs_hw_set_log(gs_hw_log_fn fn);
+
+/* A clock for GSHwStats.tex_ticks (NULL: not timed). Read a few times per
+ * texture lookup only (not per vertex). */
+void gs_hw_set_clock(uint64_t (*clock)(void));
 
 /* The texture cache's budget in bytes of RGBA8 (default 8 MB). */
 void gs_hw_set_tex_budget(uint32_t bytes);

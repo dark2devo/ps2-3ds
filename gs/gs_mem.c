@@ -100,12 +100,14 @@ void gs_tables_init(void)
 }
 
 u32 gs_page_gen[GS_PAGES];
+u32 gs_page_cgen[GS_PAGES];
+u32 gs_blk_gen[GS_BLOCKS];
 u32 gs_gen = 1;
 
 void gs_pages_touch_all(void)
 {
     int i;
-    for (i = 0; i < GS_PAGES; i++) gs_page_gen[i] = gs_gen;
+    for (i = 0; i < GS_PAGES; i++) gs_page_touch((u32)i);
 }
 
 /* the caller may write anywhere through the pointer */
@@ -179,10 +181,10 @@ void gs_mem_write(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v)
     default: gs_mem.w[a] = v; break;
     }
     switch (gs_psm_bits(psm)) {
-    case 8: gs_page_touch(a >> 13); break;
-    case 4: gs_page_touch(a >> 14); break;
-    case 16: gs_page_touch(a >> 12); break;
-    default: gs_page_touch(a >> 11); break;
+    case 8: gs_blk_touch(a >> 8); break;
+    case 4: gs_blk_touch(a >> 9); break;
+    case 16: gs_blk_touch(a >> 7); break;
+    default: gs_blk_touch(a >> 6); break;
     }
 }
 
@@ -220,7 +222,7 @@ static size_t trx_row8(GSTransfer *t, const u8 *d, size_t n)
     for (k = 0; k < run; k++, x++) {
         u32 xx = x & 2047, a = (base + (xx >> 7) * 8192u + tab[xx & 127]) & 0x3fffffu;
         gs_mem.b[a] = d[k];
-        if ((a >> 13) != last) { last = a >> 13; gs_page_touch(last); }
+        if ((a >> 8) != last) { last = a >> 8; gs_blk_touch(last); }
     }
     t->x += run;
     if (t->x >= t->w) { t->x = 0; if (++t->y >= t->h) t->dir = 3; }
@@ -329,7 +331,7 @@ static void trx_cols8(GSTransfer *t, const u8 *d)
     for (x = 0; x < w; x += 16) {
         u32 xx = t->x0 + x, a = (base + (xx >> 7) * 8192u + (tab[xx & 127] & ~63u)) & 0x3fffffu;
         col8_put(&gs_mem.b[a], d + x, w, odd);
-        gs_page_touch(a >> 13);
+        gs_blk_touch(a >> 8);
     }
     trx_rows_done(t);
 }
@@ -342,7 +344,7 @@ static void trx_cols4(GSTransfer *t, const u8 *d)
     for (x = 0; x < w; x += 32) {
         u32 xx = t->x0 + x, a = (base + (xx >> 7) * 16384u + (tab[xx & 127] & ~127u)) & 0x7fffffu;
         col4_put(&gs_mem.b[a >> 1], d + x / 2, rb, odd);
-        gs_page_touch(a >> 14);
+        gs_blk_touch(a >> 9);
     }
     trx_rows_done(t);
 }
@@ -359,7 +361,7 @@ static size_t trx_row4(GSTransfer *t, const u8 *d, size_t j, size_t n)
         u8 *p = &gs_mem.b[a >> 1];
         int sh = (int)(a & 1) * 4;
         *p = (u8)((*p & ~(15 << sh)) | (v << sh));
-        if ((a >> 14) != last) { last = a >> 14; gs_page_touch(last); }
+        if ((a >> 9) != last) { last = a >> 9; gs_blk_touch(last); }
     }
     t->x += run;
     if (t->x >= t->w) { t->x = 0; if (++t->y >= t->h) t->dir = 3; }
@@ -375,7 +377,7 @@ static size_t trx_row32(GSTransfer *t, const u8 *d, size_t n)
     for (k = 0; k < run; k++, x++, d += 4) {
         u32 xx = x & 2047, a = (base + (xx >> 6) * 2048u + tab[xx & 63]) & 0xfffffu;
         gs_mem.w[a] = (u32)d[0] | (u32)d[1] << 8 | (u32)d[2] << 16 | (u32)d[3] << 24;
-        if ((a >> 11) != last) { last = a >> 11; gs_page_touch(last); }
+        if ((a >> 6) != last) { last = a >> 6; gs_blk_touch(last); }
     }
     t->x += run;
     if (t->x >= t->w) { t->x = 0; if (++t->y >= t->h) t->dir = 3; }

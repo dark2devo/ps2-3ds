@@ -9,6 +9,10 @@
  * calls, and the GPU draws gs_pica.c would issue (consecutive equal
  * states share one) with the state fields that broke each.
  *
+ * --pica TEXMAX: textures go through the 3DS back end's CPU conversion
+ * (gs_hw_pica.c; TEXMAX as in ygocmc_config.txt: 256 at res=native, 0
+ * none) and the hash covers its output, the texels the GPU would get.
+ *
  * --tex-content: a texture is hashed as its contents wherever it is bound
  * (not at creation, not by handle), so texture caches that bind the same
  * pictures give the same hash however often they decode.
@@ -37,6 +41,7 @@
 #include "../gs.h"
 #include "../gs_hw.h"
 #include "../gs_dump.h"
+#include "../gs_hw_pica.h"
 
 typedef struct Rec { int type, path; size_t n, cap; gs_u128 *q; uint32_t reg; uint64_t v; } Rec;
 static Rec *recs;
@@ -158,9 +163,25 @@ static void m_draw(const GSHwState *s, const GSHwVertex *v, int n)
     for (i = 0; i < n; i++) m_vert(s, &v[i]);
     ntris += (uint64_t)(n / 3);
 }
+static int pica_cap = -1;
+static uint32_t *pica_buf;
+static size_t pica_n;
 static void *m_tex(const uint32_t *rgba, int w, int h_)
 {
     void *t;
+    if (pica_cap >= 0) {
+        int pw, ph;
+        gs_pica_tex_size(w, h_, pica_cap, &pw, &ph);
+        if (pica_n < (size_t)pw * (size_t)ph) {
+            pica_n = (size_t)pw * (size_t)ph;
+            pica_buf = (uint32_t *)realloc(pica_buf, pica_n * 4);
+            if (!pica_buf) exit(1);
+        }
+        if (!gs_pica_tex_fill(rgba, w, h_, pica_cap, pica_buf)) exit(1);
+        rgba = pica_buf;
+        w = pw;
+        h_ = ph;
+    }
     if (!tex_content) {
         hash(rgba, (size_t)w * (size_t)h_ * 4);
         return handle();
@@ -243,7 +264,15 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
+static uint64_t clock_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
 static int from_field = -1;
+static GSHwStats from_st;
 static double from_t;
 static uint64_t from_qw, from_trx;
 static double now(void);
@@ -252,6 +281,7 @@ static void reset_counts(void)
     from_t = now();
     from_qw = gs_get_stats()->qwords;
     from_trx = gs_get_stats()->transfers_bytes;
+    from_st = *gs_hw_stats();
     ntris = nstates = ndraws = 0;
     memset(br, 0, sizeof br);
     memset(draw_calls, 0, sizeof draw_calls);
@@ -264,6 +294,7 @@ static int replay(int fields)
     int f = 0;
     gs_init();
     gs_hw_set_backend(&mock);   /* drops the last replay's textures */
+    gs_hw_set_clock(clock_ns);
     h = 1469598103934665603ull;
     handles = 0;
     have_s = 0;
@@ -361,12 +392,13 @@ int main(int argc, char **argv)
     gsdump_rec r;
     uint8_t *buf = NULL;
     size_t cap = 0;
-    double best = 1e30;
+    double best = 1e30, best_win = 1e30;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--fields") && i + 1 < argc) fields = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--repeat") && i + 1 < argc) repeat = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tags")) want_tags = 1;
         else if (!strcmp(argv[i], "--tex-content")) tex_content = 1;
+        else if (!strcmp(argv[i], "--pica") && i + 1 < argc) pica_cap = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--from") && i + 1 < argc) from_field = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--budget") && i + 1 < argc)
             gs_hw_set_tex_budget((uint32_t)atoi(argv[++i]) << 10);   /* the 3DS: 6144 */
@@ -375,7 +407,7 @@ int main(int argc, char **argv)
         else in = NULL, i = argc;
     }
     if (!in) {
-        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content] [--from N]\n");
+        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content] [--pica TEXMAX] [--from N]\n");
         return 2;
     }
     fp = fopen(in, "rb");
@@ -444,6 +476,8 @@ int main(int argc, char **argv)
         f = replay(fields);
         d = now() - t;
         if (d < best) best = d;
+        if (from_field >= 0 && f > from_field && (now() - from_t) * 1000.0 / (f - from_field) < best_win)
+            best_win = (now() - from_t) * 1000.0 / (f - from_field);
     }
     {
         const GSHwStats *s = gs_hw_stats();
@@ -467,10 +501,30 @@ int main(int argc, char **argv)
                    (ndraws - batch_calls - draw_calls[1] - draw_calls[2]) / nf, gpu_draws / nf);
             for (k = 0; k < BR_N; k++)
                 printf("  %-26s %9.1f\n", br_name[k], br[k] / nf);
-            printf("  GIF qwords %.0f, host->local bytes %.0f, last replay %.4f ms/field\n",
+            {
+                static const char *const tt[GSHW_TT_N] = { "lookup", "hash", "compare", "raw",
+                                                            "convert", "create", "copy" };
+                const GSHwStats *a = &from_st;
+#define PF(x) ((double)(s->x - a->x) / nf)
+                printf("  textures per field: %.1f lookups, hits %.1f place (%.2f by blocks) %.2f "
+                       "content; misses %.2f new %.2f stale %.2f palette; %.2f hashes (%.0f bytes "
+                       "read), %.2f compares (%.0f bytes, %.2f failed); %.0f texels converted, %.0f raw "
+                       "texels\n",
+                       PF(tex_lookups), PF(tex_hit_place), PF(tex_hit_block), PF(tex_hit_content),
+                       PF(tex_miss_new),
+                       PF(tex_miss_stale), PF(tex_miss_pal), PF(tex_hashes), PF(tex_hash_bytes),
+                       PF(tex_compares), PF(tex_compare_bytes), PF(tex_compare_fails), PF(tex_texels),
+                       PF(tex_raw_texels));
+                printf("  texture time per field (ms):");
+                for (k = 0; k < GSHW_TT_N; k++)
+                    printf(" %s %.4f", tt[k], PF(tex_ticks[k]) / 1e6);
+                printf("\n");
+#undef PF
+            }
+            printf("  GIF qwords %.0f, host->local bytes %.0f, best of %d %.4f ms/field\n",
                    (double)(gs_get_stats()->qwords - from_qw) / nf,
                    (double)(gs_get_stats()->transfers_bytes - from_trx) / nf,
-                   (now() - from_t) * 1000.0 / nf);
+                   repeat, best_win);
         }
     }
     return 0;

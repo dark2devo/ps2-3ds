@@ -2,13 +2,13 @@
 CC ?= gcc
 CFLAGS ?= -std=c99 -O2 -Wall -Wextra -pedantic
 BUILD ?= build
-CORE = gs_mem.c gs_gif.c gs_draw.c gs_display.c gs_hw.c
+CORE = gs_mem.c gs_gif.c gs_draw.c gs_display.c gs_hw.c gs_hw_pica.c
 OBJ = $(CORE:%.c=$(BUILD)/%.o)
 
 all: $(BUILD)/libgs.a $(BUILD)/gs_tests $(BUILD)/gs_hw_tests $(BUILD)/gsdump_render $(BUILD)/gs_addr_dump $(BUILD)/gs_bench \
      $(BUILD)/gshw_replay
 
-$(BUILD)/%.o: %.c gs.h gs_internal.h gs_hw.h | $(BUILD)
+$(BUILD)/%.o: %.c gs.h gs_internal.h gs_hw.h gs_hw_pica.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/libgs.a: $(OBJ)

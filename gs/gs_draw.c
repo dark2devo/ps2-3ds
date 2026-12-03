@@ -133,6 +133,7 @@ static inline u32 texel(const Draw *restrict d, const TexLevel *t, int u, int v)
 static TexEntry tc[TC_N];
 static u64 tc_tick;
 static size_t tc_bytes;
+u64 gs_tc_texels;
 
 static int psm_size(int psm)
 {
@@ -254,6 +255,7 @@ const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h)
     e->size = size;
     e->gen = gs_gen++;
     e->used = ++tc_tick;
+    gs_tc_texels += (u64)w * (u64)h;
     for (v = 0; v < h; v++)
         for (u = 0; u < w; u++) {
             u32 r = raw_texel(psm, bp, bw, u, v), k = ((u32)v << tw) | (u32)u;

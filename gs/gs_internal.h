@@ -35,9 +35,26 @@ void gs_tables_init(void);
  * entry; a cache entry made when gs_gen was G is valid while every page
  * it covers stays <= G. */
 #define GS_PAGES 512
+#define GS_BLOCKS 16384
 extern u32 gs_page_gen[GS_PAGES];
 extern u32 gs_gen;
-static inline void gs_page_touch(u32 page) { gs_page_gen[page & (GS_PAGES - 1)] = gs_gen; }
+/* Finer, for gs_hw.c's textures: the transfers and gs_mem_write store
+ * gs_gen per 256-byte block written (gs_blk_touch; the page's entry too).
+ * Writes that only know their pages (the software rasteriser, a whole
+ * VRAM reset) store it in gs_page_cgen as well (gs_page_touch). A block b
+ * was written after G if gs_blk_gen[b] > G or gs_page_cgen[b >> 5] > G. */
+extern u32 gs_page_cgen[GS_PAGES];
+extern u32 gs_blk_gen[GS_BLOCKS];
+static inline void gs_page_touch(u32 page)
+{
+    gs_page_gen[page & (GS_PAGES - 1)] = gs_gen;
+    gs_page_cgen[page & (GS_PAGES - 1)] = gs_gen;
+}
+static inline void gs_blk_touch(u32 blk)
+{
+    gs_blk_gen[blk & (GS_BLOCKS - 1)] = gs_gen;
+    gs_page_gen[(blk >> 5) & (GS_PAGES - 1)] = gs_gen;
+}
 void gs_pages_touch_all(void);
 
 /* Addresses. bp: block pointer (256-byte units), bw: buffer width in 64
@@ -169,6 +186,8 @@ typedef struct TexEntry {
     void *data;
 } TexEntry;
 const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h);
+/* texels gs_tc_get has read out of the swizzled memory (its misses) */
+extern u64 gs_tc_texels;
 
 /* gs_hw.c: the hardware back end's front end (gs_hw.h) */
 extern int gs_hw_on;

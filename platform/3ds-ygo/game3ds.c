@@ -178,6 +178,7 @@ typedef struct Snap {
     uint32_t vsync, steps, flips;
     unsigned presents;
     GSPicaStats pica;
+    GSHwStats hw;                   /* GPU GS: the front end's counters */
     uint64_t gsfe[GS_PROF_N];       /* prof=2: the GS front end's parts */
     uint64_t vif1;                  /* prof>=1, threads=2: the VIF1 parser */
     uint64_t io_ticks[2], io_bytes[2];  /* disc, memory card (rt.io_*) */
@@ -451,6 +452,7 @@ static void snap(Snap *s)
         s->gpu_wait = ps.wait_ticks;
         s->draws = ps.draws;
         s->pica = ps;
+        s->hw = *gs_hw_stats();
     }
     memcpy(s->gsfe, gs_prof_ticks, sizeof s->gsfe);
     s->vif1 = rt.prof_vif1;
@@ -476,6 +478,39 @@ static void report_io(const Snap *a, const Snap *b, const char *what,
            (unsigned long long)((b->io_bytes[1] - a->io_bytes[1]) >> 10),
            (double)(b->io_ticks[1] - a->io_ticks[1]) * 1000.0 / TICKS_PER_SEC,
            (double)(b->io_ticks[1] - a->io_ticks[1]) * 100 / wall);
+}
+
+/* prof>=1, GPU GS: the texture path of gs_hw.c (GSHwStats): lookups, hits
+ * at the same place (of them, by block generations) and by content,
+ * misses by why, the bytes compared to confirm content hits, texels
+ * converted for the GPU; and its time by part (gs_hw_set_clock), % of
+ * wall time. Each lookup is a state build with a texture, not a draw. */
+static void report_tex(const Snap *a, const Snap *b, const char *what,
+                       double wall)
+{
+    static const char *const part[GSHW_TT_N] = {
+        "lookup", "hash", "compare", "raw", "convert", "create", "copy" };
+    const GSHwStats *x = &a->hw, *y = &b->hw;
+    uint64_t tot = 0;
+    if (!s_hw || !rt.prof_detail || y->tex_lookups == x->tex_lookups)
+        return;
+    for (int k = 0; k < GSHW_TT_N; k++)
+        tot += y->tex_ticks[k] - x->tex_ticks[k];
+#define D_(f) ((unsigned long long)(y->f - x->f))
+    printf("  tex %s: %llu lookups, hits %llu place (%llu by blocks) %llu "
+           "content, misses %llu new %llu stale %llu palette; compares %llu "
+           "(%llu KB, %llu failed); %llu Ktexels converted (%llu raw), %llu "
+           "KB created; %.1f%%:", what, D_(tex_lookups), D_(tex_hit_place),
+           D_(tex_hit_block), D_(tex_hit_content), D_(tex_miss_new),
+           D_(tex_miss_stale), D_(tex_miss_pal), D_(tex_compares),
+           D_(tex_compare_bytes) >> 10, D_(tex_compare_fails),
+           D_(tex_texels) >> 10, D_(tex_raw_texels) >> 10,
+           D_(tex_bytes) >> 10, (double)tot * 100 / wall);
+#undef D_
+    for (int k = 0; k < GSHW_TT_N; k++)
+        printf(" %s %.1f", part[k],
+               (double)(y->tex_ticks[k] - x->tex_ticks[k]) * 100 / wall);
+    printf("\n");
 }
 
 /* prof=2, GPU GS: the PICA back end's callbacks (gs_pica.c), % of wall
@@ -570,6 +605,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                (unsigned)(b->draws - a->draws));
         report_gpu(a, b, what, wall);
         report_pica(a, b, what, wall);
+        report_tex(a, b, what, wall);
         report_io(a, b, what, wall);
         fflush(stdout);
         fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row,
@@ -595,6 +631,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                (double)(b->gpu_wait - a->gpu_wait) * 100 / wall);
     report_gpu(a, b, what, wall);
     report_pica(a, b, what, wall);
+    report_tex(a, b, what, wall);
     report_io(a, b, what, wall);
     fflush(stdout);
     fprintf(stderr, "\x1b[%d;1H\x1b[2K%s %.2f vsync/s (%.1f%%)", row, what,
@@ -903,6 +940,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         gs_pica_set_prof(1);
         gs_set_prof_clock(clock_ticks);
     }
+    /* the texture path's parts ("tex" line): a few clock reads per
+     * texture lookup, cheap enough for prof=1 */
+    if (s_hw && cfg.prof_detail)
+        gs_hw_set_clock(clock_ticks);
     printf("GS: %s\n", s_hw ? "PICA200 (gs_pica.c)" : "software (gs/)");
     fprintf(stderr, "\x1b[5;1H\x1b[2KGS: %s", s_hw ? "GPU" : "software (R held)");
     /* VIF1/VU1 on a second core: with the GPU back end only (the

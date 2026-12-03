@@ -1007,6 +1007,81 @@ the saved state or the XGKICKed packets, 0 declined; PC frames and
 recompiled path. Byte-identical by construction (same float ops in the
 same order as the fast mode), so no tolerance is needed.
 
+## Textures by their own blocks
+
+Hardware (New 3DS, Select Area, per game frame): VU1 ~135 ms on core 2,
+EE ~88 ms and the GS ~83 ms on core 1. The PC runner does not run
+`gs_hw.c`, so the texture path was measured on `gshw_replay` (the front
+end with a mock back end) over a PC dump of the Free Battle route
+(`freebattle_psv.txt`, 5 100 fields), budget 24 MB as on the 3DS, with
+the new `--pica 256`: textures go through the 3DS back end's CPU
+conversion, now `gs/gs_hw_pica.c` (box filter to texmax, transparent
+texels' colours, Morton tiling), shared by `gs_pica.c` and the replay.
+New counters (`GSHwStats`; `gshw_replay --from N` prints them per field,
+the 3DS's `prof=1` a "tex" line, `3ds.md`): lookups, hits at the place,
+hits by content, misses by why, hash and compare bytes, texels converted
+and read out of VRAM, and with `gs_hw_set_clock` the time by part.
+
+Per field, before:
+
+| window | lookups | hits: place | content | misses: new | stale | palette | texels converted | texture time (x86) |
+|---|---|---|---|---|---|---|---|---|
+| NOW LOADING (3600-4100) | 89.5 | 70.8 | 12.8 | 4.34 | 1.56 | 0 | 22 600 | 0.45 ms |
+| Select Area (4250-4400) | 75.1 | 59.9 | 11.2 | 3.05 | 1.01 | 0.01 | 18 200 | 0.33 ms |
+| Area 1 (4400-5100) | 55.2 | 32.0 | 20.2 | 2.11 | 0.90 | 0 | 15 400 | 0.44 ms |
+
+No CLUT churn (palette misses ~0): the misses were PSMT8 64x64
+textures at BPs that are not page-aligned (`0x2cb0`, `0x2cd0`, ...,
+BW 1), new contents every frame by the page hash. The content key was
+the texture's whole pages -- two 8 KB pages for a 4 KB texture, the rest
+other textures the game uploads beside it -- so every upload next to it
+changed the key, and the place entry went stale on any write to its
+pages. Each such miss read the texels out of the swizzle
+(`gs_tc_get`), converted them and made a PICA texture (box filter, edge
+colours, tiling): `raw` + `convert` + `create` were half the texture
+time.
+
+**Now** (`gs_hw.c`): the key is the texture's own 256-byte blocks. Every
+swizzle adds BP to an offset that depends on (PSM, BW, x, y) only, so
+two textures with equal (PSM, BW, TW, TH) whose blocks (in a fixed
+order, `tex_blocks`) hold equal bytes decode to equal texels wherever
+they lie: no page alignment needed, any PSM (was PSMT8/PSMT4 only), the
+copy kept per entry is its blocks (4 KB for that texture, not 16).
+Content hits are still confirmed word for word (exact); the hash reads
+two words a block (a quarter of the cache lines; it read every line
+before, at a word in eight). The transfers and `gs_mem_write` also keep
+a write generation per block (`gs_blk_gen`; writes that know only
+their pages, the software rasteriser and VRAM resets, mark a page-wide
+one, `gs_page_cgen`), so a place entry whose pages were written but not
+its blocks is still a hit with no compare.
+
+After, per field:
+
+| window | hits: place (by blocks) | content | misses | texels converted | compared | texture time (x86) | front end, best of 5 (x86) |
+|---|---|---|---|---|---|---|---|
+| NOW LOADING | 71.3 (2.1) | 18.2 | 0 | 0 | 934 KB | 0.14 ms | 1.32 -> 1.10 ms |
+| Select Area | 60.3 (1.2) | 14.9 | 0.01 | 1 750 | 808 KB | 0.10 ms | 1.10 -> 1.00 ms |
+| Area 1 | 32.3 (0.8) | 22.9 | 0.01 | 2 700 | 1.55 MB | 0.15 ms | 1.37 -> 1.24 ms |
+
+The whole 5 100 fields: misses 9 056 -> 160, 179 -> 45 MB of textures
+made, draw calls 291 923 -> 291 542 (fewer texture handles for one
+picture break fewer batches). Area 1's texture time by part, before ->
+after (ms a field): lookup 0.015 -> 0.016, hash 0.040 -> 0.018, compare
+0.10 -> 0.09, raw 0.025 -> 0.004, convert 0.004 -> 0.001, create 0.054
+-> 0.011, copy 0.005 -> 0.000. The compare (the game re-uploads ~1.1 MB
+of textures a field there and each is checked against its copy) is now
+the bulk of it; on the ARM11 it is memory-bound (two reads a word), so
+the "tex" line's `compare` share on hardware says whether a cheaper
+check is worth having.
+
+Checks: `gshw_replay --tex-content` (each bound texture hashed by its
+content) gives the same hash before and after over all 5 100 fields, with
+`--pica 256` (the texels the GPU gets at res=native) and with `--pica 0`
+at a 6 MB budget;
+PC frames, `index.txt` and the GS dump of the 5 100-vsync run
+byte-identical (the PC uses `gs_mem.c`'s block generations too);
+`make -C gs test` passes; the CIA builds. Not yet run on a 3DS.
+
 ## Where I am
 
 Working on Free Battle's Select Area (the island map) only, at Azahar's
@@ -1017,7 +1092,10 @@ come from the VU thread, no speed change: EE and VU1 are serial there,
 not kept). Reduction options, off by default: `frameskip=1` 8.34 vsync/s
 (every second game frame drawn and shown). VU1's three hottest modules
 now run as hand-written C ("VU1: the hot modules in hand-written C";
-PC -25 % for the three, 3DS not yet measured). Next: measure that on
+PC -25 % for the three, 3DS not yet measured). Textures are now keyed by
+their own VRAM blocks ("Textures by their own blocks": misses on the 3D
+screens ~4 a field -> ~0, the texture path -55 to -70 % on the replay;
+`prof=1`'s "tex" line shows it on hardware). Next: measure that on
 the 3DS (`vunative_from`), then FOG_LINEAR / TEXGEN_SPHERICAL /
 TRANS_MP the same way; further reductions (effects, fewer lights) need
 the draws identified first.
