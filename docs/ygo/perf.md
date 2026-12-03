@@ -963,6 +963,50 @@ vsync/s (main thread: EE 46 %, GS stage 28 %, idle 21 %; VU thread: VU1
 48 %, idle 41 %); the menu 44 -> 50. The island map looks the same
 (screenshot at 4600); motion is at 15 pictures a second of game time.
 
+## VU1: the hot modules in hand-written C
+
+`ps2recomp/vu/vu_native.c` (`vu-microcode.md`, "Native modules"):
+TRANS_MVP_SCALE, LIGHT_INFINITE_4_MC_AD and VIEWPORT_KICK_END_ARRAY run
+as per-vertex float loops instead of the recompiled pair-by-pair code,
+selected by library identity in `vu_exec`, leaving the VU state exactly
+as the recompiled block does (registers, Q/clip, cycle count, budget,
+memory, packets). On by default; `vunative=0` (3DS config),
+`--vu-native 0` (PC) for the recompiled path; `--vu-native check` runs
+both and compares.
+
+PC runner, serial, `YGO_VU_PROF=1 --profile 100`, Free Battle script, no
+dump, same binary with `--vu-native 0` / `1`, host ms per vsync (desktop
+x86, -O1):
+
+| window | module | recompiled | native |
+|---|---|---|---|
+| Select Area (4300-4700) | LIGHT_INFINITE_4_MC_AD | 0.438 | 0.355 |
+| | VIEWPORT_KICK_END_ARRAY | 0.364 | 0.278 |
+| | TRANS_MVP_SCALE | 0.272 | 0.176 |
+| | the three | 1.074 | 0.809 (-25 %) |
+| | all VU | 1.637 | 1.373 (-16 %) |
+| NOW LOADING (3600-4100) | the three | 1.399 | 1.053 (-25 %) |
+| | all VU | 2.032 | 1.682 (-17 %) |
+
+On the PC the generated code was already float32 on C locals, and the
+native code still flushes exponent-0 results by a bit test per op (the
+3DS's flush-to-zero VFP does that for free) and checks the operand
+bounds per vertex, so the gain here understates the ARM11's: there the
+recompiled code moves every lane between the core and the VFP registers
+to test its exponent, which the native float path does not do. Not yet
+measured on the 3DS: the one planned Azahar run (with `vunative=0` and
+`vunative_from=4480`, a before/after on Select Area in one run) was not
+made in this session. Next modules by time after these: FOG_LINEAR,
+TEXGEN_SPHERICAL, TRANS_MP (~4 % each), CLIP_SHARED and
+TRANS_CONVERT_MVP_SCALE in the arena.
+
+Correctness: `--vu-native check` over vsyncs 0..6600 of the Free Battle
+route (to the duel arena): 1.83 M module runs compared, 0 differences in
+the saved state or the XGKICKed packets, 0 declined; PC frames and
+`index.txt` (vsyncs 0..4600, 1 332 PNGs) byte-identical to the
+recompiled path. Byte-identical by construction (same float ops in the
+same order as the fast mode), so no tolerance is needed.
+
 ## Where I am
 
 Working on Free Battle's Select Area (the island map) only, at Azahar's
@@ -971,8 +1015,9 @@ file uses the global setting). Exact: 5.94 vsync/s (the GS registers now
 come from the VU thread, no speed change: EE and VU1 are serial there,
 "Select Area: why it is serial"; VU1 in float locals was slower and is
 not kept). Reduction options, off by default: `frameskip=1` 8.34 vsync/s
-(every second game frame drawn and shown). Next: VU1's code (smaller C
-functions or hand-written vertex loops for LIGHT_INFINITE_4_MC_AD,
-VIEWPORT_KICK_END_ARRAY, TRANS_MVP_SCALE: all of VU1 is on the critical
-path); further reductions (effects, fewer lights) need the draws
-identified first.
+(every second game frame drawn and shown). VU1's three hottest modules
+now run as hand-written C ("VU1: the hot modules in hand-written C";
+PC -25 % for the three, 3DS not yet measured). Next: measure that on
+the 3DS (`vunative_from`), then FOG_LINEAR / TEXGEN_SPHERICAL /
+TRANS_MP the same way; further reductions (effects, fewer lights) need
+the draws identified first.

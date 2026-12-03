@@ -14,6 +14,7 @@ here.
 | `ps2recomp/vu/vu_state.h` | `VUState` and the runtime API -- the contract with the EE runtime and the GS back end |
 | `ps2recomp/vu/vu_float.h` | the float model and pipeline helpers, inline, for the generated code |
 | `ps2recomp/vu/vu_runtime.c` | `vu_exec` (dispatch by micro address), upload map, EFU, state I/O |
+| `ps2recomp/vu/vu_native.c` | hand-written C for the hottest modules, run instead of their blocks (section 3, "Native modules") |
 | `ps2recomp/vu/Makefile`, `test/vu_check_main.c` | host build of the generated code and its test driver |
 | `tools/ygo_vu_check.py` | the differential tests (C vs Python, bit for bit) |
 
@@ -299,6 +300,79 @@ the flag queue (1 758 state words) and 671 VF / 10 data-memory words
 (intermediate values, e.g. a product left unflushed). The PC runner's
 frames over vsyncs 0..2718 (738 PNGs: title, menu, island) are
 byte-identical between `ygo_pc` and `ygo_pc_exact`.
+
+### Native modules
+
+`ps2recomp/vu/vu_native.c`: hand-written C for the three modules that
+take ~72 % of VU1's time on the 3D screens (Select Area, the loading
+screens): TRANS_MVP_SCALE (library `0x007e0`), LIGHT_INFINITE_4_MC_AD
+(`0x05de0`) and VIEWPORT_KICK_END_ARRAY (`0x0b1b0`). Each is a block of
+its own with one entry; `vu_exec` runs the native function instead of the
+generated block when it enters that block at its start (`run_block`). The
+identity is the library offset the upload map gives for the address,
+with the whole block checked uploaded, as for the generated code;
+`vu_native_init` matches the table against `vu_blocks` (offsets, size,
+name) at `vu_reset`.
+
+A native module does the module's work per vertex, without the pair
+model: no cycle counter per pair, no Q/clip queues, no per-lane exponent
+test, the vertex loop written as a loop over vertices (the microcode's
+software pipelining, read-ahead and odd/even tails turned into a plain
+loop plus the final register values). It then leaves VUState exactly as
+the recompiled block would: every VF/VI register the module writes
+(read-ahead loads and the lanes nothing reads included), ACC, I, Q with
+`q_next`/`q_ready`/`q_flags` and the status D/I bits, the clip flag, the
+cycle count (a closed formula per module: e.g. TRANS_MVP_SCALE 30 + 21k +
+19 or 20 pairs), the budget (taken backward branches), the data memory
+(including what the microcode writes past the end of a batch) and the
+XGKICKs, at the same points.
+
+* **Float path**: each microcode op on each lane is one float op, same
+  operands, same order (`madd` as `acc + a*b` with the product unrounded
+  to zero, as `vu_xmadd`), round toward zero from the runner; the PC
+  flushes exponent-0 results as `vu_xz` does, the 3DS's VFP does it in
+  flush-to-zero mode. That is the fast mode's arithmetic exactly as long
+  as no result reaches exponent 255, which bounds on the operands
+  guarantee (TRANS: matrix and position < 2^40, colour and scale < 2^60;
+  LIGHT: directions, normals, light colours < 2^16, ambient, emissive,
+  colours < 2^60; VIEWPORT: scale, offset, S, T, Q, position < 2^40).
+* **Exact path, per vertex**: a vertex with an operand outside the bounds
+  (the modules light and transform a few vertices past the batch, which
+  read whatever is there: colours of ~2^30 are common), and the last
+  vertex of each run (whose intermediate values are left in registers),
+  go through the fast mode's own helpers (`vu_xmul`, `vu_xmadd`, ...).
+* **Declines** (nothing changed, the generated block runs): VU0, a count
+  out of range, buffers that wrap or overlap in a way that would make the
+  microcode's read-ahead see other values than a vertex-by-vertex loop
+  (LIGHT's colours may overlap its normals from below: Select Area has
+  batches where the 4 extra colours run into the normals), a fixed qword
+  (32, 77) inside a buffer, the budget running out, or a Q/P/flag/clip
+  result from the previous module still in flight at the module's first
+  point that could see it (it is otherwise committed at entry, which
+  leaves the same state). On the Free Battle route none of these happen.
+
+`vu_native_mode` (vu_state.h): 0 off, 1 on (default), 2 check -- run the
+native function on a copy of the state, then the generated block on the
+real one, and compare the whole saved state (`vu_state_save`: registers,
+pipeline, cycle, budget, data memory) and every XGKICKed packet
+(`vu_xgkick_tap` in `gsvu.c`); differences go to stderr and
+`vu_native_stats`. PC: `ygo_pc --vu-native 0|1|check` (the counts are
+printed at exit); `vu_check` with `VU_NATIVE=1|2` in the environment
+(off by default, so `ygo_vu_check.py` and `ygo_vu_fastcheck.py` still
+test the generated code); 3DS: `vunative=0` in `sdmc:/ygocmc_config.txt`,
+`vunative_from=V` to switch them on at vsync V (a before/after in one
+run).
+
+**Checked**: `ygo_pc --vu-native check` over the Free Battle route to the
+duel arena (`freebattle_psv.txt`, vsyncs 0..6600): 481 483
+TRANS_MVP_SCALE, 553 837 LIGHT_INFINITE_4_MC_AD and 791 665
+VIEWPORT_KICK_END_ARRAY runs compared, **0 differences** in state or
+packets, 0 declined (169 019 LIGHT vertices and 660 VIEWPORT vertices
+took the exact path besides the last of each run). The 1 925 programs
+recorded at Select Area (`YGO_VU_REC`, vsyncs 4300..4304; 4 092 runs of
+the three modules) through `vu_check` with `VU_NATIVE=2`: 0 differences. PC frames and `index.txt`
+over vsyncs 0..4600 (1 332 PNGs) byte-identical to the build without the
+native modules.
 
 ## 4. What the library relies on
 
