@@ -39,11 +39,27 @@ void gs_set_irq_callback(gs_irq_fn fn, void *user)
 
 void gs_set_deinterlace(int weave) { gs.weave = weave; }
 
-uint64_t gs_prof_ticks[GS_PROF_N];
+uint64_t gs_cat_ticks[GS_CAT_N];
+uint64_t gs_cat_switches;
 uint64_t (*gs_prof_clock)(void);
-void gs_set_prof_clock(uint64_t (*clock)(void)) { gs_prof_clock = clock; }
-#define GS_PROF_BEGIN() uint64_t pt0_ = gs_prof_clock ? gs_prof_clock() : 0
-#define GS_PROF_END(k) do { if (gs_prof_clock) gs_prof_ticks[k] += gs_prof_clock() - pt0_; } while (0)
+static int cat_cur;
+static uint64_t cat_t;
+void gs_set_prof_clock(uint64_t (*clock)(void))
+{
+    cat_cur = GS_CAT_OTHER;
+    cat_t = clock ? clock() : 0;
+    gs_prof_clock = clock;
+}
+int gs_cat_switch(int k)
+{
+    uint64_t t = gs_prof_clock();
+    int prev = cat_cur;
+    gs_cat_ticks[prev] += t - cat_t;
+    cat_t = t;
+    cat_cur = k;
+    gs_cat_switches++;
+    return prev;
+}
 
 /* raise CSR event bits, call the handler for the unmasked ones */
 void gs_raise(u32 bits)
@@ -308,9 +324,9 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
             if (p->stq && p->reg == 0 && gs_hw_fast && n - i >= 3) {
                 u32 k = (u32)((n - i) / 3);
                 if (k > p->nloop) k = p->nloop;
-                GS_PROF_BEGIN();
+                int pc = gs_cat_enter(GS_CAT_VERTEX);
                 int done = gs_hw_packed_stq(&qw[i], k, p->stq);
-                GS_PROF_END(GS_PROF_STQ);
+                gs_cat_leave(pc);
                 if (done) {
                     i += 3 * (size_t)k;
                     p->nloop -= k;
@@ -336,9 +352,9 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
             /* the qwords are the bytes in order: the whole run at once */
             size_t k = n - i;
             if (k > p->nloop) k = p->nloop;
-            GS_PROF_BEGIN();
+            int pc = gs_cat_enter(GS_CAT_UPLOAD);
             gs_trx_write((const u8 *)&qw[i], 16 * k);
-            GS_PROF_END(GS_PROF_TRX);
+            gs_cat_leave(pc);
             i += k;
             p->nloop -= (u32)k;
             break;
@@ -364,15 +380,19 @@ static size_t gif_run(GSPath *p, const gs_u128 *qw, size_t n, int stop)
 
 void gs_gif_transfer(int path, const gs_u128 *qw, size_t n)
 {
+    int pc = gs_cat_enter(GS_CAT_GIF);
     gs.stats.qwords += n;
     gif_run(&gs.path[path & 3], qw, n, 0);
+    gs_cat_leave(pc);
 }
 
 size_t gs_gif_kick(int path, const gs_u128 *mem, size_t mem_qwords, size_t start)
 {
     GSPath *p = &gs.path[path & 3];
     size_t i = 0, pos;
+    int pc;
     if (!mem_qwords) return 0;
+    pc = gs_cat_enter(GS_CAT_GIF);
     pos = start % mem_qwords;
     /* in runs up to the end of the ring; stops after the packet's last
      * GIFtag (EOP) is done */
@@ -386,5 +406,6 @@ size_t gs_gif_kick(int path, const gs_u128 *mem, size_t mem_qwords, size_t start
         if (k < run || (!p->active && p->eop)) break;
     }
     gs.stats.qwords += i;
+    gs_cat_leave(pc);
     return i;
 }

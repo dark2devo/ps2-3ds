@@ -245,7 +245,7 @@ typedef struct Snap {
     unsigned presents;
     GSPicaStats pica;
     GSHwStats hw;                   /* GPU GS: the front end's counters */
-    uint64_t gsfe[GS_PROF_N];       /* prof=2: the GS front end's parts */
+    uint64_t cat[GS_CAT_N], cat_sw; /* prof>=1: the GS stage by part (gs.h) */
     uint64_t vif1;                  /* prof>=1, threads=2: the VIF1 parser */
     uint64_t io_ticks[2], io_bytes[2];  /* disc, memory card (rt.io_*) */
     uint32_t io_calls[2];
@@ -366,14 +366,6 @@ static uint8_t axis(int v, int range)
     return (uint8_t)(a < 0 ? 0 : a > 255 ? 255 : a);
 }
 
-/* a bottom-screen tap, as GS work (gs_pica_mark) */
-static void mark_hw(void *data)
-{
-    unsigned mark;
-    memcpy(&mark, data, sizeof mark);
-    gs_pica_mark(mark);
-}
-
 static void read_input(void)
 {
     static const struct { u32 key; uint16_t bit; } map[] = {
@@ -405,11 +397,6 @@ static void read_input(void)
         static unsigned marks;
         printf("MARK %u at vsync %u (bottom screen tapped)\n", ++marks,
                (unsigned)rt.vsync_count);
-        /* with the GPU back end: the last 16 pictures to the SD card and
-         * the big-triangle log re-armed (gs_pica_mark), in order with the
-         * GS work queued so far */
-        if (s_hw)
-            ps2rt_gs_call(mark_hw, &marks, sizeof marks);
         fflush(stdout);
         fprintf(stderr, "\x1b[14;1H\x1b[2Kmark %u logged", marks);
     }
@@ -456,20 +443,19 @@ static const char *shot_due(void)
 
 /* as GS work, queued with threads=2 (it runs on the main thread in
  * either mode): the GPU composes the circuits onto the top screen; the
- * vsync it shows, then the screenshot path ("" for none) */
+ * screenshot path ("" for none) */
 static void present_hw(void *data)
 {
+    int pc = gs_cat_enter(GS_CAT_PRESENT);
     uint64_t t0 = svcGetSystemTick();
-    uint32_t vsync;
-    const char *shot = (const char *)data + sizeof vsync;
-    memcpy(&vsync, data, sizeof vsync);
-    gs_pica_set_vsync(vsync);
+    const char *shot = data;
     if (*shot)
         gs_pica_shot(shot);
     gs_pica_present();
     gfxFlushBuffers();
     s_t_present += svcGetSystemTick() - t0;
     s_presents++;
+    gs_cat_leave(pc);
 }
 
 static void present(void)
@@ -478,15 +464,13 @@ static void present(void)
     const char *shot = shot_due();
     if (s_hw) {
         const char *path = shot ? shot : "";
-        char buf[4 + 64];
-        uint32_t vsync = rt.vsync_count;
+        char buf[64];
         size_t n = strlen(path) + 1;
-        if (n > sizeof buf - 4)
-            n = sizeof buf - 4;
-        memcpy(buf, &vsync, 4);
-        memcpy(buf + 4, path, n);
-        buf[3 + n] = 0;
-        ps2rt_gs_call(present_hw, buf, (uint32_t)(4 + n));
+        if (n > sizeof buf)
+            n = sizeof buf;
+        memcpy(buf, path, n);
+        buf[n - 1] = 0;
+        ps2rt_gs_call(present_hw, buf, (uint32_t)n);
         return;
     }
     /* the display sampled at 320x240 directly (gs_display.c) */
@@ -546,7 +530,8 @@ static void snap(Snap *s)
         s->pica = ps;
         s->hw = *gs_hw_stats();
     }
-    memcpy(s->gsfe, gs_prof_ticks, sizeof s->gsfe);
+    memcpy(s->cat, gs_cat_ticks, sizeof s->cat);
+    s->cat_sw = gs_cat_switches;
     s->vif1 = rt.prof_vif1;
     memcpy(s->io_ticks, rt.io_ticks, sizeof s->io_ticks);
     memcpy(s->io_bytes, rt.io_bytes, sizeof s->io_bytes);
@@ -623,11 +608,41 @@ static void report_pica(const Snap *a, const Snap *b, const char *what,
                (double)(b->pica.cb_ticks[k] - a->pica.cb_ticks[k]) * 100 /
                    wall,
                (unsigned)(b->pica.cb_calls[k] - a->pica.cb_calls[k]));
-    printf("\n  gsfe %s: vif1 parser %.1f%% trx %.1f%% stq %.1f%% tex %.1f%%\n",
-           what, (double)(b->vif1 - a->vif1) * 100 / wall,
-           (double)(b->gsfe[GS_PROF_TRX] - a->gsfe[GS_PROF_TRX]) * 100 / wall,
-           (double)(b->gsfe[GS_PROF_STQ] - a->gsfe[GS_PROF_STQ]) * 100 / wall,
-           (double)(b->gsfe[GS_PROF_TEX] - a->gsfe[GS_PROF_TEX]) * 100 / wall);
+    printf("\n");
+}
+
+/* prof>=1: the thread that runs the GS stage (the GS thread with
+ * gsthread=1, else the main thread's waits), its time by part (gs_cat_*,
+ * gs/gs.h), % of wall time: GIF parsing and register writes, uploads
+ * into the VRAM model, the batched vertex path, clipping, state builds and
+ * applies, textures, citro3d draws and frame submission, waits for the
+ * GPU, the present, render-target readbacks; "other" is the rest of the
+ * thread's busy time (q2 records, platform calls), "idle" its sleep; the
+ * clock switches made (each costs a tick read) */
+static void report_gst(const Snap *a, const Snap *b, const char *what,
+                       double wall)
+{
+    static const char *const name[GS_CAT_N] = {
+        "other", "gif", "upload", "vertex", "clip", "state", "tex", "draw",
+        "gpuwait", "present", "readback" };
+    if (!rt.prof_detail || !gs_prof_clock)
+        return;
+    double d[GS_CAT_N], idle = 0.0;
+    for (int k = 0; k < GS_CAT_N; k++)
+        d[k] = (double)(b->cat[k] - a->cat[k]);
+    if (rt.gs_stage_thread) {
+        /* the GS thread sleeps in OTHER */
+        idle = (double)(b->gss_idle - a->gss_idle);
+        d[GS_CAT_OTHER] -= idle;
+        if (d[GS_CAT_OTHER] < 0.0)
+            d[GS_CAT_OTHER] = 0.0;
+    }
+    printf("  gst %s:", what);
+    for (int k = 1; k < GS_CAT_N; k++)
+        printf(" %s %.1f", name[k], d[k] * 100 / wall);
+    if (rt.gs_stage_thread)
+        printf(" other %.1f idle %.1f", d[GS_CAT_OTHER] * 100 / wall, idle * 100 / wall);
+    printf(" (%%; %llu switches)\n", (unsigned long long)(b->cat_sw - a->cat_sw));
 }
 
 /* the split of a stretch of wall time a..b, to the log and (row) bottom */
@@ -708,6 +723,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                    (unsigned)(b->draws - a->draws));
             report_gpu(a, b, what, wall);
             report_pica(a, b, what, wall);
+            report_gst(a, b, what, wall);
             report_tex(a, b, what, wall);
             report_io(a, b, what, wall);
             fflush(stdout);
@@ -738,6 +754,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                (unsigned)(b->draws - a->draws));
         report_gpu(a, b, what, wall);
         report_pica(a, b, what, wall);
+        report_gst(a, b, what, wall);
         report_tex(a, b, what, wall);
         report_io(a, b, what, wall);
         fflush(stdout);
@@ -764,6 +781,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                (double)(b->gpu_wait - a->gpu_wait) * 100 / wall);
     report_gpu(a, b, what, wall);
     report_pica(a, b, what, wall);
+    report_gst(a, b, what, wall);
     report_tex(a, b, what, wall);
     report_io(a, b, what, wall);
     fflush(stdout);
@@ -998,12 +1016,9 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * to N; default 256 with res=native, 0 = no limit with res=full);
      * "vunative=0" runs the hot VU1 modules as recompiled instead of the
      * hand-written C (docs/ygo/vu-microcode.md, "Native modules"),
-     * "vunative_from=V" switches them on at vsync V; "ring=0" turns off
-     * the last-16-pictures ring a bottom-screen tap writes out,
-     * "bigtri=P" logs triangles over P% of their scissor (default 10, 0
-     * off; docs/ygo/3ds.md, "Tap dump") */
+     * "vunative_from=V" switches them on at vsync V; */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
-    int res_full = 0, texmax = -1, ring = 1, bigtri = 10;
+    int res_full = 0, texmax = -1;
     FILE *cf = fopen(CONFIG_FILE, "r");
     int have_cfg = cf != NULL;
     if (cf) {
@@ -1029,10 +1044,6 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 res_full = 0;
             else if (!strncmp(line, "texmax=", 7))
                 texmax = atoi(line + 7);
-            else if (!strncmp(line, "ring=", 5))
-                ring = atoi(line + 5) != 0;
-            else if (!strncmp(line, "bigtri=", 7))
-                bigtri = atoi(line + 7);
             else if (!strncmp(line, "vunative=", 9))
                 vu_native_mode = atoi(line + 9) ? 1 : 0;
             else if (!strncmp(line, "vunative_from=", 14))
@@ -1083,12 +1094,12 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     hidScanInput();
     if (hidKeysHeld() & KEY_R)
         want_hw = 0;
-    gs_pica_set_diag(ring, bigtri);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
-    if (s_hw && want_pica_prof) {
+    if (s_hw && want_pica_prof)
         gs_pica_set_prof(1);
+    /* the GS stage by part ("gst" line): a tick read at each switch */
+    if (cfg.prof_detail)
         gs_set_prof_clock(clock_ticks);
-    }
     /* the texture path's parts ("tex" line): a few clock reads per
      * texture lookup, cheap enough for prof=1 */
     if (s_hw && cfg.prof_detail)

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include "gs_hw_pica.h"
+#include "gs.h"
 
 typedef uint32_t u32;
 
@@ -82,7 +83,7 @@ void gs_pica_tex_size(int w, int h, int cap, int *pw, int *ph)
     *ph = h / by < 8 ? 8 : h / by;
 }
 
-int gs_pica_tex_fill(const uint32_t *rgba, int w, int h, int cap, uint32_t *d)
+static int tex_fill_(const uint32_t *rgba, int w, int h, int cap, uint32_t *d)
 {
     int bx, by, dw, dh, pw, ph, fx, fy, x, y;
     static uint32_t *small;             /* the box-filtered picture */
@@ -185,7 +186,7 @@ static void lerp_v(GSHwOutVertex *o, const GSHwOutVertex *a, const GSHwOutVertex
     o->f = lerp8(a->f, b->f, t);
 }
 
-int gs_pica_clip(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *idx, int ni,
+static int clip_(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *idx, int ni,
                  int max_i, uint16_t *tmp, GSPicaClipStats *st)
 {
     int i, no, first = -1;
@@ -270,4 +271,22 @@ int gs_pica_clip(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *
             for (k = 0; k < 3; k++) idx[no++] = tmp[i + k];
     }
     return no;
+}
+
+/* timed as TEX and CLIP (gs_cat_enter: nothing without a clock) */
+int gs_pica_tex_fill(const uint32_t *rgba, int w, int h, int cap, uint32_t *d)
+{
+    int pc = gs_cat_enter(GS_CAT_TEX);
+    int r = tex_fill_(rgba, w, h, cap, d);
+    gs_cat_leave(pc);
+    return r;
+}
+
+int gs_pica_clip(GSHwOutVertex *v, uint32_t base, int *nv, int max_v, uint16_t *idx, int ni,
+                 int max_i, uint16_t *tmp, GSPicaClipStats *st)
+{
+    int pc = gs_cat_enter(GS_CAT_CLIP);
+    int r = clip_(v, base, nv, max_v, idx, ni, max_i, tmp, st);
+    gs_cat_leave(pc);
+    return r;
 }

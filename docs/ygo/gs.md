@@ -341,7 +341,7 @@ runner never installs a back end (its output is unchanged).
   target (`--scan`). The 3DS log counts them on the `gpu time` line
   (`clipped N (dropped N, no room N)`). **The clipping did not remove
   the white triangle** (hardware run 7, below).
-* **The white triangle (found: the present, see below)**. Run 7 (CIA with the clipping): the same
+* **The white triangle (fixed: the present, see below; confirmed on hardware)**. Run 7 (CIA with the clipping): the same
   white triangle twice in the Area 1 camera pan (the island zoom after
   Area 1 is chosen in Select Area, just before the Select Stage
   backdrop) -- on the darkened scene, one edge a horizontal line across
@@ -379,11 +379,10 @@ runner never installs a back end (its output is unchanged).
   So `gs_hw.c` and `gs_pica.c` hand the GPU a well-formed island in
   small triangles; the triangle is made on the GPU side (or by a path
   the PC route does not take). Not explained yet. For the next hardware
-  run, the 3DS keeps the last 16 presented pictures and logs every
+  run, the 3DS kept the last 16 presented pictures and logged every
   triangle over 10% of its scissor with its state and GS registers; a
-  tap on the bottom screen writes both out (`3ds.md`, "Tap dump"). If
-  the triangle shows in the pictures and no big triangle is logged for
-  those GPU frames, the CPU did not submit it.
+  tap on the bottom screen wrote both out (the "tap dump", since
+  removed with the fix confirmed).
   **Run 8 caught it** (tap dump, `hwlogs/run8`, Area 1 duel arena,
   board view, vsyncs 8312-8342): pictures f10, f12 and f14 -- every
   other game frame -- are the whole picture at 0.48-0.49 of its
@@ -426,10 +425,13 @@ runner never installs a back end (its output is unchanged).
   (and the upload's) are drawn without indices (`C3D_DrawArrays`), out
   of reach of index fetch and post-vertex cache. Neither changes what is
   drawn on the PC (frames and `gshw_replay` hashes unchanged; the present
-  is the back end's). Not yet confirmed on hardware: run 9 should show
-  no half-dark frames, and the new frame records (`3ds.md`, "Tap dump")
-  list each frame's circuits, so a tap on a glitch says whether the
-  present had both.
+  is the back end's). **Confirmed on hardware** (run 9: no half-dark
+  frames, no triangle). The diagnostics that found it -- the 3DS's ring
+  of the last 16 presented pictures written to the SD card on a tap,
+  and the per-frame records of draws, circuits and big triangles
+  (`ring=`, `bigtri=`) -- are removed (3 MB of linear memory and a
+  per-frame cost); the PC tools (`gshw_replay --render`, `--big`,
+  `--present-info`, `--check-batch`) stay.
 * **Textures**: `gs_tc_get` (the raw cache, page generations) -> the
   palette or TEXA -> RGBA8 tiled into linear memory, cached per (TBP,
   TBW, PSM, size, a hash of the palette or TEXA); 24 MB budget on the

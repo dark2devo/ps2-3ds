@@ -231,6 +231,7 @@ static void m_draw(const GSHwState *s, const GSHwVertex *v, int n)
     PV o[64];
     uint16_t ix[64];
     int i;
+    int pc = gs_cat_enter(GS_CAT_VERTEX);   /* as gs_pica.c's draw() */
     m_state(s);
     ndraws++;
     draw_calls[n / 3 < 7 ? n / 3 : 7]++;
@@ -238,7 +239,9 @@ static void m_draw(const GSHwState *s, const GSHwVertex *v, int n)
         m_vert(s, &v[i], &o[i]);
         ix[i] = (uint16_t)i;
     }
+    gs_cat_enter(GS_CAT_OTHER);   /* the mock's hashing */
     out_tris(s, o, 0, n, 64, ix, n, 64);
+    gs_cat_leave(pc);
 }
 static int pica_cap = -1;
 static uint32_t *pica_buf;
@@ -261,10 +264,12 @@ static void *m_tex(const uint32_t *rgba, int w, int h_)
         w = pw;
         h_ = ph;
     }
+    int pc = gs_cat_enter(GS_CAT_OTHER);   /* the mock's hashing */
     if (!tex_content) {
         hash(rgba, (size_t)w * (size_t)h_ * 4);
         t = handle();
         if (render_dir) ps_tex_new(t, src, sw, sh);
+        gs_cat_leave(pc);
         return t;
     }
     t = handle();
@@ -275,6 +280,7 @@ static void *m_tex(const uint32_t *rgba, int w, int h_)
         if (!tex_sum) exit(1);
     }
     tex_sum[handles] = sum64(rgba, (size_t)w * (size_t)h_) ^ (uint64_t)w << 48 ^ (uint64_t)h_ << 32;
+    gs_cat_leave(pc);
     return t;
 }
 static void m_free(void *t)
@@ -342,6 +348,7 @@ static GSHwOutVertex *m_batch(const GSHwState *s, int nv, int ni, uint16_t **idx
 static void m_batch_done(int nv, int ni)
 {
     if (!ni) return;
+    int pc = gs_cat_enter(GS_CAT_OTHER);   /* the mock (clipping: CLIP) */
     m_state(bs);
     ndraws++;
     batch_calls++;
@@ -359,6 +366,7 @@ static void m_batch_done(int nv, int ni)
         }
     }
     out_tris(bs, (PV *)bv, 7, nv, 65536 - 7, bi, ni, 3 * 65536);
+    gs_cat_leave(pc);
 }
 
 static GSHwBackend mock = { m_target, m_depth, m_draw, m_tex, m_free, m_down, m_up, m_present,
@@ -389,12 +397,18 @@ static void reset_counts(void)
     from_qw = gs_get_stats()->qwords;
     from_trx = gs_get_stats()->transfers_bytes;
     from_st = *gs_hw_stats();
+    if (gs_prof_clock) {   /* --cats: from here on */
+        gs_cat_switch(GS_CAT_OTHER);
+        memset(gs_cat_ticks, 0, sizeof gs_cat_ticks);
+        gs_cat_switches = 0;
+    }
     ntris = nstates = ndraws = 0;
     memset(br, 0, sizeof br);
     memset(draw_calls, 0, sizeof draw_calls);
     gpu_draws = batch_calls = batch_tris1 = 0;
 }
 
+static int want_cats;   /* --cats: the time by part (gs_cat_*, gs.h) */
 static int replay(int fields)
 {
     size_t i;
@@ -402,6 +416,11 @@ static int replay(int fields)
     gs_init();
     gs_hw_set_backend(&mock);   /* drops the last replay's textures */
     gs_hw_set_clock(clock_ns);
+    if (want_cats) {
+        memset(gs_cat_ticks, 0, sizeof gs_cat_ticks);
+        gs_cat_switches = 0;
+        gs_set_prof_clock(clock_ns);
+    }
     h = 1469598103934665603ull;
     handles = 0;
     have_s = 0;
@@ -527,6 +546,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--check-batch")) check_batch = 1;
         else if (!strcmp(argv[i], "--present-info")) present_info = 1;
         else if (!strcmp(argv[i], "--big") && i + 1 < argc) ps_big_frac = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--cats")) want_cats = 1;
         else if (!strcmp(argv[i], "--no-batch")) mock.batch = NULL, mock.batch_done = NULL;
         else if (!in) in = argv[i];
         else in = NULL, i = argc;
@@ -619,6 +639,19 @@ int main(int argc, char **argv)
                (unsigned long long)(s->tex_hits ), (unsigned long long)(s->tex_misses ),
                (unsigned long long)(s->tex_evictions ),
                (unsigned long long)(s->tex_bytes >> 20));
+        if (want_cats) {
+            static const char *const nm[GS_CAT_N] = { "other/mock", "gif", "upload",
+                "vertex", "clip", "state", "tex", "draw", "gpuwait", "present", "readback" };
+            int k;
+            gs_cat_switch(GS_CAT_OTHER);   /* closes the open part */
+            double nf = from_field >= 0 && f > from_field ? f - from_field : f;
+            printf("parts (last replay, from field %d, ms a field; %.0f switches a field):",
+                   from_field >= 0 ? from_field : 0, nf ? (double)gs_cat_switches / nf : 0.0);
+            for (k = 0; k < GS_CAT_N; k++)
+                if (gs_cat_ticks[k])
+                    printf(" %s %.4f", nm[k], nf ? gs_cat_ticks[k] * 1e-6 / nf : 0.0);
+            printf("\n");
+        }
         if (do_clip)
             printf("clip (last replay): %u triangles clipped (%u added), %u dropped, %u left "
                    "unclipped (no room)\n", clip_st.clipped, clip_st.added_tris, clip_st.dropped,

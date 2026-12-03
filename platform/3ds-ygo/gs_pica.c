@@ -140,112 +140,15 @@ static void free_deferred(void)
 
 static void write_shot(void);
 
-/* ---- the last RING_N pictures (diagnostic) ----
- * After each present, once the GPU is done (the next frame_begin), the
- * top screen's target is copied by the GPU's display transfer into a ring
- * slot in linear memory (RGB565, the screen's 240x400 layout: 188 KB);
- * gs_pica_mark writes the ring out as PPM files, so a tap on the bottom
- * screen right after something odd keeps the frames that showed it. */
-#define RING_N 16
-#define RING_PX (240 * 400)
-#define RING_TRANSFER_FLAGS                                                       \
-    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
-     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |                               \
-     GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
-static int s_ring_on = 1;
-static u16 *s_ring;                    /* RING_N slots */
-static u32 s_ring_vs[RING_N];
-static u64 s_ring_fr[RING_N];
-static int s_ring_next, s_ring_count, s_ring_pending;
-static u32 s_ring_pend_vs;
-static u64 s_ring_pend_fr;
-
-/* What each present's frame did, kept beside its picture (s_rec[k] goes
- * with ring slot k) and written to the log by a tap: the targets drawn to
- * (draw calls, triangles), uploads and downloads, the circuits composed
- * and the display registers, the triangles over 40% of their scissor
- * ("full-screen"), and the REC_BIG largest triangles over s_big_frac of
- * their scissor with their state, vertices and GS registers. A frame is
- * everything from one present to the next (several citro3d frames when
- * one was split). */
-#define REC_TG 6
-#define REC_BIG 8
-typedef struct BigRec {
-    float area;                        /* x2, target pixels */
-    float pct;
-    u32 order;                         /* the triangle's place in the frame */
-    u8 clipped;
-    GSHwState s;
-    GSHwRegs r;
-    PV v[3];
-} BigRec;
-typedef struct FrameRec {
-    u64 fr0, fr1;                      /* citro3d frames (s_frames) */
-    u32 vsync;                         /* the vsync the present showed */
-    u32 big_n, full_n, uploads, downloads, splits;
-    int ntg;
-    struct { u32 fbp; u32 draws, tris; } tg[REC_TG];
-    u32 other_draws;                   /* targets past REC_TG */
-    int ncirc;
-    struct { u32 fbp; int alpha; float x, y, w, h, dx, dy, dw, dh; } circ[2];
-    u32 bg;
-    GSHwDisplayRegs d;
-    int nbig;
-    BigRec big[REC_BIG];
-} FrameRec;
-static FrameRec s_rec_cur, s_rec_pend, s_rec[RING_N];
-static u32 s_rec_order;
-static float s_big_frac = 0.10f;
-static u64 s_big_seen;                 /* big triangles since the last mark */
-
-static void rec_draw(const PTarget *t, int tris)
-{
-    FrameRec *r = &s_rec_cur;
-    u32 fbp = t ? t->fbp : 0xffffffffu;   /* none: the top screen */
-    int i;
-    for (i = 0; i < r->ntg && r->tg[i].fbp != fbp; i++)
-        ;
-    if (i == r->ntg) {
-        if (i == REC_TG) {
-            r->other_draws++;
-            return;
-        }
-        r->ntg++;
-        r->tg[i].fbp = fbp;
-        r->tg[i].draws = r->tg[i].tris = 0;
-    }
-    r->tg[i].draws++;
-    r->tg[i].tris += (u32)tris;
-}
-
-/* the picture of the last present into the ring; the GPU is idle or
- * finishing that frame (outside a citro3d frame) */
-static void ring_capture(void)
-{
-    s_ring_pending = 0;
-    if (!s_ring)
-        return;
-    int k = s_ring_next;
-    C3D_SyncDisplayTransfer((u32 *)s_top->frameBuf.colorBuf, GX_BUFFER_DIM(240, 400),
-                            (u32 *)(s_ring + (size_t)k * RING_PX), GX_BUFFER_DIM(240, 400),
-                            RING_TRANSFER_FLAGS);
-    s_ring_vs[k] = s_ring_pend_vs;
-    s_ring_fr[k] = s_ring_pend_fr;
-    s_rec[k] = s_rec_pend;
-    s_ring_next = (k + 1) % RING_N;
-    if (s_ring_count < RING_N)
-        s_ring_count++;
-}
-
 static void frame_begin(void)
 {
     if (s_in_frame)
         return;
+    int pc = gs_cat_enter(GS_CAT_GPUWAIT);
     u64 t0 = svcGetSystemTick();
-    if (s_ring_pending)
-        ring_capture();
     C3D_FrameBegin(0);
     s_wait_ticks += svcGetSystemTick() - t0;
+    gs_cat_enter(GS_CAT_DRAW);
     s_in_frame = 1;
     s_used = s_iused = s_ifirst = 0;
     s_cur_ok = s_app_ok = 0;
@@ -262,16 +165,18 @@ static void frame_begin(void)
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthMap(true, -1.0f, 0.0f);
     C3D_TexBind(1, &s_fogramp);
+    gs_cat_leave(pc);
 }
 
 static void flush(void)
 {
     if (s_iused > s_ifirst) {
+        int pc = gs_cat_enter(GS_CAT_DRAW);
         C3D_DrawElements(GPU_TRIANGLES, s_iused - s_ifirst, C3D_UNSIGNED_SHORT, s_idx + s_ifirst);
         s_draws++;
-        rec_draw(s_cur_t, (s_iused - s_ifirst) / 3);
         /* the next batch's indices 16-byte aligned */
         s_iused = s_ifirst = (s_iused + 7) & ~7;
+        gs_cat_leave(pc);
     }
 }
 
@@ -280,6 +185,7 @@ static void frame_end(void)
     if (!s_in_frame)
         return;
     flush();
+    int pc = gs_cat_enter(GS_CAT_DRAW);
     C3D_FrameEnd(0);
     s_in_frame = 0;
     s_frames++;
@@ -293,6 +199,7 @@ static void frame_end(void)
         if (us > s_gpu_draw_max_us)
             s_gpu_draw_max_us = us;
     }
+    gs_cat_leave(pc);
 }
 
 /* room for nv more vertices and ni indices, and for the next batch's
@@ -323,7 +230,6 @@ static void need(int nv, int ni)
      * state is set again from scratch (frame_begin clears what apply()
      * remembers, and the callers apply after need) */
     s_splits++;
-    s_rec_cur.splits++;
     if (s_split_log < 16) {
         s_split_log++;
         printf("gspica: frame split (%s full: %d vertices, %d indices, "
@@ -341,9 +247,10 @@ static void need(int nv, int ni)
 static void draw_arrays(int n)
 {
     flush();
+    int pc = gs_cat_enter(GS_CAT_DRAW);
     C3D_DrawArrays(GPU_TRIANGLES, s_used, n);
+    gs_cat_leave(pc);
     s_draws++;
-    rec_draw(s_cur_t, n / 3);
     s_used += n;
 }
 
@@ -665,99 +572,16 @@ static PV *be_batch(const GSHwState *s, int nv, int ni, uint16_t **idx, uint32_t
 static u16 s_clip_tmp[CLIP_TMP];
 static GSPicaClipStats s_clip;
 
-/* ---- big triangles (diagnostic) ----
- * Every triangle that goes to the GPU (after clipping) whose area is over
- * s_big_frac of its scissor rectangle, or not finite, is counted in the
- * frame's record (FrameRec), and the REC_BIG largest of each frame are
- * kept with their state, vertices and GS registers; a bottom-screen tap
- * writes the records of the ring's 16 frames (gs_pica_mark). Hardware
- * showed a large white triangle that the PC replay of the same stream
- * does not contain (docs/ygo/gs.md, "The white triangle"): this says
- * whether the CPU handed it to the GPU. */
-static u32 s_pres_vsync;               /* the vsync of the last present */
-
-static void big_rec(const PV *const p[3], float a2, float pct, int clipped)
-{
-    FrameRec *r = &s_rec_cur;
-    BigRec *b;
-    if (r->nbig < REC_BIG) {
-        b = &r->big[r->nbig++];
-    } else {
-        /* full: the new one replaces the smallest, if it is larger */
-        b = &r->big[0];
-        for (int k = 1; k < REC_BIG; k++)
-            if (r->big[k].area < b->area)
-                b = &r->big[k];
-        if (!(a2 > b->area) && a2 == a2)
-            return;
-    }
-    b->area = a2 == a2 ? a2 : 1e30f;   /* a NaN is kept */
-    b->pct = pct;
-    b->order = s_rec_order;
-    b->clipped = (u8)clipped;
-    b->s = s_cur;
-    gs_hw_regs(&b->r);
-    for (int k = 0; k < 3; k++)
-        b->v[k] = *p[k];
-}
-
-/* the triangles ix[0..ni) about to be drawn with s_cur; indices from
- * first_new on are vertices the clipper made */
-static void big_scan(const u16 *ix, int ni, int first_new)
-{
-    const GSHwState *s = &s_cur;
-    const PTarget *t = s->target;
-    float hw = 0.5f * s_rt_w, hh = 0.5f * s_rt_h;
-    float sc = (float)(s->sc_x1 - s->sc_x0 + 1) * t->sx * (float)(s->sc_y1 - s->sc_y0 + 1) * t->sy;
-    float lim = 2.0f * s_big_frac * sc;   /* against twice the area */
-    float full = 2.0f * 0.40f * sc;
-    /* a first test without divisions: the screen area is hw*hh*|D|/|W|
-     * with D the determinant of the rows (x, y, w) and W = w0*w1*w2; a
-     * triangle clearly under the limit (1 % margin for the rounding) is
-     * skipped, the rest are measured as before. NaNs and W = 0 go on. */
-    float lim_d = lim * (1.0f / 1.01f) / (hw * hh);
-    for (int i = 0; i + 2 < ni; i += 3, s_rec_order++) {
-        const PV *p[3] = { &s_vbase[ix[i]], &s_vbase[ix[i + 1]], &s_vbase[ix[i + 2]] };
-        float D = p[0]->x * (p[1]->y * p[2]->w - p[2]->y * p[1]->w) -
-                  p[0]->y * (p[1]->x * p[2]->w - p[2]->x * p[1]->w) +
-                  p[0]->w * (p[1]->x * p[2]->y - p[2]->x * p[1]->y);
-        float W = p[0]->w * p[1]->w * p[2]->w;
-        if (W != 0.0f && fabsf(D) <= lim_d * fabsf(W))
-            continue;
-        float X[3], Y[3];
-        for (int k = 0; k < 3; k++) {
-            float iw = 1.0f / p[k]->w;
-            X[k] = (p[k]->x * iw + 1.0f) * hw;
-            Y[k] = (p[k]->y * iw + 1.0f) * hh;
-        }
-        float a2 = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
-        if (a2 < 0.0f)
-            a2 = -a2;
-        if (a2 <= lim)   /* (a NaN is recorded) */
-            continue;
-        s_big_seen++;
-        s_rec_cur.big_n++;
-        if (a2 > full)
-            s_rec_cur.full_n++;
-        big_rec(p, a2, 50.0f * a2 / sc,
-                ix[i] >= first_new || ix[i + 1] >= first_new || ix[i + 2] >= first_new);
-    }
-}
-
-/* the ni indices at s_iused (vertices up to s_used written): clipped,
- * then counted */
+/* the ni indices at s_iused (vertices up to s_used written), clipped */
 static void clip_commit(int ni)
 {
     u16 *ix = s_idx + s_iused;
-    int first_new = s_used;
     if (ni <= CLIP_TMP) {
         int used = s_used;
         ni = gs_pica_clip(s_vbase, 0, &used, MAX_V, ix, ni, MAX_I - 8 - s_iused, s_clip_tmp,
                           &s_clip);
         s_used = used;
     }
-    if (s_big_frac > 0.0f)
-        big_scan(ix, ni, first_new);
     s_iused += ni;
 }
 
@@ -863,7 +687,6 @@ static int be_download(void *p, int x, int y, int w, int h, uint32_t *rgba)
     PTarget *t = p;
     frame_end();
     frame_begin();
-    s_rec_cur.downloads++;
     const u32 *src = t->tex.data;
     for (int j = 0; j < h; j++) {
         int ty = (int)((y + j) * t->sy);
@@ -921,7 +744,6 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
         return;
     for (int j = 0; j < h; j++)
         memcpy(buf + (size_t)j * pw, rgba + (size_t)j * w, (size_t)w * 4);
-    s_rec_cur.uploads++;
     PTex *x2 = tex_create(buf, pw, ph, 0);   /* exact: target contents */
     free(buf);
     if (!x2)
@@ -1016,236 +838,9 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
         o[3] = q[1]; o[4] = q[3]; o[5] = q[2];
         draw_arrays(6);
     }
-    FrameRec *r = &s_rec_cur;
-    r->fr1 = s_frames;   /* this citro3d frame (frame_end counts it) */
-    r->vsync = s_pres_vsync;
-    r->ncirc = n < 2 ? n : 2;
-    for (int i = 0; i < r->ncirc; i++) {
-        const PTarget *t = c[i].target;
-        r->circ[i].fbp = t->fbp;
-        r->circ[i].alpha = c[i].alpha;
-        r->circ[i].x = c[i].x; r->circ[i].y = c[i].y;
-        r->circ[i].w = c[i].w; r->circ[i].h = c[i].h;
-        r->circ[i].dx = c[i].dx; r->circ[i].dy = c[i].dy;
-        r->circ[i].dw = c[i].dw; r->circ[i].dh = c[i].dh;
-    }
-    r->bg = bg;
-    gs_hw_display_regs(&r->d);
     frame_end();
     if (s_shot_pending == 1)
         s_shot_pending = 2;   /* written once the GPU is done (frame_begin) */
-    if (s_ring) {
-        s_ring_pending = 1;   /* copied once the GPU is done (frame_begin) */
-        s_ring_pend_vs = s_pres_vsync;
-        s_ring_pend_fr = r->fr1;
-        s_rec_pend = *r;
-    }
-    memset(r, 0, sizeof *r);
-    r->fr0 = s_frames;
-    s_rec_order = 0;
-}
-
-/* ---- the bottom-screen tap: the ring to the SD card, the big-triangle
- * log re-armed ---- */
-
-void gs_pica_set_vsync(uint32_t vsync)
-{
-    s_pres_vsync = vsync;
-}
-
-void gs_pica_set_diag(int ring, int bigtri_pct)
-{
-    s_ring_on = ring;
-    s_big_frac = bigtri_pct > 0 ? bigtri_pct / 100.0f : 0.0f;
-}
-
-/* The tap's pictures go to the SD card from a thread of their own: one
- * file, sdmc:/ygocmc_mark<N>.ppm, the 16 pictures stacked (320 x 240*16,
- * oldest on top), written with a few large writes. On the user's console
- * every SD write request costs ~60-110 ms whatever its size, and the
- * first version wrote 16 files through stdio's buffer, a request per
- * ~1 KB: ~3 600 requests, 222 s with the game stopped (hwlogs/run8). */
-#define MARK_CHUNK (1024 * 1024)
-static Thread s_mark_thread;
-static volatile int s_mark_busy;
-static u8 *s_mark_buf;
-static int s_mark_linear;              /* s_mark_buf from linearAlloc */
-static size_t s_mark_len;
-static char s_mark_path[48];
-
-static void mark_writer(void *arg)
-{
-    (void)arg;
-    u64 t0 = svcGetSystemTick();
-    FILE *f = fopen(s_mark_path, "wb");
-    size_t done = 0;
-    unsigned writes = 0;
-    if (f) {
-        setvbuf(f, NULL, _IONBF, 0);   /* each fwrite one FS write */
-        while (done < s_mark_len) {
-            size_t n = s_mark_len - done < MARK_CHUNK ? s_mark_len - done : MARK_CHUNK;
-            if (fwrite(s_mark_buf + done, 1, n, f) != n)
-                break;
-            done += n;
-            writes++;
-        }
-        fclose(f);
-    }
-    printf("gspica: %s: %s, %lu KB in %u writes, %.0f ms (in the background)\n", s_mark_path,
-           f && done == s_mark_len ? "written" : "write FAILED", (unsigned long)(done >> 10),
-           writes, (double)(svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000.0));
-    if (s_mark_linear)
-        linearFree(s_mark_buf);
-    else
-        free(s_mark_buf);
-    s_mark_buf = NULL;
-    __atomic_store_n(&s_mark_busy, 0, __ATOMIC_RELEASE);
-}
-
-static void rec_print_big(unsigned mark, int pic, const BigRec *b)
-{
-    const GSHwState *s = &b->s;
-    const GSHwRegs *r = &b->r;
-    const PTarget *t = s->target;
-    printf("gspica: mark %u f%02d: big #%lu %.0f%%%s FBP %#lx PRIM %03llx attr %03llx ctxt %d; "
-           "tme %d tfx %d tcc %d tex %ux%u linear %d clamp %d%d; blend %d op %d %d/%d fix %02x "
-           "src_scale %d; atest %d/%02x z %s %d/%d; fog %d %06lx; mask %x; sc %d,%d-%d,%d; "
-           "approx %lx\n",
-           mark, pic, (unsigned long)b->order, b->pct, b->clipped ? " (clipped)" : "",
-           (unsigned long)(t ? t->fbp : 0), (unsigned long long)(r->prim & 0x7ff),
-           (unsigned long long)(r->attr & 0x7ff), r->ctxt, s->tme, s->tfx, s->tcc,
-           (unsigned)s->tex_w, (unsigned)s->tex_h, s->linear, s->clamp_s, s->clamp_t, s->blend,
-           s->bop, s->bsrc, s->bdst, s->bfix, s->src_scale, s->atest, s->aref,
-           s->depth ? "on" : "off", s->ztest, s->zwrite, s->fog, (unsigned long)s->fogcol,
-           s->color_mask, s->sc_x0, s->sc_y0, s->sc_x1, s->sc_y1, (unsigned long)s->approx);
-    for (int k = 0; k < 3; k++) {
-        const PV *p = &b->v[k];
-        printf("    v%d px %.1f %.1f, x %g y %g z %g w %g, rgba %02x%02x%02x%02x f %02x, st %g %g\n",
-               k, (p->x / p->w + 1.0f) * 0.5f * s_rt_w, (p->y / p->w + 1.0f) * 0.5f * s_rt_h,
-               p->x, p->y, p->z, p->w, p->r, p->g, p->b, p->a, p->f, p->s, p->t);
-    }
-    printf("    TEX0 %016llx CLAMP %016llx TEX1 %016llx TEST %016llx ALPHA %016llx FRAME %016llx "
-           "ZBUF %016llx XYOFFSET %016llx SCISSOR %016llx FOGCOL %06llx TEXA %016llx\n",
-           (unsigned long long)r->tex0, (unsigned long long)r->clamp,
-           (unsigned long long)r->tex1, (unsigned long long)r->test,
-           (unsigned long long)r->alpha, (unsigned long long)r->frame,
-           (unsigned long long)r->zbuf, (unsigned long long)r->xyoffset,
-           (unsigned long long)r->scissor, (unsigned long long)r->fogcol,
-           (unsigned long long)r->texa);
-}
-
-static void rec_print(unsigned mark, int pic, const FrameRec *r)
-{
-    char tg[REC_TG * 48 + 32], *o = tg;
-    tg[0] = 0;
-    for (int i = 0; i < r->ntg; i++) {
-        if (r->tg[i].fbp == 0xffffffffu)
-            o += sprintf(o, "%sscreen", i ? ", " : "");
-        else
-            o += sprintf(o, "%s%#lx", i ? ", " : "", (unsigned long)r->tg[i].fbp);
-        o += sprintf(o, " %lu/%lu", (unsigned long)r->tg[i].draws, (unsigned long)r->tg[i].tris);
-    }
-    if (r->other_draws)
-        sprintf(o, ", others %lu draws", (unsigned long)r->other_draws);
-    printf("gspica: mark %u f%02d: vsync %lu, GPU frames %llu-%llu (splits %lu); draws/triangles by "
-           "target FBP: %s; uploads %lu downloads %lu; big %lu, full-screen %lu\n",
-           mark, pic, (unsigned long)r->vsync, (unsigned long long)r->fr0,
-           (unsigned long long)r->fr1, (unsigned long)r->splits, tg, (unsigned long)r->uploads,
-           (unsigned long)r->downloads, (unsigned long)r->big_n, (unsigned long)r->full_n);
-    printf("gspica: mark %u f%02d: present %d circuit(s), bg %06lx; PMODE %llx SMODE2 %llx "
-           "DISPFB1 %llx DISPLAY1 %llx DISPFB2 %llx DISPLAY2 %llx\n",
-           mark, pic, r->ncirc, (unsigned long)r->bg, (unsigned long long)r->d.pmode,
-           (unsigned long long)r->d.smode2, (unsigned long long)r->d.dispfb[0],
-           (unsigned long long)r->d.display[0], (unsigned long long)r->d.dispfb[1],
-           (unsigned long long)r->d.display[1]);
-    for (int i = 0; i < r->ncirc; i++)
-        printf("    circuit %d: FBP %#lx alpha %d, src %.0f,%.0f %.0fx%.0f -> %.3f,%.3f %.3fx%.3f\n",
-               i, (unsigned long)r->circ[i].fbp, r->circ[i].alpha, r->circ[i].x, r->circ[i].y,
-               r->circ[i].w, r->circ[i].h, r->circ[i].dx, r->circ[i].dy, r->circ[i].dw,
-               r->circ[i].dh);
-    /* in drawing order */
-    int idx[REC_BIG], n = r->nbig;
-    for (int i = 0; i < n; i++)
-        idx[i] = i;
-    for (int i = 1; i < n; i++)
-        for (int j = i; j > 0 && r->big[idx[j]].order < r->big[idx[j - 1]].order; j--) {
-            int x = idx[j];
-            idx[j] = idx[j - 1];
-            idx[j - 1] = x;
-        }
-    for (int i = 0; i < n; i++)
-        rec_print_big(mark, pic, &r->big[idx[i]]);
-}
-
-void gs_pica_mark(unsigned mark)
-{
-    if (s_ring_pending && !s_in_frame)
-        ring_capture();   /* the last present's picture too */
-    printf("gspica: mark %u: %llu big triangles since the last mark; %d pictures and their "
-           "frames' records\n", mark, (unsigned long long)s_big_seen, s_ring ? s_ring_count : 0);
-    s_big_seen = 0;
-    if (!s_ring || !s_ring_count)
-        return;
-    if (__atomic_load_n(&s_mark_busy, __ATOMIC_ACQUIRE)) {
-        printf("gspica: mark %u: the last mark's file is still being written; not written\n",
-               mark);
-        return;
-    }
-    if (s_mark_thread) {
-        threadJoin(s_mark_thread, U64_MAX);
-        threadFree(s_mark_thread);
-        s_mark_thread = NULL;
-    }
-    u64 t0 = svcGetSystemTick();
-    int n = s_ring_count;
-    for (int i = 0; i < n; i++)
-        rec_print(mark, i, &s_rec[(s_ring_next - n + i + RING_N) % RING_N]);
-    char hdr[32];
-    int hl = snprintf(hdr, sizeof hdr, "P6\n320 %d\n255\n", 240 * n);
-    size_t len = (size_t)hl + (size_t)n * 320 * 240 * 3;
-    u8 *buf = malloc(len);
-    s_mark_linear = 0;
-    if (!buf && (buf = linearAlloc(len)) != NULL)
-        s_mark_linear = 1;
-    if (!buf) {
-        printf("gspica: mark %u: no memory for the pictures (%lu KB)\n", mark,
-               (unsigned long)(len >> 10));
-        s_ring_count = 0;
-        return;
-    }
-    memcpy(buf, hdr, (size_t)hl);
-    GSPGPU_InvalidateDataCache(s_ring, RING_N * RING_PX * 2);
-    u8 *o = buf + hl;
-    for (int i = 0; i < n; i++) {
-        const u16 *src = s_ring + (size_t)((s_ring_next - n + i + RING_N) % RING_N) * RING_PX;
-        for (int y = 0; y < 240; y++)
-            for (int x = 0; x < 320; x++, o += 3) {
-                /* screen column 40 + x, top to bottom = 239 - y */
-                u16 v = src[(40 + x) * 240 + 239 - y];
-                u8 r = (u8)(v >> 11), g = (u8)(v >> 5 & 63), b = (u8)(v & 31);
-                o[0] = (u8)(r << 3 | r >> 2);
-                o[1] = (u8)(g << 2 | g >> 4);
-                o[2] = (u8)(b << 3 | b >> 2);
-            }
-    }
-    snprintf(s_mark_path, sizeof s_mark_path, "sdmc:/ygocmc_mark%u.ppm", mark);
-    printf("gspica: mark %u: pictures f00-f%02d (vsync %lu-%lu, 320x240 each, stacked) prepared "
-           "in %.0f ms; writing %s\n",
-           mark, n - 1, (unsigned long)s_ring_vs[(s_ring_next - n + RING_N) % RING_N],
-           (unsigned long)s_ring_vs[(s_ring_next - 1 + RING_N) % RING_N],
-           (double)(svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000.0), s_mark_path);
-    s_ring_count = 0;   /* the next mark writes only newer pictures */
-    s_mark_buf = buf;
-    s_mark_len = len;
-    s_mark_busy = 1;
-    /* on core 0 like the log's writer, just above the caller: it waits on
-     * the SD card, not on the CPU */
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    s_mark_thread = threadCreate(mark_writer, NULL, 16 * 1024, prio > 0x18 ? prio - 1 : prio, 0,
-                                 false);
-    if (!s_mark_thread)
-        mark_writer(NULL);   /* no thread: written here */
 }
 
 /* ---- screenshots: the top screen's target, read out of VRAM ---- */
@@ -1279,42 +874,40 @@ void gs_pica_shot(const char *path)
     s_shot_pending = 1;
 }
 
-static const GSHwBackend s_be = {
-    be_target_create, be_depth_create, be_draw, be_tex_create, be_tex_free,
-    be_download, be_upload, be_present, be_batch, be_batch_done,
-};
 
-/* prof=1: the back end's time by callback (GSPicaStats.cb_ticks/cb_calls);
- * the rest of the GS stage's time is the front end (gs/, gs_hw.c) */
+/* prof=2: the back end's time by callback (GSPicaStats.cb_ticks/cb_calls);
+ * with a GS profiling clock (prof>=1) each callback is also timed by part
+ * (gs_cat_enter, gs/gs.h): targets and the batch's state STATE, draw()
+ * VERTEX, textures TEX, readbacks and uploads RB, the present PRESENT */
 static int s_prof;
 static u64 s_cb_ticks[GSPICA_NCB], s_cb_calls[GSPICA_NCB];
-#define PROF_BEGIN(k) u64 t0_ = s_prof ? svcGetSystemTick() : 0
+#define PROF_BEGIN(k, cat) int pc_ = gs_cat_enter(cat); u64 t0_ = s_prof ? svcGetSystemTick() : 0
 #define PROF_END(k) do { if (s_prof) { s_cb_ticks[k] += svcGetSystemTick() - t0_; \
-                                        s_cb_calls[k]++; } } while (0)
+                                        s_cb_calls[k]++; } gs_cat_leave(pc_); } while (0)
 
 static void *pf_target_create(uint32_t fbp, uint32_t fbw, int psm)
-{ PROF_BEGIN(0); void *r = be_target_create(fbp, fbw, psm); PROF_END(0); return r; }
+{ PROF_BEGIN(0, GS_CAT_STATE); void *r = be_target_create(fbp, fbw, psm); PROF_END(0); return r; }
 static void *pf_depth_create(uint32_t zbp, uint32_t fbw, int psm)
-{ PROF_BEGIN(0); void *r = be_depth_create(zbp, fbw, psm); PROF_END(0); return r; }
+{ PROF_BEGIN(0, GS_CAT_STATE); void *r = be_depth_create(zbp, fbw, psm); PROF_END(0); return r; }
 static void pf_draw(const GSHwState *st, const GSHwVertex *v, int n)
-{ PROF_BEGIN(1); be_draw(st, v, n); PROF_END(1); }
+{ PROF_BEGIN(1, GS_CAT_VERTEX); be_draw(st, v, n); PROF_END(1); }
 static void *pf_tex_create(const uint32_t *rgba, int w, int h)
-{ PROF_BEGIN(2); void *r = be_tex_create(rgba, w, h); PROF_END(2); return r; }
+{ PROF_BEGIN(2, GS_CAT_TEX); void *r = be_tex_create(rgba, w, h); PROF_END(2); return r; }
 static void pf_tex_free(void *t)
-{ PROF_BEGIN(2); be_tex_free(t); PROF_END(2); }
+{ PROF_BEGIN(2, GS_CAT_TEX); be_tex_free(t); PROF_END(2); }
 static int pf_download(void *t, int x, int y, int w, int h, uint32_t *rgba)
-{ PROF_BEGIN(3); int r = be_download(t, x, y, w, h, rgba); PROF_END(3); return r; }
+{ PROF_BEGIN(3, GS_CAT_RB); int r = be_download(t, x, y, w, h, rgba); PROF_END(3); return r; }
 static void pf_upload(void *t, int x, int y, int w, int h, const uint32_t *rgba)
-{ PROF_BEGIN(4); be_upload(t, x, y, w, h, rgba); PROF_END(4); }
+{ PROF_BEGIN(4, GS_CAT_RB); be_upload(t, x, y, w, h, rgba); PROF_END(4); }
 static void pf_present(const GSHwCircuit *c, int n, uint32_t bg)
-{ PROF_BEGIN(5); be_present(c, n, bg); PROF_END(5); }
+{ PROF_BEGIN(5, GS_CAT_PRESENT); be_present(c, n, bg); PROF_END(5); }
 static GSHwOutVertex *pf_batch(const GSHwState *st, int nv, int ni, uint16_t **idx,
                                uint32_t *base, GSHwXform *xf)
-{ PROF_BEGIN(6); GSHwOutVertex *r = be_batch(st, nv, ni, idx, base, xf); PROF_END(6); return r; }
+{ PROF_BEGIN(6, GS_CAT_STATE); GSHwOutVertex *r = be_batch(st, nv, ni, idx, base, xf); PROF_END(6); return r; }
 static void pf_batch_done(int nv, int ni)
-{ PROF_BEGIN(7); be_batch_done(nv, ni); PROF_END(7); }
+{ PROF_BEGIN(7, GS_CAT_OTHER); be_batch_done(nv, ni); PROF_END(7); }
 
-static const GSHwBackend s_be_prof = {
+static const GSHwBackend s_be = {
     pf_target_create, pf_depth_create, pf_draw, pf_tex_create, pf_tex_free,
     pf_download, pf_upload, pf_present, pf_batch, pf_batch_done,
 };
@@ -1322,7 +915,6 @@ static const GSHwBackend s_be_prof = {
 void gs_pica_set_prof(int on)
 {
     s_prof = on;
-    gs_hw_set_backend(on ? &s_be_prof : &s_be);
 }
 
 static void hw_log(const char *line)
@@ -1363,13 +955,6 @@ int gs_pica_init(int res_full, int texmax)
         return 0;
     }
     s_idx = (u16 *)((u8 *)s_arena + NSEG * ARENA_BYTES);
-    if (s_ring_on) {
-        s_ring = linearAlloc(RING_N * RING_PX * 2);
-        printf("gspica: picture ring: %s (%d x %d KB; a bottom-screen tap writes it to "
-               "sdmc:/ygocmc_mark*.ppm), big-triangle records over %.0f%% of the scissor\n",
-               s_ring ? "on" : "no linear memory", RING_N, RING_PX * 2 >> 10,
-               s_big_frac * 100.0f);
-    }
     s_vbase = s_arena;
     for (int i = 0; i < NSEG; i++) {
         BufInfo_Init(&s_buf[i]);

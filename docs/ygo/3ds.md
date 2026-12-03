@@ -344,71 +344,36 @@ console only. A `hw:` line at the start names the console and its free
 memory. Tapping the bottom screen writes `MARK n at vsync v`, to tie the
 numbers to what was on screen; the game does not use the touch screen.
 
-### Tap dump (GPU back end)
+With `prof=1` a `gst last s` line splits the time of the thread that runs
+the GS stage (the GS thread with `threads=2`, else the main thread's
+waits) by part, in % of wall time:
 
-A tap also writes the **last 16 presented pictures** to the SD card with
-a **record of what each of those frames did** (`gs_pica_mark`,
-`gs_pica.c`), for glitches that come and go faster than a photo can catch
-them (the white triangle, `gs.md`):
+    gst last s: gif N upload N vertex N clip N state N tex N draw N gpuwait N present N readback N other N idle N (%; N switches)
 
-* After every present, once the GPU has finished that frame, the top
-  screen's target is copied by the GPU's display transfer into a ring of
-  16 slots in linear memory (RGB565, 188 KB each, 3 MB; the GPU copies,
-  the CPU only waits for it at the next frame's start, where it waited
-  for the GPU anyway). Beside each picture the ring keeps its frame's
-  record (below).
-* A tap converts the ring into one PPM, `sdmc:/ygocmc_mark<N>.ppm`:
-  the pictures stacked, 320 x (240 x count), `f00` (oldest) on top, so
-  picture `fNN` is rows `240*NN .. 240*NN+239` -- open it in any image
-  viewer, or cut it with e.g. `python3 -c "from PIL import Image;
-  im=Image.open('ygocmc_mark1.ppm'); [im.crop((0,240*i,320,240*i+240)).save('f%02d.png'%i) for i in range(im.height//240)]"`.
-  The file is written by a thread of its own on core 0 with
-  1 MB writes (4 SD requests for 3.7 MB) while the game goes on; the log
-  says when it is done (`gspica: sdmc:/ygocmc_mark1.ppm: written, 3600
-  KB in 4 writes, N ms (in the background)`). The tap itself costs the
-  conversion, ~20-40 ms. A second tap while the file is still being
-  written writes nothing (and says so). Each tap adds ~3.7 MB: delete
-  the files when done.
+`gif` GIF tag parsing and register writes (and the per-register vertex
+kicks), `upload` IMAGE data swizzled into the GS memory model
+(`gs_trx_write`), `vertex` the batched strip path (`gs_hw_packed_stq`:
+the conversion into the arena) and the back end's `draw()`, `clip`
+`gs_pica_clip`, `state` state builds (`gs_hw.c`) and the back end's
+state apply (citro3d state calls, `be_batch`), `tex` texture lookups,
+decoding, conversion and creation, `draw` citro3d draw calls and frame
+submission, `gpuwait` `C3D_FrameBegin` waiting for the GPU, `present`
+the present, `readback` render-target downloads and uploads, `other` the
+rest of the GS thread's busy time (q2 records, platform calls), `idle`
+its sleep. The parts are exclusive (one tick read at each switch between
+them, at coarse boundaries: a GIF transfer, a strip run, a state build,
+a back-end call; never per vertex); `switches` says how many there were
+(each costs one `svcGetSystemTick`). `prof=2` keeps the per-callback
+`pica` line.
 
-  Why: run 8's tap took 222 s with the game frozen. On that card every
-  SD write request costs ~60-110 ms whatever its size (the `log: SD
-  write ... took` lines), and the first version wrote 16 files a 960-byte
-  row at a time through stdio's buffer: ~3 600 requests. The files are
-  not opened in a flushing mode (libctru's archive device flushes only
-  for `O_SYNC`; the log is opened `"a"`, unbuffered, one request per
-  100 ms drain, already on its own thread): the cost is per request.
-* The **frame records** go to the log right away, one block per picture,
-  labelled `mark N fNN` like the pictures (a frame = everything from one
-  present to the next):
-
-      gspica: mark 1 f10: vsync 8332, GPU frames 4080-4080 (splits 0); draws/triangles by target FBP: 0x1180 19/5210, screen 1/2; uploads 0 downloads 0; big 9, full-screen 2
-      gspica: mark 1 f10: present 1 circuit(s), bg 000000; PMODE ... SMODE2 ... DISPFB1 ... DISPLAY1 ... DISPFB2 ... DISPLAY2 ...
-          circuit 0: FBP 0x1180 alpha -1, src 0,0 640x448 -> 0.000,0.000 1.000x1.000
-      gspica: mark 1 f10: big #4711 50% FBP 0x1180 PRIM 004 attr 048 ...; tme ...; blend ...
-          v0 px ..., x y z w, rgba, f, st
-          TEX0 ... TEXA ...
-
-  `draws/triangles by target`: draw calls and triangles per render
-  target (`screen` is the present's own quads); `big`: triangles over
-  `bigtri` % of their scissor, `full-screen` those over 40 %; `present`:
-  the circuits composed (target, alpha: 255 opaque, -1 the target's own
-  alpha (PMODE MMOD=0), else ALP), with the display registers. Then the
-  8 largest big triangles of that frame in drawing order (`#N`: the
-  triangle's place in the frame), with the state the PICA gets (texture
-  function and size, blend, alpha and depth tests, fog, write mask,
-  scissor, approximations), the three vertices (target pixels,
-  clip-space x y z w, colour, F, texture coordinates; `(clipped)` when
-  the clipper made one of them) and the GS registers of the primitive's
-  context. The records are per frame, so they cannot be used up before
-  the tap (run 8's log of the first 32 big triangles was used up at
-  boot). `gspica: mark N: B big triangles since the last mark` counts them
-  over the whole interval.
-
-`ring=0` in `sdmc:/ygocmc_config.txt` turns the ring off; `bigtri=P` sets
-the threshold in per cent of the scissor (default 10; 0 turns the
-big-triangle records off). The pictures are the composed top screen, so
-they show what the GPU drew whatever the cause; the records say what the
-CPU handed it, frame by frame.
+The tap used to also write the last 16 presented pictures and per-frame
+records to the SD card (the "tap dump", for the white triangle: `gs.md`);
+with that fixed and confirmed on hardware it is removed, and the `ring=`
+and `bigtri=` keys with it. Run 9 had shown its cost: the 3.6 MB PPM
+took ~40 s to write in the background, and the game's own disc reads
+(audio streaming from `D_AUDIO.BIN`, 32 sectors) waited 14-23 s behind
+it twice (`stall: no vsync`, `slow io: cd read ... 22616 ms`): the SD
+card does one request at a time, whichever thread sends it.
 
 Disc and memory-card I/O (`rt_io_begin`/`rt_io_end` in ps2rt/cdvd.c,
 timed with the console clock whatever `prof` says): any single call that
@@ -460,7 +425,22 @@ write of 100 ms or more:
 If the ring (256 KB, ~4 minutes of speed reports) fills while a write
 waits, text is dropped and counted (`log: N bytes dropped (ring full)`).
 A disc read on the same card may still wait behind such a write: it would
-then show as a `slow io` line.
+then show as a `slow io` line. Every SD write request costs ~60-110 ms on
+the user's card whatever its size (run 9: 48 log writes of 100 ms or more
+in ~3 minutes), so the writer now writes once a second (or when 64 KB are
+waiting) instead of every 100 ms, and with its own offset instead of
+`O_APPEND` (libctru's `sdmc_write` asks the file's size before every
+append, a second request): at most one log request a second for the
+disc reads to wait behind. Once a minute it reports what its writes
+cost:
+
+    log: N SD writes in the last 60 s, avg N ms, max N ms, N of them 100 ms or more; file N KB
+
+Preallocating the file (`FSFILE_SetSize` ahead of the writes) is not
+done: whether it makes a write cheaper on this card is unknown, the
+allocation itself would block the card in one long request, and a
+crash would leave a log padded with zeros. The once-a-minute line says
+whether it is worth trying.
 
 **Stall watchdog.** A thread above the main thread on core 0 wakes every
 250 ms. When there has been no vsync for 1.5 s (outside `aptMainLoop`) it

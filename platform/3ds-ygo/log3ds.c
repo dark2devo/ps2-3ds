@@ -4,7 +4,15 @@
  *
  * stdout's device (devoptab_list[STD_OUT]) becomes a 256 KB ring in
  * memory: printf costs a memcpy, and the writer thread empties the ring
- * into the file every 100 ms. On a console an SD write that makes the file
+ * into the file once a second (sooner when 64 KB are waiting). On the
+ * user's console every SD write request costs ~60-110 ms whatever its
+ * size, and the file system does one request at a time: the game's disc
+ * reads (from the same card) wait behind a log write, so the log is
+ * written in few requests -- once a second instead of every 100 ms, and
+ * without O_APPEND (libctru's sdmc_write asks the file's size before
+ * every append: a second request per write); the offset is kept here.
+ * "log: N SD writes in the last N s ..." (once a minute) says what they
+ * cost. On a console an SD write that makes the file
  * grow into a new cluster (every 32 KB on the user's card) took 17-21 s
  * twice in every run (hwlogs/: each Select Area "stall" started with the
  * speed report that crossed 32, 64 or 96 KB of log), and the main thread
@@ -18,7 +26,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/iosupport.h>
+#include <unistd.h>
 
 #include "ygo_game.h"
 
@@ -30,8 +40,11 @@ static u32 s_head, s_tail;              /* bytes put / written, mod 2^32 */
 static u32 s_dropped, s_dropped_told;
 static LightLock s_put_lock;            /* producers (any thread) */
 static LightLock s_write_lock;          /* the file (writer or sync) */
-static FILE *s_file;
+static int s_fd = -1;
 static u32 s_file_off;
+static u32 s_nw, s_nw_slow;            /* writes, of them >= 100 ms */
+static u64 s_w_ticks, s_w_max;         /* since the last summary */
+static u64 s_sum_t;
 static unsigned s_slow;
 static Thread s_thread;
 static volatile int s_quit;
@@ -72,17 +85,30 @@ static const devoptab_t s_dotab = {
 static void file_write(const char *p, u32 n)
 {
     u64 t0 = svcGetSystemTick();
-    fwrite(p, 1, n, s_file);
-    u64 ms = (svcGetSystemTick() - t0) / TICKS_PER_MS;
+    u32 off = s_file_off, left = n;
+    while (left) {
+        ssize_t k = write(s_fd, p, left);
+        if (k <= 0)
+            break;
+        p += k;
+        left -= (u32)k;
+        s_file_off += (u32)k;
+    }
+    u64 dt = svcGetSystemTick() - t0, ms = dt / TICKS_PER_MS;
+    s_nw++;
+    s_w_ticks += dt;
+    if (dt > s_w_max)
+        s_w_max = dt;
+    if (ms >= 100)
+        s_nw_slow++;
     if (ms >= 100 && s_slow < 100) {
         s_slow++;
         char line[128];
         int k = snprintf(line, sizeof line, "log: SD write of %lu bytes at "
                          "offset %lu took %llu ms\n", (unsigned long)n,
-                         (unsigned long)s_file_off, (unsigned long long)ms);
+                         (unsigned long)off, (unsigned long long)ms);
         put(line, (size_t)k);
     }
-    s_file_off += n;
 }
 
 /* everything put so far into the file */
@@ -115,11 +141,37 @@ static void drain(void)
     LightLock_Unlock(&s_write_lock);
 }
 
+/* once a minute: what the log's SD writes cost */
+static void summary(void)
+{
+    u64 now = svcGetSystemTick();
+    if (now - s_sum_t < 60ull * SYSCLOCK_ARM11 || !s_nw)
+        return;
+    char line[160];
+    int k = snprintf(line, sizeof line, "log: %lu SD writes in the last %llu s, avg %.0f ms, "
+                     "max %llu ms, %lu of them 100 ms or more; file %lu KB\n",
+                     (unsigned long)s_nw, (unsigned long long)((now - s_sum_t) / SYSCLOCK_ARM11),
+                     (double)s_w_ticks / s_nw / TICKS_PER_MS,
+                     (unsigned long long)(s_w_max / TICKS_PER_MS), (unsigned long)s_nw_slow,
+                     (unsigned long)(s_file_off >> 10));
+    put(line, (size_t)k);
+    s_nw = s_nw_slow = 0;
+    s_w_ticks = s_w_max = 0;
+    s_sum_t = now;
+}
+
 static void writer(void *arg)
 {
     (void)arg;
+    u64 last = svcGetSystemTick();
     while (!s_quit) {
         svcSleepThread(100 * 1000 * 1000LL);
+        u32 pending = __atomic_load_n(&s_head, __ATOMIC_ACQUIRE) - s_tail;
+        u64 now = svcGetSystemTick();
+        if (now - last < SYSCLOCK_ARM11 && pending < 64u * 1024u)
+            continue;
+        last = now;
+        summary();
         drain();
     }
 }
@@ -139,12 +191,13 @@ static void at_exit(void)
 
 int ygo_log_open(const char *path)
 {
-    s_file = fopen(path, "a");
-    if (!s_file)
+    /* not O_APPEND: the offset is ours (one FS request per write) */
+    s_fd = open(path, O_WRONLY | O_CREAT, 0644);
+    if (s_fd < 0)
         return -1;
-    setvbuf(s_file, NULL, _IONBF, 0);   /* one FS write per drain piece */
-    fseek(s_file, 0, SEEK_END);
-    s_file_off = (u32)ftell(s_file);
+    off_t end = lseek(s_fd, 0, SEEK_END);
+    s_file_off = end > 0 ? (u32)end : 0;
+    s_sum_t = svcGetSystemTick();
     LightLock_Init(&s_put_lock);
     LightLock_Init(&s_write_lock);
     fflush(stdout);
@@ -177,7 +230,7 @@ void ygo_log_close(void)
     }
     drain();
     devoptab_list[STD_OUT] = s_old_tab;
-    fclose(s_file);
-    s_file = NULL;
+    close(s_fd);
+    s_fd = -1;
     s_open = 0;
 }

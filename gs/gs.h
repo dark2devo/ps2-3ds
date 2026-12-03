@@ -152,15 +152,33 @@ int gs_readback_display_scaled(uint8_t *rgba, int ow, int oh);
  * persistent frame (call once per field). */
 void gs_set_deinterlace(int weave);
 
-/* Profiling (optional): with a clock set, the clock time spent in parts of
- * the front end. TRX: IMAGE data into VRAM (gs_trx_write from the GIF);
- * STQ: the batched PACKED vertex path (gs_hw_packed_stq, which includes
- * TEX when it rebuilds the state); TEX: texture lookups and decoding in
- * gs_hw.c (including the back end's texture creation). */
-enum { GS_PROF_TRX, GS_PROF_STQ, GS_PROF_TEX, GS_PROF_N };
+/* Profiling (optional): with a clock set, the time of the thread that
+ * runs the GS stage by what it was doing, exclusive (a part entered from
+ * another is not counted twice): one clock read at each switch, at coarse
+ * boundaries (a GIF transfer, a PACKED vertex run, a state build, a
+ * texture lookup, a back-end call), never per vertex or pixel.
+ *   OTHER    outside everything below (the caller's own work and waits)
+ *   GIF      GIF tag parsing and register writes (gs_gif.c's loop, the
+ *            per-register vertex kicks)
+ *   UPLOAD   IMAGE data into the VRAM model (gs_trx_write: the swizzle)
+ *   VERTEX   the batched PACKED vertex path (gs_hw_packed_stq)
+ *   CLIP     clipping to the target (gs_pica_clip)
+ *   STATE    state builds (gs_hw.c) and the back end's state apply
+ *   TEX      texture lookups, decoding, conversion and creation
+ *   DRAW     the back end's draw calls and frame submission (citro3d)
+ *   GPUWAIT  waiting for the GPU (the back end's frame begin)
+ *   PRESENT  the present (as the platform layer marks it)
+ *   RB       render-target readbacks and uploads (back end)
+ * gs_cat_enter returns the part to give back to gs_cat_leave. */
+enum { GS_CAT_OTHER, GS_CAT_GIF, GS_CAT_UPLOAD, GS_CAT_VERTEX, GS_CAT_CLIP, GS_CAT_STATE,
+       GS_CAT_TEX, GS_CAT_DRAW, GS_CAT_GPUWAIT, GS_CAT_PRESENT, GS_CAT_RB, GS_CAT_N };
 void gs_set_prof_clock(uint64_t (*clock)(void));
-extern uint64_t gs_prof_ticks[GS_PROF_N];
+extern uint64_t gs_cat_ticks[GS_CAT_N];
+extern uint64_t gs_cat_switches;
 extern uint64_t (*gs_prof_clock)(void);
+int gs_cat_switch(int k);
+static inline int gs_cat_enter(int k) { return gs_prof_clock ? gs_cat_switch(k) : 0; }
+static inline void gs_cat_leave(int prev) { if (gs_prof_clock) gs_cat_switch(prev); }
 
 /* Local->host transfer: after TRXDIR=1 the data is queued; returns the
  * qwords copied. */

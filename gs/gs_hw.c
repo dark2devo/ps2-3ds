@@ -686,19 +686,6 @@ static void approx_log(void)
         }
 }
 
-void gs_hw_regs(GSHwRegs *r)
-{
-    u64 attr = (gs.prmodecont & 1) ? gs.prim : gs.prmode;
-    const GSContext *c = &gs.ctx[(attr >> 9) & 1];
-    r->prim = gs.prim;
-    r->attr = attr;
-    r->ctxt = (int)((attr >> 9) & 1);
-    r->tex0 = c->tex0; r->clamp = c->clamp; r->tex1 = c->tex1;
-    r->xyoffset = c->xyoffset; r->scissor = c->scissor; r->alpha = c->alpha;
-    r->test = c->test; r->frame = c->frame; r->zbuf = c->zbuf;
-    r->fogcol = gs.fogcol; r->texa = gs.texa;
-}
-
 void gs_hw_display_regs(GSHwDisplayRegs *r)
 {
     r->pmode = gs.pmode;
@@ -708,7 +695,7 @@ void gs_hw_display_regs(GSHwDisplayRegs *r)
     r->bgcolor = gs.bgcolor;
 }
 
-static int build_state(void)
+static int build_state_(void)
 {
     u64 attr = (gs.prmodecont & 1) ? gs.prim : gs.prmode;
     const GSContext *c = &gs.ctx[(attr >> 9) & 1];
@@ -814,10 +801,9 @@ static int build_state(void)
         S.clamp_t = (u8)(wmt == 1 || wmt == 2);
         S.tex_w = (float)(1 << (tw > 10 ? 10 : tw));
         S.tex_h = (float)(1 << (th > 10 ? 10 : th));
-        uint64_t pt0 = gs_prof_clock ? gs_prof_clock() : 0;
+        int pc = gs_cat_enter(GS_CAT_TEX);
         S.tex = texture(t0);
-        if (gs_prof_clock)
-            gs_prof_ticks[GS_PROF_TEX] += gs_prof_clock() - pt0;
+        gs_cat_leave(pc);
         if (!S.tex) { S.tme = 0; S.approx |= GSHW_APPROX_TEXTURE; }
     }
     if ((attr >> 5) & 1) {
@@ -829,6 +815,15 @@ static int build_state(void)
     S_gen = gs.regs_gen;
     S_ok = 1;
     return 1;
+}
+
+/* the state build, timed as STATE (its texture lookup as TEX) */
+static int build_state(void)
+{
+    int pc = gs_cat_enter(GS_CAT_STATE);
+    int r = build_state_();
+    gs_cat_leave(pc);
+    return r;
 }
 
 /* ---- vertices ---- */
