@@ -699,6 +699,15 @@ void gs_hw_regs(GSHwRegs *r)
     r->fogcol = gs.fogcol; r->texa = gs.texa;
 }
 
+void gs_hw_display_regs(GSHwDisplayRegs *r)
+{
+    r->pmode = gs.pmode;
+    r->smode2 = gs.smode2;
+    r->dispfb[0] = gs.dispfb[0]; r->dispfb[1] = gs.dispfb[1];
+    r->display[0] = gs.display[0]; r->display[1] = gs.display[1];
+    r->bgcolor = gs.bgcolor;
+}
+
 static int build_state(void)
 {
     u64 attr = (gs.prmodecont & 1) ? gs.prim : gs.prmode;

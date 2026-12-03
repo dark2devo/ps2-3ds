@@ -341,7 +341,7 @@ runner never installs a back end (its output is unchanged).
   target (`--scan`). The 3DS log counts them on the `gpu time` line
   (`clipped N (dropped N, no room N)`). **The clipping did not remove
   the white triangle** (hardware run 7, below).
-* **The white triangle (open)**. Run 7 (CIA with the clipping): the same
+* **The white triangle (found: the present, see below)**. Run 7 (CIA with the clipping): the same
   white triangle twice in the Area 1 camera pan (the island zoom after
   Area 1 is chosen in Select Area, just before the Select Stage
   backdrop) -- on the darkened scene, one edge a horizontal line across
@@ -384,6 +384,52 @@ runner never installs a back end (its output is unchanged).
   tap on the bottom screen writes both out (`3ds.md`, "Tap dump"). If
   the triangle shows in the pictures and no big triangle is logged for
   those GPU frames, the CPU did not submit it.
+  **Run 8 caught it** (tap dump, `hwlogs/run8`, Area 1 duel arena,
+  board view, vsyncs 8312-8342): pictures f10, f12 and f14 -- every
+  other game frame -- are the whole picture at 0.48-0.49 of its
+  neighbours' brightness, plus one flat-coloured translucent triangle
+  (top edge horizontal at y = 90 of 240 across the width, third corner
+  off the left edge near the bottom). What it is, from the pictures and
+  the PC:
+  * The game composes the picture from both read circuits: `PMODE 8063`
+    (EN1, EN2, MMOD=1, ALP=0x80) on the PC route's 3D scenes, circuit 2
+    opaque and circuit 1 (DBY one line lower) at 0x80 over it, the same
+    target -- its flicker filter. `be_present` draws them as two quads,
+    the opaque one first (`gshw_replay --present-info`, new: each
+    present's circuits and display registers).
+  * Half brightness everywhere = circuit 1 alone over the black clear:
+    the opaque quad is missing.
+  * The triangle is the frame's last game draw, the black fade quad
+    (`ALPHA 44`, alpha 0, full frame, logged on the next frame: clip
+    space x -0.999 / 0.2509, y -0.998 / 0.877, s = t = 0), as the top
+    screen's viewport maps it: x 0.2509 -> y 90, x -0.999 -> y 240, y
+    0.877 -> 15 pixels left of the picture: its second triangle exactly.
+    Its colour (twice the excess over the half picture: (120,120,110),
+    (108,108,85), (79,88,64) in f10/f12/f14) is flat and follows the
+    target's corner texel (s = t = 0) frame to frame.
+  So on those frames the GPU drew the present's first quad with the
+  previous draw's vertices -- clip-space positions and texture
+  coordinates of a draw into the other framebuffer, with the present's
+  state. The CPU wrote the quad's vertices and indices where they belong
+  (same arena, after the fade quad; C3D_FrameEnd flushes the whole
+  linear heap before the queue runs; C3D_FrameBegin waits for the GPU;
+  citro3d clears the post-vertex cache after each draw), and the PC
+  model of what `gs_pica.c` submits draws it right, so the carry-over is
+  on the GPU at the framebuffer change from a target to the top screen
+  in the middle of a command list, the only place where a draw follows
+  draws into another framebuffer without the GPU idling in between (a
+  frame's first draw comes after a wait). It depends on timing or on
+  where the vertices fall, hence every other frame and only for a while.
+  **Fix** (`be_present`): the targets' draws are sent as a command list
+  of their own before the present (`C3D_FrameSplit`; the GX queue runs
+  them to the end before the next list starts), and the circuits' quads
+  (and the upload's) are drawn without indices (`C3D_DrawArrays`), out
+  of reach of index fetch and post-vertex cache. Neither changes what is
+  drawn on the PC (frames and `gshw_replay` hashes unchanged; the present
+  is the back end's). Not yet confirmed on hardware: run 9 should show
+  no half-dark frames, and the new frame records (`3ds.md`, "Tap dump")
+  list each frame's circuits, so a tap on a glitch says whether the
+  present had both.
 * **Textures**: `gs_tc_get` (the raw cache, page generations) -> the
   palette or TEXA -> RGBA8 tiled into linear memory, cached per (TBP,
   TBW, PSM, size, a hash of the palette or TEXA); 24 MB budget on the

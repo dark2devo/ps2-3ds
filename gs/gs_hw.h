@@ -252,6 +252,11 @@ typedef struct GSHwRegs {
     uint64_t fogcol, texa;
 } GSHwRegs;
 void gs_hw_regs(GSHwRegs *r);
+/* the display registers (what gs_hw_present composes), for diagnostics */
+typedef struct GSHwDisplayRegs {
+    uint64_t pmode, smode2, dispfb[2], display[2], bgcolor;
+} GSHwDisplayRegs;
+void gs_hw_display_regs(GSHwDisplayRegs *r);
 
 #ifdef __cplusplus
 }

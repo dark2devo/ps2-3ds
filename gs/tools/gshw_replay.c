@@ -24,6 +24,8 @@
  * before --render-draw-from N are not rasterised (faster). --big FRAC
  * prints the triangles over FRAC (default 0.25) of the scissor area,
  * --render-stats per field the range of w and texture coordinates.
+ * --present-info: from --render-from N on, each present's circuits
+ * (target, alpha, rectangles) and PMODE/DISPFB.
  * --check-batch: poisons each batch's vertices and reports indices to
  * vertices the front end did not write.
  *
@@ -58,6 +60,7 @@
 
 typedef struct Rec { int type, path; size_t n, cap; gs_u128 *q; uint32_t reg; uint64_t v; } Rec;
 static Rec *recs;
+static int present_info;   /* --present-info: each present's circuits from --render-from on */
 static size_t nrec, caprec;
 
 static uint64_t h = 1469598103934665603ull;
@@ -297,6 +300,18 @@ static void m_present(const GSHwCircuit *c, int n, uint32_t bg)
     int i;
     gpu_break(BR_PRESENT);
     if (render_dir) ps_present(c, n, bg, render_dir, ps_field >= render_from);
+    if (present_info && ps_field >= render_from) {
+        GSHwDisplayRegs d;
+        gs_hw_display_regs(&d);
+        printf("present field %d: PMODE %llx DISPFB1 %llx DISPFB2 %llx bg %06x, %d circuit(s)",
+               ps_field, (unsigned long long)d.pmode, (unsigned long long)d.dispfb[0],
+               (unsigned long long)d.dispfb[1], (unsigned)bg, n);
+        for (i = 0; i < n; i++)
+            printf(" [target %zu alpha %d src %.0f,%.0f %.0fx%.0f dst %.2f,%.2f %.2fx%.2f]",
+                   (size_t)c[i].target / 16, c[i].alpha, c[i].x, c[i].y, c[i].w, c[i].h, c[i].dx,
+                   c[i].dy, c[i].dw, c[i].dh);
+        printf("\n");
+    }
     for (i = 0; i < n; i++)   /* field by field: the struct has padding */
         hash(&c[i], offsetof(GSHwCircuit, alpha) + sizeof c[i].alpha);
     hash(&bg, 4);
@@ -509,13 +524,14 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--render-draw-from") && i + 1 < argc) ps_draw_from = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--render-stats")) ps_stats = 1;
         else if (!strcmp(argv[i], "--check-batch")) check_batch = 1;
+        else if (!strcmp(argv[i], "--present-info")) present_info = 1;
         else if (!strcmp(argv[i], "--big") && i + 1 < argc) ps_big_frac = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--no-batch")) mock.batch = NULL, mock.batch_done = NULL;
         else if (!in) in = argv[i];
         else in = NULL, i = argc;
     }
     if (!in) {
-        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content] [--pica TEXMAX] [--from N] [--clip] [--scan N] [--scan-lim PX] [--check-batch] [--render DIR [--render-from N] [--render-draw-from N] [--big FRAC] [--render-stats]]\n");
+        fprintf(stderr, "usage: gshw_replay DUMP [--fields N] [--repeat R] [--tags] [--no-batch] [--budget KB] [--tex-content] [--pica TEXMAX] [--from N] [--clip] [--scan N] [--scan-lim PX] [--check-batch] [--render DIR [--render-from N] [--render-draw-from N] [--big FRAC] [--render-stats] [--present-info]]\n");
         return 2;
     }
     fp = fopen(in, "rb");

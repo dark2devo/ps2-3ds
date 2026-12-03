@@ -93,6 +93,8 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   the PC: a white 640x448 strip of two triangles, alpha rising to 0x80,
   over the arena). If it comes back, whether the log shows a
   `frame split` there tells the two apart.
+  Run 8 caught it with the tap dump: not a split but the present
+  (`gs.md`, "The white triangle").
 * **Render resolution** (`res=native`, the default): the render targets
   are 512x256 and the GS's 640x448 frame is drawn into them at
   0.5 x 240/448, i.e. at the 320x240 the picture area shows, pixel for
@@ -338,42 +340,69 @@ numbers to what was on screen; the game does not use the touch screen.
 
 ### Tap dump (GPU back end)
 
-A tap also writes the **last 16 presented pictures** to the SD card and
-re-arms the **big-triangle log** (`gs_pica_mark`, `gs_pica.c`), for
-glitches that come and go faster than a photo can catch them (the white
-triangle, `gs.md`):
+A tap also writes the **last 16 presented pictures** to the SD card with
+a **record of what each of those frames did** (`gs_pica_mark`,
+`gs_pica.c`), for glitches that come and go faster than a photo can catch
+them (the white triangle, `gs.md`):
 
 * After every present, once the GPU has finished that frame, the top
   screen's target is copied by the GPU's display transfer into a ring of
   16 slots in linear memory (RGB565, 188 KB each, 3 MB; the GPU copies,
   the CPU only waits for it at the next frame's start, where it waited
-  for the GPU anyway; not yet timed on a console). A tap writes the ring out, oldest first, as
-  `sdmc:/ygocmc_mark<N>_f<NN>_v<VSYNC>.ppm` (320x240, the picture area;
-  `f00` oldest .. `f15` the last picture before the tap; `v` the vsync the
-  present showed) and logs each file with its GPU frame number. Writing
-  16 files is a one-time hitch of a second or two; the next tap writes
-  only pictures presented after this one. Each tap adds ~3.7 MB of files:
-  delete them when done.
-* Every triangle sent to the GPU (after clipping to the target) whose
-  area is over 10% of its scissor rectangle, or whose position is not
-  finite, is counted; the first 32 distinct ones (by position to 8
-  target pixels, colour and target: a backdrop drawn every frame is
-  logged once) after boot and after each tap go to the log as
-  `gspica: big triangle P% of the scissor ... (GPU frame F, after the
-  present of vsync V) PRIM ... attr ... ctxt ...` with the state the
-  PICA gets (texture function and size, blend, alpha and depth tests,
-  fog, write mask, scissor, approximations), the three vertices (target
-  pixels, clip-space x y z w, colour, F, texture coordinates; `(clipped)`
-  when the clipper made one of them) and the GS registers of the
-  primitive's context (TEX0, CLAMP, TEX1, TEST, ALPHA, FRAME, ZBUF,
-  XYOFFSET, SCISSOR, FOGCOL, TEXA). The tap's line `gspica: mark N: B big
-  triangles since the last mark (L logged)` closes the interval.
+  for the GPU anyway). Beside each picture the ring keeps its frame's
+  record (below).
+* A tap converts the ring into one PPM, `sdmc:/ygocmc_mark<N>.ppm`:
+  the pictures stacked, 320 x (240 x count), `f00` (oldest) on top, so
+  picture `fNN` is rows `240*NN .. 240*NN+239` -- open it in any image
+  viewer, or cut it with e.g. `python3 -c "from PIL import Image;
+  im=Image.open('ygocmc_mark1.ppm'); [im.crop((0,240*i,320,240*i+240)).save('f%02d.png'%i) for i in range(im.height//240)]"`.
+  The file is written by a thread of its own on core 0 with
+  1 MB writes (4 SD requests for 3.7 MB) while the game goes on; the log
+  says when it is done (`gspica: sdmc:/ygocmc_mark1.ppm: written, 3600
+  KB in 4 writes, N ms (in the background)`). The tap itself costs the
+  conversion, ~20-40 ms. A second tap while the file is still being
+  written writes nothing (and says so). Each tap adds ~3.7 MB: delete
+  the files when done.
+
+  Why: run 8's tap took 222 s with the game frozen. On that card every
+  SD write request costs ~60-110 ms whatever its size (the `log: SD
+  write ... took` lines), and the first version wrote 16 files a 960-byte
+  row at a time through stdio's buffer: ~3 600 requests. The files are
+  not opened in a flushing mode (libctru's archive device flushes only
+  for `O_SYNC`; the log is opened `"a"`, unbuffered, one request per
+  100 ms drain, already on its own thread): the cost is per request.
+* The **frame records** go to the log right away, one block per picture,
+  labelled `mark N fNN` like the pictures (a frame = everything from one
+  present to the next):
+
+      gspica: mark 1 f10: vsync 8332, GPU frames 4080-4080 (splits 0); draws/triangles by target FBP: 0x1180 19/5210, screen 1/2; uploads 0 downloads 0; big 9, full-screen 2
+      gspica: mark 1 f10: present 1 circuit(s), bg 000000; PMODE ... SMODE2 ... DISPFB1 ... DISPLAY1 ... DISPFB2 ... DISPLAY2 ...
+          circuit 0: FBP 0x1180 alpha -1, src 0,0 640x448 -> 0.000,0.000 1.000x1.000
+      gspica: mark 1 f10: big #4711 50% FBP 0x1180 PRIM 004 attr 048 ...; tme ...; blend ...
+          v0 px ..., x y z w, rgba, f, st
+          TEX0 ... TEXA ...
+
+  `draws/triangles by target`: draw calls and triangles per render
+  target (`screen` is the present's own quads); `big`: triangles over
+  `bigtri` % of their scissor, `full-screen` those over 40 %; `present`:
+  the circuits composed (target, alpha: 255 opaque, -1 the target's own
+  alpha (PMODE MMOD=0), else ALP), with the display registers. Then the
+  8 largest big triangles of that frame in drawing order (`#N`: the
+  triangle's place in the frame), with the state the PICA gets (texture
+  function and size, blend, alpha and depth tests, fog, write mask,
+  scissor, approximations), the three vertices (target pixels,
+  clip-space x y z w, colour, F, texture coordinates; `(clipped)` when
+  the clipper made one of them) and the GS registers of the primitive's
+  context. The records are per frame, so they cannot be used up before
+  the tap (run 8's log of the first 32 big triangles was used up at
+  boot). `gspica: mark N: B big triangles since the last mark` counts them
+  over the whole interval.
 
 `ring=0` in `sdmc:/ygocmc_config.txt` turns the ring off; `bigtri=P` sets
-the threshold in per cent of the scissor (default 10; 0 turns the log
-off). The ring's pictures are the composed top screen, so they show what
-the GPU drew whatever the cause; the big-triangle log says whether the CPU
-handed such a triangle to the GPU.
+the threshold in per cent of the scissor (default 10; 0 turns the
+big-triangle records off). The pictures are the composed top screen, so
+they show what the GPU drew whatever the cause; the records say what the
+CPU handed it, frame by frame.
 
 Disc and memory-card I/O (`rt_io_begin`/`rt_io_end` in ps2rt/cdvd.c,
 timed with the console clock whatever `prof` says): any single call that
