@@ -339,10 +339,51 @@ runner never installs a back end (its output is unchanged).
   by the fans), 6.48 M of 25.6 M dropped as wholly outside, none left
   unclipped for want of arena room, and no vertex left outside the
   target (`--scan`). The 3DS log counts them on the `gpu time` line
-  (`clipped N (dropped N, no room N)`) and prints the first 16
-  triangles with a vertex over 4x the target's half-size from its
-  centre (`gspica: far vertex`), so a hardware run shows what reached
-  the clipper if the triangle is ever seen again.
+  (`clipped N (dropped N, no room N)`). **The clipping did not remove
+  the white triangle** (hardware run 7, below).
+* **The white triangle (open)**. Run 7 (CIA with the clipping): the same
+  white triangle twice in the Area 1 camera pan (the island zoom after
+  Area 1 is chosen in Select Area, just before the Select Stage
+  backdrop) -- on the darkened scene, one edge a horizontal line across
+  the whole width at about mid-height, the third vertex left of centre
+  and lower. The log: 0 frame splits, clipping `no room 0`, ~6 800
+  triangles clipped and ~43 800 dropped a second. What the PC knows
+  about the stream says the triangle is not in it:
+  * `gshw_replay --render DIR` (new; `gs/tools/pica_sim.h`) rasterises
+    what `gs_pica.c` submits -- the clip-space vertices after
+    `gs_pica_clip`, the scissor as `apply()` sets it, the combiner (TFX,
+    TCC, the doubled alpha, HIGHLIGHT's second stage, fog from F, the
+    `Cs*(1+X)` stage), the alpha test against the doubled reference, a
+    float depth buffer per ZBP with the state's test and write, the
+    blender's factors and equations, the write mask -- into one target
+    per frame buffer, and composes the circuits per present like
+    `be_present` (`pica_NNNNN.png`, 640x448). Nearest texels from the
+    front end's RGBA8 pictures; the PICA's fill rule and precision are
+    not modelled. On the Free Battle route (`freebattle_psv.txt`) its
+    frames 4 396-4 530 (the Select Area island, the Area 1 pan and its
+    fade, the Select Stage backdrop and the stage model flying in)
+    match the PC runner's software-GS frames: mean absolute difference
+    2.3 levels (of 255) at 40x28, no 16x16 block more than 40 levels
+    brighter than the PC's (one-field offset: `pica_N` is the PC's
+    `frame_(N-1)`).
+  * `--big FRAC` lists the triangles over FRAC of the scissor area as
+    drawn: in the pan (fields 4 380-4 445, FRAC 0.06) only the sky
+    backdrop (a 512x256 textured strip) and the black fade quad (alpha
+    0..0x80, z GEQUAL); the island is small triangles only.
+  * `--render-stats`: per field, w from 1 to ~400, at most 1.36 between
+    the vertices of one triangle, |s|, |t| at most ~4 -- nothing near
+    float24's range or precision limits.
+  * `--check-batch`: no batch index (6 500 fields, 25 M triangles)
+    refers to a vertex the front end did not write in that batch.
+
+  So `gs_hw.c` and `gs_pica.c` hand the GPU a well-formed island in
+  small triangles; the triangle is made on the GPU side (or by a path
+  the PC route does not take). Not explained yet. For the next hardware
+  run, the 3DS keeps the last 16 presented pictures and logs every
+  triangle over 10% of its scissor with its state and GS registers; a
+  tap on the bottom screen writes both out (`3ds.md`, "Tap dump"). If
+  the triangle shows in the pictures and no big triangle is logged for
+  those GPU frames, the CPU did not submit it.
 * **Textures**: `gs_tc_get` (the raw cache, page generations) -> the
   palette or TEXA -> RGBA8 tiled into linear memory, cached per (TBP,
   TBW, PSM, size, a hash of the palette or TEXA); 24 MB budget on the

@@ -241,6 +241,18 @@ void gs_hw_set_tex_budget(uint32_t bytes);
  * least one of its pixels wide. */
 void gs_hw_set_min_size(float px);
 
+/* For diagnostics: the GS registers behind the primitive being drawn
+ * (PRIM, the attributes in effect -- PRIM's or PRMODE's -- and the
+ * context they select), read from the model when called (a back end
+ * calls it from draw() or batch_done()). */
+typedef struct GSHwRegs {
+    uint64_t prim, attr;
+    int ctxt;
+    uint64_t tex0, clamp, tex1, xyoffset, scissor, alpha, test, frame, zbuf;
+    uint64_t fogcol, texa;
+} GSHwRegs;
+void gs_hw_regs(GSHwRegs *r);
+
 #ifdef __cplusplus
 }
 #endif

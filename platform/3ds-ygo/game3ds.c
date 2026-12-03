@@ -300,6 +300,14 @@ static uint8_t axis(int v, int range)
     return (uint8_t)(a < 0 ? 0 : a > 255 ? 255 : a);
 }
 
+/* a bottom-screen tap, as GS work (gs_pica_mark) */
+static void mark_hw(void *data)
+{
+    unsigned mark;
+    memcpy(&mark, data, sizeof mark);
+    gs_pica_mark(mark);
+}
+
 static void read_input(void)
 {
     static const struct { u32 key; uint16_t bit; } map[] = {
@@ -331,6 +339,11 @@ static void read_input(void)
         static unsigned marks;
         printf("MARK %u at vsync %u (bottom screen tapped)\n", ++marks,
                (unsigned)rt.vsync_count);
+        /* with the GPU back end: the last 16 pictures to the SD card and
+         * the big-triangle log re-armed (gs_pica_mark), in order with the
+         * GS work queued so far */
+        if (s_hw)
+            ps2rt_gs_call(mark_hw, &marks, sizeof marks);
         fflush(stdout);
         fprintf(stderr, "\x1b[14;1H\x1b[2Kmark %u logged", marks);
     }
@@ -376,13 +389,17 @@ static const char *shot_due(void)
 }
 
 /* as GS work, queued with threads=2 (it runs on the main thread in
- * either mode): the GPU composes the circuits onto the top screen; shot:
- * "" or a path */
-static void present_hw(void *shot)
+ * either mode): the GPU composes the circuits onto the top screen; the
+ * vsync it shows, then the screenshot path ("" for none) */
+static void present_hw(void *data)
 {
     uint64_t t0 = svcGetSystemTick();
-    if (*(const char *)shot)
-        gs_pica_shot((const char *)shot);
+    uint32_t vsync;
+    const char *shot = (const char *)data + sizeof vsync;
+    memcpy(&vsync, data, sizeof vsync);
+    gs_pica_set_vsync(vsync);
+    if (*shot)
+        gs_pica_shot(shot);
     gs_pica_present();
     gfxFlushBuffers();
     s_t_present += svcGetSystemTick() - t0;
@@ -395,7 +412,15 @@ static void present(void)
     const char *shot = shot_due();
     if (s_hw) {
         const char *path = shot ? shot : "";
-        ps2rt_gs_call(present_hw, path, (uint32_t)strlen(path) + 1);
+        char buf[4 + 64];
+        uint32_t vsync = rt.vsync_count;
+        size_t n = strlen(path) + 1;
+        if (n > sizeof buf - 4)
+            n = sizeof buf - 4;
+        memcpy(buf, &vsync, 4);
+        memcpy(buf + 4, path, n);
+        buf[3 + n] = 0;
+        ps2rt_gs_call(present_hw, buf, (uint32_t)(4 + n));
         return;
     }
     /* the display sampled at 320x240 directly (gs_display.c) */
@@ -867,9 +892,12 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * to N; default 256 with res=native, 0 = no limit with res=full);
      * "vunative=0" runs the hot VU1 modules as recompiled instead of the
      * hand-written C (docs/ygo/vu-microcode.md, "Native modules"),
-     * "vunative_from=V" switches them on at vsync V */
+     * "vunative_from=V" switches them on at vsync V; "ring=0" turns off
+     * the last-16-pictures ring a bottom-screen tap writes out,
+     * "bigtri=P" logs triangles over P% of their scissor (default 10, 0
+     * off; docs/ygo/3ds.md, "Tap dump") */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0;
-    int res_full = 0, texmax = -1;
+    int res_full = 0, texmax = -1, ring = 1, bigtri = 10;
     FILE *cf = fopen(CONFIG_FILE, "r");
     int have_cfg = cf != NULL;
     if (cf) {
@@ -891,6 +919,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 res_full = 0;
             else if (!strncmp(line, "texmax=", 7))
                 texmax = atoi(line + 7);
+            else if (!strncmp(line, "ring=", 5))
+                ring = atoi(line + 5) != 0;
+            else if (!strncmp(line, "bigtri=", 7))
+                bigtri = atoi(line + 7);
             else if (!strncmp(line, "vunative=", 9))
                 vu_native_mode = atoi(line + 9) ? 1 : 0;
             else if (!strncmp(line, "vunative_from=", 14))
@@ -939,6 +971,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     hidScanInput();
     if (hidKeysHeld() & KEY_R)
         want_hw = 0;
+    gs_pica_set_diag(ring, bigtri);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
     if (s_hw && want_pica_prof) {
         gs_pica_set_prof(1);

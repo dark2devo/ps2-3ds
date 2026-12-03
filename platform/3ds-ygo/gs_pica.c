@@ -138,11 +138,51 @@ static void free_deferred(void)
 
 static void write_shot(void);
 
+/* ---- the last RING_N pictures (diagnostic) ----
+ * After each present, once the GPU is done (the next frame_begin), the
+ * top screen's target is copied by the GPU's display transfer into a ring
+ * slot in linear memory (RGB565, the screen's 240x400 layout: 188 KB);
+ * gs_pica_mark writes the ring out as PPM files, so a tap on the bottom
+ * screen right after something odd keeps the frames that showed it. */
+#define RING_N 16
+#define RING_PX (240 * 400)
+#define RING_TRANSFER_FLAGS                                                       \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |                               \
+     GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) | GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+static int s_ring_on = 1;
+static u16 *s_ring;                    /* RING_N slots */
+static u32 s_ring_vs[RING_N];
+static u64 s_ring_fr[RING_N];
+static int s_ring_next, s_ring_count, s_ring_pending;
+static u32 s_ring_pend_vs;
+static u64 s_ring_pend_fr;
+
+/* the picture of the last present into the ring; the GPU is idle or
+ * finishing that frame (outside a citro3d frame) */
+static void ring_capture(void)
+{
+    s_ring_pending = 0;
+    if (!s_ring)
+        return;
+    int k = s_ring_next;
+    C3D_SyncDisplayTransfer((u32 *)s_top->frameBuf.colorBuf, GX_BUFFER_DIM(240, 400),
+                            (u32 *)(s_ring + (size_t)k * RING_PX), GX_BUFFER_DIM(240, 400),
+                            RING_TRANSFER_FLAGS);
+    s_ring_vs[k] = s_ring_pend_vs;
+    s_ring_fr[k] = s_ring_pend_fr;
+    s_ring_next = (k + 1) % RING_N;
+    if (s_ring_count < RING_N)
+        s_ring_count++;
+}
+
 static void frame_begin(void)
 {
     if (s_in_frame)
         return;
     u64 t0 = svcGetSystemTick();
+    if (s_ring_pending)
+        ring_capture();
     C3D_FrameBegin(0);
     s_wait_ticks += svcGetSystemTick() - t0;
     s_in_frame = 1;
@@ -557,29 +597,98 @@ static PV *be_batch(const GSHwState *s, int nv, int ni, uint16_t **idx, uint32_t
 #define CLIP_TMP (3 * 4096 + 64)
 static u16 s_clip_tmp[CLIP_TMP];
 static GSPicaClipStats s_clip;
-static unsigned s_far_log;
 
-/* the first 16 triangles with a vertex far outside (over 4x the target's
- * half-size from its centre), to the log: window pixels before clipping */
-static void far_log(const u16 *ix, int ni)
+/* ---- big triangles (diagnostic) ----
+ * Every triangle that goes to the GPU (after clipping) whose area is over
+ * s_big_frac of its scissor rectangle, or not finite, is logged with its
+ * vertices, state and GS registers: the first BIG_LOG distinct ones (by
+ * place, colour and PRIM: a backdrop drawn every frame is logged once)
+ * after boot and after each bottom-screen tap (gs_pica_mark). Hardware
+ * showed a large white triangle in the Select Area camera pan that the PC
+ * replay of the same stream does not contain (docs/ygo/gs.md, "The white
+ * triangle"): this says whether the CPU handed it to the GPU. */
+#define BIG_LOG 32
+#define BIG_SIG 128
+static float s_big_frac = 0.10f;
+static unsigned s_big_left = BIG_LOG, s_big_nsig;
+static u32 s_big_sig[BIG_SIG];
+static u64 s_big_seen;                 /* big triangles in this interval */
+static u32 s_pres_vsync;               /* the vsync of the last present */
+
+static void big_log(const PV *const p[3], float pct, int clipped)
 {
-    for (int i = 0; i + 2 < ni && s_far_log < 16; i += 3) {
+    const GSHwState *s = &s_cur;
+    GSHwRegs r;
+    gs_hw_regs(&r);
+    printf("gspica: big triangle %.0f%% of the scissor%s (GPU frame %llu, after the present "
+           "of vsync %u) PRIM %03llx attr %03llx ctxt %d; tme %d tfx %d tcc %d tex %ux%u "
+           "linear %d clamp %d%d; blend %d op %d %d/%d fix %02x src_scale %d; atest %d/%02x "
+           "z %s %d/%d; fog %d %06lx; mask %x; sc %d,%d-%d,%d; approx %lx\n",
+           pct, clipped ? " (clipped)" : "", (unsigned long long)s_frames, (unsigned)s_pres_vsync,
+           (unsigned long long)(r.prim & 0x7ff), (unsigned long long)(r.attr & 0x7ff), r.ctxt,
+           s->tme, s->tfx, s->tcc, (unsigned)s->tex_w, (unsigned)s->tex_h, s->linear,
+           s->clamp_s, s->clamp_t, s->blend, s->bop, s->bsrc, s->bdst, s->bfix, s->src_scale,
+           s->atest, s->aref, s->depth ? "on" : "off", s->ztest, s->zwrite, s->fog,
+           (unsigned long)s->fogcol, s->color_mask, s->sc_x0, s->sc_y0, s->sc_x1, s->sc_y1,
+           (unsigned long)s->approx);
+    for (int k = 0; k < 3; k++)
+        printf("  v%d: target px %.1f %.1f, x %g y %g z %g w %g, rgba %02x%02x%02x%02x f %02x, "
+               "st %g %g\n", k, (p[k]->x / p[k]->w + 1.0f) * 0.5f * s_rt_w,
+               (p[k]->y / p[k]->w + 1.0f) * 0.5f * s_rt_h, p[k]->x, p[k]->y, p[k]->z, p[k]->w,
+               p[k]->r, p[k]->g, p[k]->b, p[k]->a, p[k]->f, p[k]->s, p[k]->t);
+    printf("  TEX0 %016llx CLAMP %016llx TEX1 %016llx TEST %016llx ALPHA %016llx\n"
+           "  FRAME %016llx ZBUF %016llx XYOFFSET %016llx SCISSOR %016llx FOGCOL %06llx "
+           "TEXA %016llx\n",
+           (unsigned long long)r.tex0, (unsigned long long)r.clamp, (unsigned long long)r.tex1,
+           (unsigned long long)r.test, (unsigned long long)r.alpha, (unsigned long long)r.frame,
+           (unsigned long long)r.zbuf, (unsigned long long)r.xyoffset,
+           (unsigned long long)r.scissor, (unsigned long long)r.fogcol,
+           (unsigned long long)r.texa);
+}
+
+/* the triangles ix[0..ni) about to be drawn with s_cur; indices from
+ * first_new on are vertices the clipper made */
+static void big_scan(const u16 *ix, int ni, int first_new)
+{
+    const GSHwState *s = &s_cur;
+    const PTarget *t = s->target;
+    float hw = 0.5f * s_rt_w, hh = 0.5f * s_rt_h;
+    float sc = (float)(s->sc_x1 - s->sc_x0 + 1) * t->sx * (float)(s->sc_y1 - s->sc_y0 + 1) * t->sy;
+    float lim = 2.0f * s_big_frac * sc;   /* against twice the area */
+    for (int i = 0; i + 2 < ni; i += 3) {
         const PV *p[3] = { &s_vbase[ix[i]], &s_vbase[ix[i + 1]], &s_vbase[ix[i + 2]] };
-        int far = 0;
-        for (int k = 0; k < 3; k++)
-            if (p[k]->x > 4.0f * p[k]->w || -p[k]->x > 4.0f * p[k]->w ||
-                p[k]->y > 4.0f * p[k]->w || -p[k]->y > 4.0f * p[k]->w || !(p[k]->w > 0.0f))
-                far = 1;
-        if (!far)
+        float X[3], Y[3];
+        for (int k = 0; k < 3; k++) {
+            float iw = 1.0f / p[k]->w;
+            X[k] = (p[k]->x * iw + 1.0f) * hw;
+            Y[k] = (p[k]->y * iw + 1.0f) * hh;
+        }
+        float a2 = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
+        if (a2 < 0.0f)
+            a2 = -a2;
+        if (a2 <= lim)   /* (a NaN is logged) */
             continue;
-        s_far_log++;
-        printf("gspica: far vertex (GPU frame %llu), target px:", (unsigned long long)s_frames);
-        for (int k = 0; k < 3; k++)
-            printf(" (%.0f %.0f w %g rgba %02x%02x%02x%02x)",
-                   (p[k]->x / p[k]->w + 1.0f) * 0.5f * s_rt_w,
-                   (p[k]->y / p[k]->w + 1.0f) * 0.5f * s_rt_h, p[k]->w, p[k]->r, p[k]->g,
-                   p[k]->b, p[k]->a);
-        printf("\n");
+        s_big_seen++;
+        if (!s_big_left)
+            continue;
+        u32 sig = 2166136261u;
+        u32 parts[8] = { (u32)(int)(X[0] / 8), (u32)(int)(Y[0] / 8), (u32)(int)(X[1] / 8),
+                         (u32)(int)(Y[1] / 8), (u32)(int)(X[2] / 8), (u32)(int)(Y[2] / 8),
+                         (u32)p[0]->r | (u32)p[0]->g << 8 | (u32)p[0]->b << 16 |
+                             (u32)p[0]->a << 24,
+                         (u32)s->tme | (u32)(uintptr_t)s->target << 1 };
+        for (int k = 0; k < 8; k++)
+            sig = (sig ^ parts[k]) * 16777619u;
+        unsigned j;
+        for (j = 0; j < s_big_nsig && s_big_sig[j] != sig; j++)
+            ;
+        if (j < s_big_nsig)
+            continue;
+        if (s_big_nsig < BIG_SIG)
+            s_big_sig[s_big_nsig++] = sig;
+        s_big_left--;
+        big_log(p, 50.0f * a2 / sc,
+                ix[i] >= first_new || ix[i + 1] >= first_new || ix[i + 2] >= first_new);
     }
 }
 
@@ -588,14 +697,15 @@ static void far_log(const u16 *ix, int ni)
 static void clip_commit(int ni)
 {
     u16 *ix = s_idx + s_iused;
-    if (s_far_log < 16)
-        far_log(ix, ni);
+    int first_new = s_used;
     if (ni <= CLIP_TMP) {
         int used = s_used;
         ni = gs_pica_clip(s_vbase, 0, &used, MAX_V, ix, ni, MAX_I - 8 - s_iused, s_clip_tmp,
                           &s_clip);
         s_used = used;
     }
+    if (s_big_frac > 0.0f)
+        big_scan(ix, ni, first_new);
     s_iused += ni;
 }
 
@@ -841,6 +951,72 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
     frame_end();
     if (s_shot_pending == 1)
         s_shot_pending = 2;   /* written once the GPU is done (frame_begin) */
+    if (s_ring) {
+        s_ring_pending = 1;   /* copied once the GPU is done (frame_begin) */
+        s_ring_pend_vs = s_pres_vsync;
+        s_ring_pend_fr = s_frames;
+    }
+}
+
+/* ---- the bottom-screen tap: the ring to the SD card, the big-triangle
+ * log re-armed ---- */
+
+void gs_pica_set_vsync(uint32_t vsync)
+{
+    s_pres_vsync = vsync;
+}
+
+void gs_pica_set_diag(int ring, int bigtri_pct)
+{
+    s_ring_on = ring;
+    s_big_frac = bigtri_pct > 0 ? bigtri_pct / 100.0f : 0.0f;
+}
+
+void gs_pica_mark(unsigned mark)
+{
+    if (s_ring_pending && !s_in_frame)
+        ring_capture();   /* the last present's picture too */
+    printf("gspica: mark %u: %llu big triangles since the last mark (%u logged); writing the "
+           "last %d pictures\n", mark, (unsigned long long)s_big_seen, BIG_LOG - s_big_left,
+           s_ring ? s_ring_count : 0);
+    s_big_seen = 0;
+    s_big_left = BIG_LOG;
+    s_big_nsig = 0;
+    if (!s_ring || !s_ring_count)
+        return;
+    u64 t0 = svcGetSystemTick();
+    GSPGPU_InvalidateDataCache(s_ring, RING_N * RING_PX * 2);
+    static u8 row[320 * 3];
+    for (int i = 0; i < s_ring_count; i++) {
+        int k = (s_ring_next - s_ring_count + i + RING_N) % RING_N;
+        char path[80];
+        snprintf(path, sizeof path, "sdmc:/ygocmc_mark%u_f%02d_v%05u.ppm", mark, i,
+                 (unsigned)s_ring_vs[k]);
+        FILE *f = fopen(path, "wb");
+        if (!f) {
+            printf("gspica: cannot write %s\n", path);
+            break;
+        }
+        fprintf(f, "P6\n320 240\n255\n");
+        const u16 *src = s_ring + (size_t)k * RING_PX;
+        for (int y = 0; y < 240; y++) {
+            for (int x = 0; x < 320; x++) {
+                /* screen column 40 + x, top to bottom = 239 - y */
+                u16 v = src[(40 + x) * 240 + 239 - y];
+                u8 r = (u8)(v >> 11), g = (u8)(v >> 5 & 63), b = (u8)(v & 31);
+                row[x * 3] = (u8)(r << 3 | r >> 2);
+                row[x * 3 + 1] = (u8)(g << 2 | g >> 4);
+                row[x * 3 + 2] = (u8)(b << 3 | b >> 2);
+            }
+            fwrite(row, 1, sizeof row, f);
+        }
+        fclose(f);
+        printf("gspica: mark %u: %s (GPU frame %llu)\n", mark, path,
+               (unsigned long long)s_ring_fr[k]);
+    }
+    printf("gspica: mark %u: written in %.0f ms\n", mark,
+           (double)(svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000.0));
+    s_ring_count = 0;   /* the next mark writes only newer pictures */
 }
 
 /* ---- screenshots: the top screen's target, read out of VRAM ---- */
@@ -958,6 +1134,13 @@ int gs_pica_init(int res_full, int texmax)
         return 0;
     }
     s_idx = (u16 *)((u8 *)s_arena + NSEG * ARENA_BYTES);
+    if (s_ring_on) {
+        s_ring = linearAlloc(RING_N * RING_PX * 2);
+        printf("gspica: picture ring: %s (%d x %d KB; a bottom-screen tap writes it to "
+               "sdmc:/ygocmc_mark*.ppm), big-triangle log over %.0f%% of the scissor\n",
+               s_ring ? "on" : "no linear memory", RING_N, RING_PX * 2 >> 10,
+               s_big_frac * 100.0f);
+    }
     s_vbase = s_arena;
     for (int i = 0; i < NSEG; i++) {
         BufInfo_Init(&s_buf[i]);

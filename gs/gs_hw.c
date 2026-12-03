@@ -686,6 +686,19 @@ static void approx_log(void)
         }
 }
 
+void gs_hw_regs(GSHwRegs *r)
+{
+    u64 attr = (gs.prmodecont & 1) ? gs.prim : gs.prmode;
+    const GSContext *c = &gs.ctx[(attr >> 9) & 1];
+    r->prim = gs.prim;
+    r->attr = attr;
+    r->ctxt = (int)((attr >> 9) & 1);
+    r->tex0 = c->tex0; r->clamp = c->clamp; r->tex1 = c->tex1;
+    r->xyoffset = c->xyoffset; r->scissor = c->scissor; r->alpha = c->alpha;
+    r->test = c->test; r->frame = c->frame; r->zbuf = c->zbuf;
+    r->fogcol = gs.fogcol; r->texa = gs.texa;
+}
+
 static int build_state(void)
 {
     u64 attr = (gs.prmodecont & 1) ? gs.prim : gs.prmode;

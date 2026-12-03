@@ -29,7 +29,7 @@ $(BUILD)/gs_bench: tests/gs_bench.c $(BUILD)/libgs.a
 $(BUILD)/gsdump_render: tools/gsdump_render.c tools/png_write.h gs_dump.h $(BUILD)/libgs.a
 	$(CC) $(CFLAGS) $< $(BUILD)/libgs.a -lm -o $@
 
-$(BUILD)/gshw_replay: tools/gshw_replay.c gs_dump.h $(BUILD)/libgs.a
+$(BUILD)/gshw_replay: tools/gshw_replay.c tools/pica_sim.h tools/png_write.h gs_dump.h $(BUILD)/libgs.a
 	$(CC) $(CFLAGS) $< $(BUILD)/libgs.a -lm -o $@
 
 $(BUILD):

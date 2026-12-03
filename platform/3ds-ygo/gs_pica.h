@@ -15,6 +15,17 @@ void gs_pica_present(void);
 /* writes the next presented picture to path (PPM, 400x240) */
 void gs_pica_shot(const char *path);
 
+/* Diagnostics (docs/ygo/3ds.md, "Tap dump"). Before gs_pica_init: ring
+ * (keep the last 16 presented pictures, 3 MB of linear memory) and
+ * bigtri_pct (log triangles over that % of their scissor area; 0 off).
+ * gs_pica_set_vsync: the vsync the next present shows (names the ring's
+ * pictures). gs_pica_mark: on a bottom-screen tap, as GS work: writes the
+ * ring to sdmc:/ygocmc_mark<mark>_f<NN>_v<vsync>.ppm (320x240, oldest
+ * first) and re-arms the big-triangle log. */
+void gs_pica_set_diag(int ring, int bigtri_pct);
+void gs_pica_set_vsync(uint32_t vsync);
+void gs_pica_mark(unsigned mark);
+
 /* the back end's callbacks, timed with gs_pica_set_prof(1): 0 targets,
  * 1 draw, 2 textures (create, free), 3 download, 4 upload, 5 present,
  * 6 batch (state, arena), 7 batch_done (indices, draw call) */
