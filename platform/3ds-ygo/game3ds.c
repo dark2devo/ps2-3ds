@@ -646,10 +646,11 @@ static void report_gst(const Snap *a, const Snap *b, const char *what,
 }
 
 /* the split of a stretch of wall time a..b, to the log and (row) bottom */
-/* GPU time from citro3d's frame timers (real hardware: Azahar reports
- * its own host timing here, so read these numbers on a console only):
- * per GPU frame, the drawing time (avg, max) and the CPU time citro3d saw
- * between frame begin and end; "GPU busy" is drawing time over wall time */
+/* GPU time (real hardware: Azahar reports its own host timing here, so
+ * read these numbers on a console only): per GPU frame, the GPU's busy
+ * time (avg, max: gs_pica.c, its GX queue not empty) and the CPU time
+ * citro3d saw between frame begin and end; "GPU busy" is the busy time
+ * over wall time; "kicks" are pieces of frames sent before their end */
 static void report_gpu(const Snap *a, const Snap *b, const char *what,
                        double wall)
 {
@@ -664,11 +665,12 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
     /* the max is reset after every once-a-second report */
     double mx = what[0] == 'l' ? b->pica.gpu_draw_max_us / 1000.0 : 0.0;
     printf("  gpu time %s: %llu frames, draw avg %.2f ms max %.2f ms, "
-           "cpu-in-frame avg %.2f ms, GPU busy %.1f%%, splits %llu, clipped %llu "
-           "(dropped %llu, no room %llu)\n", what,
+           "cpu-in-frame avg %.2f ms, GPU busy %.1f%%, splits %llu, kicks %llu, "
+           "clipped %llu (dropped %llu, no room %llu)\n", what,
            (unsigned long long)n, draw / n / 1000.0, mx, cpu / n / 1000.0,
            draw * 100.0 / wall_us,
            (unsigned long long)(b->pica.splits - a->pica.splits),
+           (unsigned long long)(b->pica.kicks - a->pica.kicks),
            (unsigned long long)(b->pica.clip_tris - a->pica.clip_tris),
            (unsigned long long)(b->pica.clip_dropped - a->pica.clip_dropped),
            (unsigned long long)(b->pica.clip_overflow - a->pica.clip_overflow));

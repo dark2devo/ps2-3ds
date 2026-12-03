@@ -26,7 +26,11 @@
  *    Cs*(1+X) (A=Cs B=0/Cd D=Cs) a stage c + c*X before the blender.
  *  - Frames: a citro3d frame begins at the first draw after a present
  *    (waiting for the previous one: vertex arena, textures freed since
- *    and readbacks are then safe) and ends at the present.
+ *    and readbacks are then safe) and ends at the present. Within a
+ *    frame the draws go to the GPU in pieces ("kicks", every KICK_DRAWS
+ *    draws or KICK_VERTS vertices, and before the present): the GPU
+ *    draws the first part of a frame while the CPU builds the rest, so
+ *    the wait at the next frame's begin is only the GPU's last piece.
  */
 #include <3ds.h>
 #include <citro3d.h>
@@ -55,6 +59,8 @@ static int s_texmax;                   /* textures above this are downsampled */
 #define MAX_V (ARENA_BYTES / (int)sizeof(PV))
 #define MAX_I (3 * MAX_V * NSEG)
 #define MAX_TEX_FREE 256
+#define KICK_DRAWS 12                      /* a kick after this many draws */
+#define KICK_VERTS 6144                    /* or this many vertices */
 
 #define DISPLAY_TRANSFER_FLAGS                                                    \
     (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
@@ -96,8 +102,22 @@ static PTarget *s_cur_t;
 static PTex *s_free[MAX_TEX_FREE];
 static int s_nfree;
 static u64 s_wait_ticks, s_frames, s_draws, s_splits;
-static u64 s_gpu_draw_us, s_gpu_cpu_us, s_gpu_timed;
+static u64 s_gpu_draw_us, s_gpu_cpu_us, s_gpu_timed, s_kicks;
 static u32 s_gpu_draw_max_us;
+/* citro3d's GX command queue (the first member of its context: libctru
+ * 2.x / citro3d 1.7; checked in gs_pica_init, kicks are off otherwise) */
+extern char __C3D_Context[];
+static gxCmdQueue_s *s_q;
+static void (*s_q_done)(gxCmdQueue_s *);  /* citro3d's own callback */
+/* the GPU's busy time: from the moment work is given to an idle queue
+ * to the moment the queue has done everything (GSP's event thread) */
+static volatile u64 s_busy_t0, s_busy_ticks;
+static u64 s_busy_seen;
+/* what has been flushed out of the CPU's data cache since the frame
+ * began: vertices in the current segment, indices; draws and vertices
+ * since the last kick */
+static int s_vflushed, s_iflushed;
+static int s_kick_draws, s_kick_verts;
 static int s_shot_pending;
 static char s_shot_path[96];
 static u32 s_combiner_key[8];
@@ -149,8 +169,23 @@ static void frame_begin(void)
     C3D_FrameBegin(0);
     s_wait_ticks += svcGetSystemTick() - t0;
     gs_cat_enter(GS_CAT_DRAW);
+    if (s_q) {
+        /* the GPU has done everything given to it so far: its busy time
+         * since the last frame begin is the last frame's */
+        u64 b = s_busy_ticks, d = b - s_busy_seen;
+        s_busy_seen = b;
+        if (d) {
+            u32 us = (u32)(d * 1000000u / SYSCLOCK_ARM11);
+            s_gpu_draw_us += us;
+            s_gpu_timed++;
+            if (us > s_gpu_draw_max_us)
+                s_gpu_draw_max_us = us;
+        }
+    }
     s_in_frame = 1;
     s_used = s_iused = s_ifirst = 0;
+    s_vflushed = s_iflushed = 0;
+    s_kick_draws = s_kick_verts = 0;
     s_cur_ok = s_app_ok = 0;
     s_cur_t = NULL;
     s_combiner_ok = 0;
@@ -168,14 +203,73 @@ static void frame_begin(void)
     gs_cat_leave(pc);
 }
 
+/* the GX queue's completion callback (GSP's event thread): the end of a
+ * busy stretch */
+static void q_done(gxCmdQueue_s *q)
+{
+    u64 t0 = s_busy_t0;
+    if (t0) {
+        s_busy_ticks += svcGetSystemTick() - t0;
+        s_busy_t0 = 0;
+    }
+    if (s_q_done)
+        s_q_done(q);
+}
+
+/* before the queue is run: a busy stretch starts unless one is on (the
+ * queue holds what was added since the frame began, or is running) */
+static void busy_mark(void)
+{
+    if (s_q && !s_busy_t0)
+        s_busy_t0 = svcGetSystemTick();
+}
+
+/* the vertices and indices written since the last time out of the CPU's
+ * data cache (the GPU reads them from memory): the vertex arena's
+ * current segment from s_vflushed, the indices from s_iflushed */
+static void flush_arena(void)
+{
+    if (s_used > s_vflushed) {
+        GSPGPU_FlushDataCache(s_vbase + s_vflushed, (u32)(s_used - s_vflushed) * sizeof(PV));
+        s_kick_verts += s_used - s_vflushed;
+        s_vflushed = s_used;
+    }
+    if (s_iused > s_iflushed) {
+        GSPGPU_FlushDataCache(s_idx + s_iflushed, (u32)(s_iused - s_iflushed) * sizeof(u16));
+        s_iflushed = s_iused;
+    }
+}
+
+/* the commands so far to the GPU, which starts on them at once (citro3d
+ * would hold them until the frame's end). The arena is append-only
+ * within a frame and C3D_FrameSplit starts a new command list after the
+ * old one in the command buffer, so nothing the GPU reads is written
+ * again before the next frame begin, which waits for the GPU. */
+static void kick(void)
+{
+    flush_arena();
+    busy_mark();
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    gxCmdQueueRun(s_q);
+    s_kicks++;
+    s_kick_draws = s_kick_verts = 0;
+}
+
 static void flush(void)
 {
     if (s_iused > s_ifirst) {
         int pc = gs_cat_enter(GS_CAT_DRAW);
         C3D_DrawElements(GPU_TRIANGLES, s_iused - s_ifirst, C3D_UNSIGNED_SHORT, s_idx + s_ifirst);
         s_draws++;
+        s_kick_draws++;
         /* the next batch's indices 16-byte aligned */
         s_iused = s_ifirst = (s_iused + 7) & ~7;
+        /* a kick now and then, while the queue has room (32 entries a
+         * frame: the kicks, target clears, the present's split, clear
+         * and transfer) */
+        if (s_q && (s_kick_draws >= KICK_DRAWS || s_kick_verts + s_used - s_vflushed >= KICK_VERTS) &&
+            s_q->numEntries + 8 < s_q->maxEntries)
+            kick();
         gs_cat_leave(pc);
     }
 }
@@ -186,15 +280,22 @@ static void frame_end(void)
         return;
     flush();
     int pc = gs_cat_enter(GS_CAT_DRAW);
-    C3D_FrameEnd(0);
+    /* the arena out of the data cache here and the command list by GX
+     * (GX_CMDLIST_FLUSH): citro3d would flush all of linear memory
+     * (textures are flushed when they are made) */
+    flush_arena();
+    busy_mark();
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
     s_in_frame = 0;
     s_frames++;
-    /* citro3d times the frame before this one (ms, floats) */
+    /* citro3d times the CPU side of the frame before this one (ms,
+     * floats); its drawing time counts from the frame end only, so with
+     * kicks the GPU's time comes from the queue (q_done, frame_begin) */
     float dr = C3D_GetDrawingTime(), pr = C3D_GetProcessingTime();
-    if (dr > 0.0f) {
+    s_gpu_cpu_us += (u64)(pr * 1000.0f);
+    if (!s_q && dr > 0.0f) {
         u32 us = (u32)(dr * 1000.0f);
         s_gpu_draw_us += us;
-        s_gpu_cpu_us += (u64)(pr * 1000.0f);
         s_gpu_timed++;
         if (us > s_gpu_draw_max_us)
             s_gpu_draw_max_us = us;
@@ -220,9 +321,10 @@ static void need(int nv, int ni)
          * change is GPU state like any other (16-bit indices address one
          * segment) */
         flush();
+        flush_arena();
         s_seg++;
         s_vbase = s_arena + s_seg * MAX_V;
-        s_used = 0;
+        s_used = s_vflushed = 0;
         C3D_SetBufInfo(&s_buf[s_seg]);
         return;
     }
@@ -791,7 +893,12 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
      * a new command list and non-indexed quads take the present out of
      * reach of whatever carried them over (index fetch, post-vertex
      * cache, the pipeline still holding the last triangles). */
-    C3D_FrameSplit(0);
+    if (s_q) {
+        kick();
+    } else {
+        flush_arena();
+        C3D_FrameSplit(GX_CMDLIST_FLUSH);
+    }
     u32 clr = ((bg & 255) << 24) | (((bg >> 8) & 255) << 16) | (((bg >> 16) & 255) << 8) | 0xff;
     C3D_RenderTargetClear(s_top, C3D_CLEAR_ALL, clr, 0);
     C3D_FrameDrawOn(s_top);
@@ -971,6 +1078,16 @@ int gs_pica_init(int res_full, int texmax)
     C3D_TexFlush(&s_fogramp);
     C3D_TexSetFilter(&s_fogramp, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(&s_fogramp, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    /* the GX queue for the kicks: citro3d's context starts with it, and
+     * C3D_Init ran it with its completion callback set */
+    s_q = (gxCmdQueue_s *)(void *)__C3D_Context;
+    if (s_q->entries && s_q->maxEntries >= 16 && s_q->maxEntries <= 1024 && s_q->callback) {
+        s_q_done = s_q->callback;
+        s_q->callback = q_done;
+    } else {
+        printf("gspica: citro3d's GX queue not found; frames go to the GPU whole\n");
+        s_q = NULL;
+    }
     gs_hw_set_log(hw_log);
     /* the Free Battle loading screen streams ~20 MB (decoded) of textures
      * through VRAM each frame: 24 MB keeps them all (gs_hw.c finds them
@@ -995,6 +1112,7 @@ void gs_pica_stats(GSPicaStats *s)
     s->frames = s_frames;
     s->draws = s_draws;
     s->splits = s_splits;
+    s->kicks = s_kicks;
     s->gpu_draw_us = s_gpu_draw_us;
     s->gpu_cpu_us = s_gpu_cpu_us;
     s->gpu_timed = s_gpu_timed;
