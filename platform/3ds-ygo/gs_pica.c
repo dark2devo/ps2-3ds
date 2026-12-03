@@ -554,9 +554,43 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
     seq(n);
 }
 
+/* RGB for a fully transparent texel (alpha 0) at (x, y): the average of
+ * its non-transparent neighbours (8-neighbourhood), or its own RGB when it
+ * has none. The PICA filters straight (not premultiplied) colour, and
+ * since res=native most sprites are drawn at half size, so bilinear
+ * samples fall between texels: an opaque edge texel was mixed with the
+ * transparent texel's own RGB, often the CLUT's colour-key blue, which
+ * the GS blend (Cs-Cd)*As+Cd then showed as a fringe. Alpha is unchanged,
+ * so the alpha test and the blend weights are the same. */
+static u32 edge_rgb(const uint32_t *p, int w, int h, int x, int y)
+{
+    u32 r = 0, g = 0, b = 0, n = 0;
+    if (x > 0 && y > 0 && x + 1 < w && y + 1 < h) {
+        /* inside, all neighbours clear (the common case): as it is */
+        const uint32_t *c = p + (size_t)y * w + x;
+        if (!((c[-w - 1] | c[-w] | c[-w + 1] | c[-1] | c[1] | c[w - 1] |
+               c[w] | c[w + 1]) >> 24))
+            return *c;
+    }
+    for (int j = y > 0 ? -1 : 0; j <= (y + 1 < h ? 1 : 0); j++) {
+        const uint32_t *row = p + (size_t)(y + j) * w;
+        for (int i = x > 0 ? -1 : 0; i <= (x + 1 < w ? 1 : 0); i++) {
+            u32 v = row[x + i];
+            if (!(v >> 24))
+                continue;
+            r += v & 255; g += (v >> 8) & 255; b += (v >> 16) & 255; n++;
+        }
+    }
+    if (!n)
+        return p[(size_t)y * w + x];
+    return r / n | (g / n) << 8 | (b / n) << 16;
+}
+
 /* a w x h RGBA8 picture as a PICA texture; above cap (0: none) in either
- * direction it is box-filtered down by powers of two. The front end's UVs
- * are normalised (s = u / TW), so the smaller texture is transparent */
+ * direction it is box-filtered down by powers of two (alpha-weighted, so
+ * transparent texels add no colour). The front end's UVs are normalised
+ * (s = u / TW), so the smaller texture is transparent. Transparent texels
+ * take their neighbours' colour (edge_rgb) */
 static void *tex_create(const uint32_t *rgba, int w, int h, int cap)
 {
     int bx = 1, by = 1;
@@ -564,6 +598,17 @@ static void *tex_create(const uint32_t *rgba, int w, int h, int cap)
     while (cap && h / by > cap && !((h / by) & 1)) by <<= 1;
     int dw = w / bx, dh = h / by;
     int pw = dw < 8 ? 8 : dw, ph = dh < 8 ? 8 : dh;
+    static uint32_t *small;             /* the box-filtered picture */
+    static size_t small_n;
+    if ((bx > 1 || by > 1) && small_n < (size_t)dw * dh) {
+        free(small);
+        small_n = (size_t)dw * dh;
+        small = malloc(small_n * 4);
+        if (!small) {
+            small_n = 0;
+            return NULL;
+        }
+    }
     PTex *x = calloc(1, sizeof *x);
     if (!x)
         return NULL;
@@ -584,23 +629,33 @@ static void *tex_create(const uint32_t *rgba, int w, int h, int cap)
         while ((1 << sh) < bx * by) sh++;
         for (int y = 0; y < dh; y++)
             for (int xx = 0; xx < dw; xx++) {
-                u32 r = 0, g = 0, b = 0, al = 0;
+                u32 r = 0, g = 0, b = 0, al = 0, wr = 0, wg = 0, wb = 0;
                 for (int j = 0; j < by; j++) {
                     const uint32_t *q = rgba + (size_t)(y * by + j) * w + (size_t)xx * bx;
                     for (int i = 0; i < bx; i++) {
-                        u32 v = q[i];
-                        r += v & 255; g += (v >> 8) & 255; b += (v >> 16) & 255; al += v >> 24;
+                        u32 v = q[i], a = v >> 24;
+                        r += v & 255; g += (v >> 8) & 255; b += (v >> 16) & 255; al += a;
+                        wr += (v & 255) * a; wg += ((v >> 8) & 255) * a;
+                        wb += ((v >> 16) & 255) * a;
                     }
                 }
-                u32 v = (r >> sh) | (g >> sh) << 8 | (b >> sh) << 16 | (al >> sh) << 24;
-                d[tile_off(xx, y, pw, ph)] = to_pica(v);
+                /* colour weighted by alpha; the plain mean if all clear */
+                u32 v = al ? wr / al | (wg / al) << 8 | (wb / al) << 16
+                           : (r >> sh) | (g >> sh) << 8 | (b >> sh) << 16;
+                small[(size_t)y * dw + xx] = v | (al >> sh) << 24;
             }
-    } else {
-        int fx = pw / w, fy = ph / h;   /* small textures: each texel repeated */
-        for (int y = 0; y < ph; y++) {
-            const uint32_t *row = rgba + (size_t)(y / fy) * w;
-            for (int xx = 0; xx < pw; xx++)
-                d[tile_off(xx, y, pw, ph)] = to_pica(row[xx / fx]);
+        rgba = small;
+        w = dw;
+        h = dh;
+    }
+    int fx = pw / w, fy = ph / h;   /* small textures: each texel repeated */
+    for (int y = 0; y < ph; y++) {
+        const uint32_t *row = rgba + (size_t)(y / fy) * w;
+        for (int xx = 0; xx < pw; xx++) {
+            u32 v = row[xx / fx];
+            if (!(v >> 24))
+                v = edge_rgb(rgba, w, h, xx / fx, y / fy);
+            d[tile_off(xx, y, pw, ph)] = to_pica(v);
         }
     }
     GSPGPU_FlushDataCache(x->tex.data, (u32)pw * ph * 4);

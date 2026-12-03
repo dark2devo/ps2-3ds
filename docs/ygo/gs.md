@@ -315,7 +315,15 @@ runner never installs a back end (its output is unchanged).
   palette or TEXA -> RGBA8 tiled into linear memory, cached per (raw
   entry, its generation, a hash of the palette); 6 MB budget, LRU, freed
   only after the GPU finished the frame. Sizes below 8 are stretched,
-  sizes above `texmax` (256 by default) box-filtered down (`3ds.md`).
+  sizes above `texmax` (256 by default) box-filtered down (`3ds.md`),
+  alpha-weighted. Fully transparent texels (alpha 0) get the average
+  colour of their non-transparent neighbours (8-neighbourhood; alpha
+  unchanged): the PICA filters straight colour, and at `res=native`
+  most sprites are drawn at half size, so bilinear samples fall between
+  texels and an opaque edge texel was mixed with the transparent one's
+  own RGB (often a blue colour key in the CLUT) -- a blue fringe on the
+  button icons. The alpha test and the blend weights see the same
+  alpha as before.
 * **Colour and alpha**: the GS's 0x80 = 1.0 alpha is stored doubled in
   the targets; the combiner outputs alpha x2 (MODULATE with TCC x4), so
   SRC/DST_ALPHA and the alpha test (reference doubled) work on GS values.
