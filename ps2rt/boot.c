@@ -94,13 +94,94 @@ unsigned ps2rt_parse_trace(const char *s)
 /* ---- probes: log entries of chosen functions --------------------------- */
 
 int rt_probe;
+static int probe_on;            /* --probe given */
 static uint32_t probes[64];
 static int nprobes, probe_all;
 static uint64_t probe_from;     /* "...@VSYNC": log from that vsync on */
 
+/* ---- the stall sampler (ps2rt_sample_begin/end, from a host thread) ----
+ * While it runs every recompiled function entry (EE_FUNC_ENTRY, through
+ * rt_probe) counts itself in a small table: the hottest functions of a
+ * stretch in which the EE got nowhere. Off, it costs nothing beyond the
+ * rt_probe test every entry already has. */
+#define SAMP_N 256              /* power of two */
+static struct { uint32_t addr, ra, n; } samp[SAMP_N];
+static volatile int samp_on;
+static uint32_t samp_total, samp_lost;
+static uint64_t samp_cycles;
+static uint32_t samp_vsync, samp_syscalls, samp_syncs;
+
+static void samp_add(uint32_t addr, uint32_t ra)
+{
+    samp_total++;
+    uint32_t h = (addr >> 2) * 2654435761u;
+    for (int k = 0; k < 8; k++) {
+        uint32_t i = (h >> 24 ^ (uint32_t)k) & (SAMP_N - 1);
+        if (samp[i].addr == addr || !samp[i].n) {
+            samp[i].addr = addr;
+            samp[i].ra = ra;
+            samp[i].n++;
+            return;
+        }
+    }
+    samp_lost++;
+}
+
+void ps2rt_sample_begin(void)
+{
+    memset(samp, 0, sizeof samp);
+    samp_total = samp_lost = 0;
+    samp_cycles = rt_cycles;
+    samp_vsync = rt.vsync_count;
+    samp_syscalls = rt.syscalls;
+    samp_syncs = rt.gs_syncs;
+    samp_on = 1;
+    rt_probe = 1;
+}
+
+/* a guess at the current EE thread's callers: return addresses on its
+ * stack (sched.c's backtrace, for any thread) */
+void rt_backtrace_cur(void);
+
+void ps2rt_sample_end(const char *what, unsigned ms_since_vsync, int stack)
+{
+    rt_probe = probe_on;
+    samp_on = 0;
+    RtThread *t = rt.cur;
+    const EECtx *c = t ? &t->ctx : rt.poll_ctx;
+    rt_log("stall: %s, %u ms since vsync %u (now %u): EE cycles +%llu, "
+           "syscalls +%u (last %d at %08x), GS syncs +%u, function entries "
+           "%u; thread %d%s, pc %08x ra %08x sp %08x\n", what,
+           ms_since_vsync, samp_vsync, rt.vsync_count,
+           (unsigned long long)(rt_cycles - samp_cycles),
+           rt.syscalls - samp_syscalls, rt.last_syscall, rt.last_syscall_pc,
+           rt.gs_syncs - samp_syncs, samp_total,
+           t ? rt_thread_id(t) : 0, rt.in_irq ? " (irq)" : "",
+           c ? c->pc : 0, c ? c->r[31].w[0] : 0, c ? c->r[29].w[0] : 0);
+    /* the 8 most entered functions, with the return address one of the
+     * entries had */
+    for (int r = 0; r < 8; r++) {
+        int b = -1;
+        for (int i = 0; i < SAMP_N; i++)
+            if (samp[i].n && (b < 0 || samp[i].n > samp[b].n))
+                b = i;
+        if (b < 0)
+            break;
+        rt_log("stall:   %08x x%u (ra %08x)\n", samp[b].addr, samp[b].n,
+               samp[b].ra);
+        samp[b].n = 0;
+    }
+    if (samp_lost)
+        rt_log("stall:   (%u entries not counted: table full)\n", samp_lost);
+    if (stack && t)
+        rt_backtrace_cur();
+}
+
 void rt_func_entry(EECtx *ctx, uint32_t addr)
 {
-    if (rt.vsync_count < probe_from)
+    if (samp_on)
+        samp_add(addr, ctx->r[31].w[0]);
+    if (!probe_on || rt.vsync_count < probe_from)
         return;
     if (!probe_all) {
         int i;
@@ -120,7 +201,7 @@ static void parse_probes(const char *s)
 {
     if (!s)
         return;
-    rt_probe = 1;
+    rt_probe = probe_on = 1;
     if (strchr(s, '@'))
         probe_from = strtoull(strchr(s, '@') + 1, NULL, 0);
     if (!strncmp(s, "all", 3)) {

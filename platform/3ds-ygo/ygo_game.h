@@ -17,4 +17,11 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom);
 /* Code size and free memory, to the log (stdout) and the bottom console. */
 void ygo_game_report_memory(const char *when);
 
+/* the log (log3ds.c): stdout appended to path through a ring in memory
+ * that a thread writes to the SD card, so that a slow SD write never
+ * holds up the game; sync writes what is pending from the caller */
+int ygo_log_open(const char *path);
+void ygo_log_sync(void);
+void ygo_log_close(void);
+
 #endif

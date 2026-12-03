@@ -76,4 +76,14 @@ void ps2rt_gs_sync(void);
 int ps2rt_frame_shown(void);
 void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len);
 
+/* the stall sampler, for a platform watchdog thread: between begin and
+ * end every recompiled function entry counts itself; end logs "stall:"
+ * lines -- what (the caller's words), the EE's progress since begin
+ * (cycles, syscalls and the last one, GS syncs, function entries), the
+ * running EE thread's pc/ra/sp, the 8 most entered functions with a
+ * caller each, and with stack != 0 return addresses on the thread's
+ * stack. Free when not sampling. */
+void ps2rt_sample_begin(void);
+void ps2rt_sample_end(const char *what, unsigned ms_since_vsync, int stack);
+
 #endif

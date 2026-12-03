@@ -178,6 +178,9 @@ void ee_syscall(EECtx *ctx, uint32_t pc, uint32_t code)
     (void)code;
     int32_t num = ctx->r[3].sw[0];
     rt_cycles += RT_SYSCALL_CYCLES;
+    rt.syscalls++;
+    rt.last_syscall = num;
+    rt.last_syscall_pc = pc;
     if (RT_TRACING(RT_T_SYSCALL))
         rt_trace(RT_T_SYSCALL, "syscall %d (%x, %x, %x, %x) at %08x ra %08x "
                  "thread %d\n", num, ctx->r[4].w[0], ctx->r[5].w[0],

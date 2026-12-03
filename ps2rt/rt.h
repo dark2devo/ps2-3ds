@@ -195,6 +195,12 @@ typedef struct Rt {
     uint64_t clock_hz;
     uint64_t io_ticks[2], io_bytes[2];
     uint32_t io_calls[2], io_slow;
+
+    /* for the stall sampler (ps2rt_sample_end): EE syscalls so far, the
+     * last one's number and address */
+    uint32_t syscalls;
+    int32_t  last_syscall;
+    uint32_t last_syscall_pc;
 } Rt;
 
 extern Rt rt;

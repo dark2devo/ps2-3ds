@@ -296,7 +296,7 @@ int main(void)
         logPrintf("game: booting the recompiled SLUS_209.40\n");
         fclose(s_log);
         s_log = NULL;
-        if (!freopen(LOG_PATH, "a", stdout)) {
+        if (ygo_log_open(LOG_PATH)) {
             topConsole();
             printf("\n Cannot write %s\n", LOG_PATH);
             waitForExit();
@@ -315,7 +315,7 @@ int main(void)
                 gspWaitForVBlank();
             }
         }
-        fclose(stdout);
+        ygo_log_close();
         gfxExit();
         return rc;
     }

@@ -414,6 +414,14 @@ void rt_sched_run(void)
     }
 }
 
+/* the running EE thread's guessed callers (the stall sampler) */
+void rt_backtrace_cur(void)
+{
+    RtThread *t = rt.cur;
+    if (t)
+        backtrace(&t->ctx, t->stack + t->stack_size);
+}
+
 void rt_dump_threads(void)
 {
     dump_threads();

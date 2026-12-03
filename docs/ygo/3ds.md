@@ -59,9 +59,11 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   the disc folder, not in it, because cdvd.c maps every file under
   `YGOCMC/` onto the virtual disc). An empty card makes the game offer to
   create its system save data; A answers yes.
-* **Log**: stdout is reopened on `sdmc:/ygocmc_log.txt` (ps2rt's log, the
-  memory report, a speed line per second); stderr stays the bottom-screen
-  console.
+* **Log**: stdout goes to `sdmc:/ygocmc_log.txt` (ps2rt's log, the
+  memory report, a speed line per second) through a 256 KB ring in memory
+  that a thread of its own writes to the SD card every 100 ms
+  (`log3ds.c`): printf never waits for the card. stderr stays the
+  bottom-screen console.
 * **Clock**: `svcGetSystemTick` (268 111 856 Hz), handed to ps2rt as
   `Ps2rtConfig.clock` for the time split.
 * **GS on the GPU** (default; `gs.md`, "The PICA200 back end"): the
@@ -70,9 +72,27 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   R held at boot, or `gs=sw` in `sdmc:/ygocmc_config.txt`, keeps the
   software GS below. The config file also takes `vsyncs=N` (stop there)
   and `shots=V1,V2,...` (`sdmc:/ygocmc_shot_VVVVV.ppm` of the presented
-  picture, either GS), for unattended runs. The citro3d frame is ended
-  early when the vertex arena or the 1 MB GPU command buffer is nearly
-  full (a screen of ~5 500 batches a frame overflowed it once).
+  picture, either GS), for unattended runs. The vertex arena has two
+  segments of 1.5 MB (49 152 vertices each; 16-bit indices address one):
+  when the first fills, the vertex buffer is switched to the second in
+  the same frame. Only when both are full, or the index arena or the 1 MB
+  GPU command buffer is nearly full (a screen of ~5 500 batches a frame
+  overflowed it once), is the citro3d frame ended early and a new one
+  begun ("splits" in the speed log): the GPU finishes what was drawn,
+  and everything after is set up again from scratch (target and depth
+  buffer, scissor, depth/alpha test, blending, combiner, textures). The
+  first 16 splits are logged with their cause,
+
+      gspica: frame split (vertex arena full: 98301 vertices, 140022 indices, command buffer 51234 of 262144 words)
+
+  On hardware, splits (one segment then) came in the heavy 3D frames
+  between Entrance Hall and the Area 1 arena, where the user once saw the
+  screen blink white with a white triangle on a dark background. Not
+  reproduced: the split path keeps all the state as far as can be seen,
+  and the game itself fades that scene through white (vsync ~6340-6370 on
+  the PC: a white 640x448 strip of two triangles, alpha rising to 0x80,
+  over the arena). If it comes back, whether the log shows a
+  `frame split` there tells the two apart.
 * **Render resolution** (`res=native`, the default): the render targets
   are 512x256 and the GS's 640x448 frame is drawn into them at
   0.5 x 240/448, i.e. at the 320x240 the picture area shows, pixel for
@@ -331,10 +351,55 @@ The disc's host files stay open (up to 8) and unbuffered, so a read of n
 sectors is one read call on the SD card (`cdvd.c`). Before, every read of
 a different file than the last one reopened it, and stdio's 1 KB buffer
 split a 2.6 MB read into ~2 600 file-system requests: free on a PC and in
-Azahar, slow on a console's SD card. Two stalls of 17-21 s with one vsync,
-EE+runtime 100 % and nothing drawn, in Free Battle's Select Area, were
-seen on hardware in three of four runs (`hwlogs/`, not committed); the
-`slow io` lines tell whether disc or memory-card I/O is the cause.
+Azahar, slow on a console's SD card.
+
+**The 17-21 s stalls were the log.** Two stalls with one vsync,
+EE+runtime 100 %, sound, GS and the VU thread idle and nothing drawn were
+seen on hardware in four of five runs (`hwlogs/`, not committed), around
+Free Battle's Select Area, and no `slow io` line came with them. The vsync
+and the speed report cannot tell a busy EE from a blocked main thread:
+vsyncs come from the EE's virtual clock (`rt_cycles`: 32 cycles per loop
+back edge, 200 per syscall, `RT_VSYNC_CYCLES` per field; `sched.c`
+`rt_events`), and the report is written from the vsync callback
+(`on_frame`) once a wall second has passed, so anything that holds the
+main thread outside the GS waits and the sound shows as one vsync and
+EE+runtime 100 %. Each of the eight stalls began with the report whose
+text took the log file past a 32 KB boundary (offsets 33 515, 65 549 /
+33 436, 65 877 / 65 783, 98 566 / 66 114, 98 450 bytes in runs 1, 2, 3
+and 5): the write that made the file grow into a new cluster blocked the
+main thread for 17-21 s (not every boundary did: the first two to four
+after ~40 s of play did, later ones not). Azahar and the PC runner show
+nothing like it (Azahar's 3.3 s interval is the first report, the boot).
+The log is now written by its own thread (above), and that thread logs any
+write of 100 ms or more:
+
+    log: SD write of 812 bytes at offset 32504 took 18120 ms
+
+If the ring (256 KB, ~4 minutes of speed reports) fills while a write
+waits, text is dropped and counted (`log: N bytes dropped (ring full)`).
+A disc read on the same card may still wait behind such a write: it would
+then show as a `slow io` line.
+
+**Stall watchdog.** A thread above the main thread on core 0 wakes every
+250 ms. When there has been no vsync for 1.5 s (outside `aptMainLoop`) it
+has ps2rt count every recompiled function entry for one 250 ms period
+(`ps2rt_sample_begin`/`_end`: `rt_probe`, which every generated function
+already tests on entry, so it costs nothing until then) and logs
+
+    stall: no vsync, 1750 ms since vsync 4385 (now 4385): EE cycles +0, syscalls +0 (last 60 at 002803a0), GS syncs +0, function entries 0; thread 1, pc 0028c860 ra 0018aac8 sp 01ffbe40
+    stall:   001a2b40 x51234 (ra 001a2c10)
+    ...
+    stall: over at vsync 4386, 19340 ms without a vsync
+
+-- the EE's progress during the period (virtual cycles, syscalls and the
+last one's number and address, GS-side syncs, function entries), the
+running EE thread's last known pc (set at indirect calls only), ra and
+sp, the eight most entered functions each with one caller, and (the first
+time in a stall) return addresses found on the thread's stack; again every
+4 s while the stall lasts (5 per stall, 40 per run). Reading it: function
+entries and cycles moving = the EE is busy in game code (the functions
+say where); everything at +0 = the main thread is held in host code (the
+last syscall, and `slow io` or `log:` lines, say which).
 
 The memory card's `sceMcGetInfo` walked the card's directory (an
 opendir and a stat per entry) on every call; the game polls it, ~25 times

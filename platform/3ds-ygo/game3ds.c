@@ -67,7 +67,7 @@ void __wrap_svcBreak(UserBreakType reason)
            "words); vsync %u\n", (int)reason, __builtin_return_address(0),
            (unsigned long)off, (unsigned long)size,
            (unsigned)rt.vsync_count);
-    fflush(stdout);
+    ygo_log_sync();
     __real_svcBreak(reason);
 }
 /* the memory card in slot 1 (ps2rt/memcard.c, created when missing):
@@ -604,11 +604,93 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
             pr * 100 / wall, snd * 100 / wall);
 }
 
+/* ---- the stall watchdog ----------------------------------------------- */
+
+/* A thread above the main thread on its core wakes every 250 ms. When no
+ * vsync has come for 1.5 s (outside aptMainLoop) it has ps2rt sample the
+ * EE for one period (ps2rt_sample_begin/end: every recompiled function
+ * entry counted) and logs "stall:" lines -- the EE's progress (cycles,
+ * syscalls, function entries), its pc/ra/sp, the most entered functions
+ * and the stack -- then again every 4 s while the stall lasts (5 at most
+ * per stall, 40 per run), and "stall: over" at the next vsync. Nothing
+ * runs on the main thread unless a stall is being sampled. */
+#define WD_PERIOD_NS (250 * 1000 * 1000LL)
+static volatile u64 s_wd_tick;          /* svcGetSystemTick at the last vsync */
+static volatile u32 s_wd_vsync;
+static volatile int s_wd_apt, s_wd_quit;
+static Thread s_wd_th;
+
+static void watchdog(void *arg)
+{
+    (void)arg;
+    u32 stall_v = ~0u;                  /* the vsync a stall began after */
+    u64 stall_t = 0, last = 0;
+    unsigned n_stall = 0, n_run = 0;
+    int sampling = 0;
+    while (!s_wd_quit) {
+        svcSleepThread(WD_PERIOD_NS);
+        u64 now = svcGetSystemTick(), t = s_wd_tick;
+        u32 v = s_wd_vsync;
+        if (sampling) {
+            sampling = 0;
+            ps2rt_sample_end("no vsync", (unsigned)((now - t) * 1000 /
+                                                    TICKS_PER_SEC),
+                             n_stall == 1);
+        }
+        if (stall_v != ~0u && v != stall_v) {
+            printf("stall: over at vsync %u, %u ms without a vsync\n",
+                   (unsigned)v, (unsigned)((t - stall_t) * 1000 /
+                                           TICKS_PER_SEC));
+            stall_v = ~0u;
+        }
+        if (!t || s_wd_apt || now - t < TICKS_PER_SEC * 3 / 2)
+            continue;
+        if (stall_v != v) {
+            stall_v = v;
+            stall_t = t;
+            n_stall = 0;
+        } else if (now - last < TICKS_PER_SEC * 4) {
+            continue;
+        }
+        if (n_stall >= 5 || n_run >= 40)
+            continue;
+        n_stall++;
+        n_run++;
+        last = now;
+        ps2rt_sample_begin();
+        sampling = 1;
+    }
+    if (sampling)
+        ps2rt_sample_end("no vsync (at exit)", 0, 0);
+}
+
+static void watchdog_start(void)
+{
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    s_wd_th = threadCreate(watchdog, NULL, 16 * 1024,
+                           prio > 0x18 ? prio - 1 : prio, 0, false);
+    if (!s_wd_th)
+        printf("stall watchdog: no thread\n");
+}
+
+static void watchdog_stop(void)
+{
+    if (!s_wd_th)
+        return;
+    s_wd_quit = 1;
+    threadJoin(s_wd_th, U64_MAX);
+    threadFree(s_wd_th);
+    s_wd_th = NULL;
+}
+
 /* ---- each vblank ------------------------------------------------------- */
 
 static void on_frame(uint32_t vsync, void *user)
 {
     (void)user;
+    s_wd_vsync = vsync;
+    s_wd_tick = svcGetSystemTick();
     read_input();
     /* aptMainLoop runs APT hooks on this thread (citro3d's saves the GPU
      * state on HOME or sleep): the GS work queued so far is done first
@@ -620,7 +702,11 @@ static void on_frame(uint32_t vsync, void *user)
     if (aptShouldJumpToHome() || aptShouldClose() || !aptIsActive())
         ps2rt_gs_sync();
     uint64_t t_apt = svcGetSystemTick();
-    if (!aptMainLoop()) {
+    s_wd_apt = 1;
+    int apt_ok = aptMainLoop();
+    s_wd_apt = 0;
+    s_wd_tick = svcGetSystemTick();
+    if (!apt_ok) {
         printf("APT: exit requested at vsync %u\n", (unsigned)vsync);
         rt.quit = 1;
         return;
@@ -662,7 +748,8 @@ static void at_exit(void)
     if (!s_running)
         return;
     s_running = 0;
-    fflush(stdout);
+    s_wd_apt = 1;                       /* waiting for START is no stall */
+    ygo_log_sync();
     fprintf(stderr, "\x1b[16;1H\x1b[31mThe game stopped (fatal error).\n"
             "See sdmc:/ygocmc_log.txt.\nPress START to exit.\x1b[0m");
     while (aptMainLoop()) {
@@ -816,7 +903,9 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     s_first = s_prev;
     s_running = 1;
     atexit(at_exit);
+    watchdog_start();
     int rc = ps2rt_run(&cfg);
+    watchdog_stop();
     s_running = 0;
     snd_exit();
     Snap end;
