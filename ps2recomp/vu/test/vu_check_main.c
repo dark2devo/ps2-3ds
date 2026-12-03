@@ -4,6 +4,9 @@
  *   vu_check cases <in> <out>   run recompiled modules on saved states
  *   vu_check float <in> <out>   evaluate float-model ops
  *
+ * VU_NATIVE=1 in the environment runs the native modules (vu_native.c),
+ * VU_NATIVE=2 runs both and reports differences (stderr, and a summary).
+ *
  * Formats are written/read by tools/ygo_vu_check.py (little endian).
  */
 #include <fenv.h>
@@ -33,6 +36,8 @@ void vu_xgkick(VUState *vu, uint16_t addr)
 {
     uint32_t a = addr & 0x3ffu, start = (uint32_t)g_klen, nb, ad = addr;
     int t;
+    if (vu_xgkick_tap)
+        vu_xgkick_tap(vu, addr);
     kput(&ad, 4);
     kput(&nb, 4);
     for (t = 0; t < 64; t++) {
@@ -111,6 +116,16 @@ static int run_cases(FILE *in, FILE *out)
     }
     (void)g_out;
     free(blob);
+    if (vu_native_mode) {
+        int k;
+        for (k = 0; k < VU_NATIVE_N; k++)
+            fprintf(stderr, "native %-26s ran %u declined %u checked %u "
+                    "differ %u\n", vu_native_name(k),
+                    (unsigned)vu_native_stats.ran[k],
+                    (unsigned)vu_native_stats.declined[k],
+                    (unsigned)vu_native_stats.checked[k],
+                    (unsigned)vu_native_stats.mismatched[k]);
+    }
     return 0;
 }
 
@@ -167,6 +182,10 @@ int main(int argc, char **argv)
     /* the FPU mode of the runners (the EE FPU chops): the fast mode's
      * float32 arithmetic relies on it, the exact model does not care */
     fesetround(FE_TOWARDZERO);
+    /* the native modules (vu_native.c) only with VU_NATIVE=1 (or 2: run
+     * both and compare, differences to stderr): the reference is the
+     * recompiled code */
+    vu_native_mode = getenv("VU_NATIVE") ? atoi(getenv("VU_NATIVE")) : 0;
     r = strcmp(argv[1], "float") == 0 ? run_float(in, out)
                                       : run_cases(in, out);
     fclose(in);

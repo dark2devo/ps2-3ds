@@ -52,6 +52,7 @@
 #include "ygo_game.h"
 #include "gs_hw.h"
 #include "gs_pica.h"
+#include "vu_state.h"
 
 #define INPUT_SCRIPT "sdmc:/ygocmc_input.txt"
 
@@ -686,9 +687,17 @@ static void watchdog_stop(void)
 
 /* ---- each vblank ------------------------------------------------------- */
 
+/* "vunative_from=V": the native VU modules from vsync V on (a before/after
+ * measurement in one run; with vunative=0 before it) */
+static uint32_t s_native_from;
+
 static void on_frame(uint32_t vsync, void *user)
 {
     (void)user;
+    if (s_native_from && vsync >= s_native_from && !vu_native_mode) {
+        vu_native_mode = 1;
+        printf("vunative: on at vsync %u\n", (unsigned)vsync);
+    }
     s_wd_vsync = vsync;
     s_wd_tick = svcGetSystemTick();
     read_input();
@@ -814,7 +823,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "Frame skip"); "res=native" (default: render targets at the
      * picture area's 320x240) or "res=full" (512x512, the GS frame at
      * 0.8 x 1); "texmax=N" (textures above N texels are box-filtered down
-     * to N; default 256 with res=native, 0 = no limit with res=full) */
+     * to N; default 256 with res=native, 0 = no limit with res=full);
+     * "vunative=0" runs the hot VU1 modules as recompiled instead of the
+     * hand-written C (docs/ygo/vu-microcode.md, "Native modules"),
+     * "vunative_from=V" switches them on at vsync V */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0;
     int res_full = 0, texmax = -1;
     FILE *cf = fopen(CONFIG_FILE, "r");
@@ -838,6 +850,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 res_full = 0;
             else if (!strncmp(line, "texmax=", 7))
                 texmax = atoi(line + 7);
+            else if (!strncmp(line, "vunative=", 9))
+                vu_native_mode = atoi(line + 9) ? 1 : 0;
+            else if (!strncmp(line, "vunative_from=", 14))
+                s_native_from = (uint32_t)strtoul(line + 14, NULL, 10);
             else if (!strncmp(line, "vsyncs=", 7))
                 cfg.max_vsyncs = strtoull(line + 7, NULL, 10);
             else if (!strncmp(line, "shots=", 6)) {
@@ -860,10 +876,11 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         texmax = 8;
     if (have_cfg)
         printf("config: %s: GS %s, threads %d, vsyncs %llu, %d shots, "
-               "prof %d, frameskip %d, res %s, texmax %d\n", CONFIG_FILE,
-               want_hw ? "hw" : "sw", want_threads,
+               "prof %d, frameskip %d, res %s, texmax %d, vunative %d\n",
+               CONFIG_FILE, want_hw ? "hw" : "sw", want_threads,
                (unsigned long long)cfg.max_vsyncs, s_nshots, cfg.prof_detail,
-               cfg.frameskip, res_full ? "full" : "native", texmax);
+               cfg.frameskip, res_full ? "full" : "native", texmax,
+               vu_native_mode);
     {
         /* the console, for logs from real hardware */
         bool n3ds = false;

@@ -170,6 +170,8 @@ static void fs_kick_serial(const uint8_t *mem, size_t start);
 void vu_xgkick(VUState *vu, uint16_t addr)
 {
     size_t start = addr & 0x3ffu;
+    if (vu_xgkick_tap)                     /* vu_native_mode 2 */
+        vu_xgkick_tap(vu, addr);
     if (threaded) {
         kick_queue(vu, start);
         return;

@@ -294,6 +294,20 @@ static void on_frame_prof(uint32_t vsync, void *user)
     }
 }
 
+/* the native VU modules: runs, declines (the recompiled block ran), and
+ * in check mode the runs compared and those that differed */
+static void native_report(void)
+{
+    for (int k = 0; k < VU_NATIVE_N; k++)
+        printf("vu native %-26s ran %u declined %u checked %u differ %u "
+               "exact-path vertices %u\n",
+               vu_native_name(k), (unsigned)vu_native_stats.ran[k],
+               (unsigned)vu_native_stats.declined[k],
+               (unsigned)vu_native_stats.checked[k],
+               (unsigned)vu_native_stats.mismatched[k],
+               (unsigned)vu_native_stats.exact_vtx[k]);
+}
+
 static void usage(void)
 {
     fprintf(stderr,
@@ -302,6 +316,7 @@ static void usage(void)
             "              [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR]\n"
             "              [--memcard DIR|none] [--wav FILE] [--profile N]\n"
             "              [--threads 1|2] [--frameskip]\n"
+            "              [--vu-native 0|1|check]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
     exit(64);
 }
@@ -331,6 +346,10 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--profile") && v)
             prof_every = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "--frameskip")) cfg.frameskip = 1;
+        else if (!strcmp(a, "--vu-native") && v) {
+            const char *m = argv[++i];
+            vu_native_mode = !strcmp(m, "check") ? 2 : atoi(m) ? 1 : 0;
+        }
         else if (!strcmp(a, "--threads") && v) {
             int n = atoi(argv[++i]);
             if (n != 1 && n != 2)
@@ -379,6 +398,8 @@ int main(int argc, char **argv)
     int rc = ps2rt_run(&cfg);
     if (prof_every)
         prof_report();
+    if (prof_every || vu_native_mode == 2)
+        native_report();
     if (wav_f)
         fclose(wav_f);
     return rc;

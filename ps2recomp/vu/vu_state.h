@@ -156,6 +156,31 @@ extern const uint32_t vu_nmodules;
 extern const uint16_t vu_pair_block[];   /* library pair -> block, 0xffff none */
 extern const uint32_t vu_lib_npairs;
 
+/* Native modules (vu_native.c): hand-written C for the hottest VU1
+ * modules, run by vu_exec instead of the generated block when one of them
+ * is entered at its start. vu_native_mode: 0 off, 1 on (default), 2 check
+ * (run both, compare the final state and the XGKICKed packets, keep the
+ * recompiled result; differences go to stderr and the stats). */
+#define VU_NATIVE_N        3
+#define VU_NATIVE_DECLINE  (-1)  /* the case is outside the native code */
+typedef int (*VUNativeFn)(VUState *vu);
+typedef struct VUNativeStats {
+    uint32_t ran[VU_NATIVE_N], declined[VU_NATIVE_N];
+    uint32_t checked[VU_NATIVE_N], mismatched[VU_NATIVE_N];
+    uint32_t exact_vtx[VU_NATIVE_N];   /* vertices outside the float bounds,
+                                          done with the fast mode's helpers
+                                          (the last of each run included) */
+} VUNativeStats;
+extern int vu_native_mode;
+extern VUNativeStats vu_native_stats;
+extern uint8_t vu_native_blk[VU_MAX_BLOCKS];   /* block -> native + 1, 0 */
+void vu_native_init(void);                     /* vu_reset calls it */
+const char *vu_native_name(int k);
+int vu_native_run(VUState *vu, int k, VUBlockFn ref, uint32_t base);
+/* check mode: called at each XGKICK of the recompiled run (the GS back
+ * end's vu_xgkick calls it when set) */
+extern void (*vu_xgkick_tap)(VUState *vu, uint16_t addr);
+
 #ifdef __cplusplus
 }
 #endif

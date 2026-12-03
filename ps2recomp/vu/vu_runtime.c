@@ -14,6 +14,17 @@ void vu_reset(VUState *vu, int unit)
     vu->micro_mask = unit ? 0x3fffu : 0x0fffu;
     vu->budget = 0x7fffffff;
     vu->umap_gen = 1;
+    vu_native_init();
+}
+
+/* the block at bi entered at off - lo: native or generated */
+static inline int run_block(VUState *vu, uint32_t bi, const VUBlock *b,
+                            uint32_t entry, uint32_t base)
+{
+    if (entry == 0 && vu_native_mode && bi < VU_MAX_BLOCKS &&
+            vu_native_blk[bi])
+        return vu_native_run(vu, vu_native_blk[bi] - 1, b->fn, base);
+    return b->fn(vu, entry, base);
 }
 
 void vu_map_code(VUState *vu, uint32_t micro_addr, uint32_t lib_off,
@@ -102,14 +113,14 @@ int vu_exec(VUState *vu, uint32_t pc)
             uint32_t c0 = vu->cycle;
             uint64_t x0 = vu_prof.excl ? *vu_prof.excl : 0;
             uint64_t t0 = vu_prof.clock();
-            r = b->fn(vu, off - b->lo, base);
+            r = run_block(vu, bi, b, off - b->lo, base);
             t0 = vu_prof.clock() - t0;
             if (vu_prof.excl)
                 t0 -= *vu_prof.excl - x0;
             prof_add(u - 1, vu->cycle - c0, t0);
         } else
 #endif
-        r = b->fn(vu, off - b->lo, base);
+        r = run_block(vu, bi, b, off - b->lo, base);
         if (r != VU_RET_JUMP)
             return r;
         pc = vu->tpc;
