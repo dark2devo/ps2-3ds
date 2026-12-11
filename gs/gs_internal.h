@@ -172,6 +172,8 @@ int gs_trx_key(u32 bp, u32 bw, int psm, u32 w, u32 h, u64 *key, u32 *gen);
 extern int gs_texpack_on;
 int gs_texpack_psm_ok(int psm);
 int gs_texpack_blit(const GSTransfer *t, u64 key);
+/* key's blocks at bp, none written after gen G (already in place) */
+int gs_texpack_unchanged(const GSTransfer *t, u64 key, u32 g);
 void gs_texpack_record(const GSTransfer *t, u64 key);
 
 /* gs_draw.c */

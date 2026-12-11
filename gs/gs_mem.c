@@ -494,8 +494,10 @@ static u32 tk_next;
 static void tk_begin(GSTransfer *t)
 {
     u64 total = (u64)t->w * t->h * (u32)trx_bits(t->psm);
-    t->kh[0] = 0x811c9dc5u ^ t->w;
-    t->kh[1] = 0x9e3779b9u ^ t->h;
+    /* the bytes alone (w and h go in at tk_key): another thread can hash
+     * a transfer's bytes without the GS's registers (gs_trx_hash) */
+    t->kh[0] = 0x811c9dc5u;
+    t->kh[1] = 0x9e3779b9u;
     t->kgot = 0;
     t->ktotal = (u32)(total / 8);
     /* whole words of whole pixels, from 0, 0 */
@@ -505,11 +507,9 @@ static void tk_begin(GSTransfer *t)
 /* two lanes, 16 bytes a step: a multiply-add and an xor-shift each (the
  * shift carries high bits down, so that changes only in high bits do not
  * cancel); about 3 instructions a word on the ARM11 */
-static void tk_hash(GSTransfer *t, const u8 *d, size_t n)
+static void tk_steps(u32 *pa, u32 *pb, const u8 *d, u32 k)
 {
-    u32 a = t->kh[0], b = t->kh[1], k, i, v[4];
-    if ((n & 3) || ((uintptr_t)d & 3)) { t->kok = 0; return; }
-    k = t->ktotal - t->kgot < n ? t->ktotal - t->kgot : (u32)n;
+    u32 a = *pa, b = *pb, i, v[4];
     for (i = 0; i + 16 <= k; i += 16) {
         memcpy(v, d + i, 16);
         a = (a ^ v[0]) * 0x9e3779b1u + v[1];
@@ -517,6 +517,60 @@ static void tk_hash(GSTransfer *t, const u8 *d, size_t n)
         b = (b ^ v[2]) * 0x85ebca77u + v[3];
         b ^= b >> 13;
     }
+    *pa = a;
+    *pb = b;
+}
+
+void gs_trx_hash(const u8 *d, size_t n, u32 h[2])
+{
+    h[0] = 0x811c9dc5u;
+    h[1] = 0x9e3779b9u;
+    tk_steps(&h[0], &h[1], d, (u32)n & ~15u);
+}
+
+static struct { const u8 *d; size_t n; u32 h[2]; } tk_hints[GS_TRX_HINTS];
+static int tk_nhints;
+
+void gs_trx_hint(const u8 *d, size_t n, const u32 h[2])
+{
+    if (tk_nhints < GS_TRX_HINTS) {
+        tk_hints[tk_nhints].d = d;
+        tk_hints[tk_nhints].n = n;
+        tk_hints[tk_nhints].h[0] = h[0];
+        tk_hints[tk_nhints].h[1] = h[1];
+        tk_nhints++;
+    }
+}
+
+void gs_trx_hints_clear(void)
+{
+    tk_nhints = 0;
+}
+
+/* a whole transfer of n bytes at d, hashed before (gs_trx_hint) */
+static int tk_hinted(GSTransfer *t, const u8 *d, size_t n)
+{
+    int i;
+    if (!t->kok || t->kgot || n != t->ktotal)
+        return 0;
+    for (i = 0; i < tk_nhints; i++)
+        if (tk_hints[i].d == d && tk_hints[i].n == n) {
+            t->kh[0] = tk_hints[i].h[0];
+            t->kh[1] = tk_hints[i].h[1];
+            t->kgot = t->ktotal;
+            gs_tp_stats.hinted++;
+            return 1;
+        }
+    return 0;
+}
+
+static void tk_hash(GSTransfer *t, const u8 *d, size_t n)
+{
+    u32 a = t->kh[0], b = t->kh[1], k, i, v[4];
+    if ((n & 3) || ((uintptr_t)d & 3)) { t->kok = 0; return; }
+    k = t->ktotal - t->kgot < n ? t->ktotal - t->kgot : (u32)n;
+    tk_steps(&a, &b, d, k);
+    i = k & ~15u;
     for (; i < k; i += 4) {
         memcpy(v, d + i, 4);
         a = (a ^ v[0]) * 0x9e3779b1u;
@@ -529,7 +583,10 @@ static void tk_hash(GSTransfer *t, const u8 *d, size_t n)
 
 static u64 tk_key(const GSTransfer *t)
 {
-    return (((u64)t->kh[0] << 32 | t->kh[1]) ^ ((u64)t->psm << 56) ^ ((u64)t->bw << 48)) | 1;
+    u32 a = t->kh[0] ^ (t->w * 0x9e3779b1u), b = t->kh[1] ^ (t->h * 0x85ebca77u);
+    a ^= a >> 15;
+    b ^= b >> 13;
+    return (((u64)a << 32 | b) ^ ((u64)t->psm << 56) ^ ((u64)t->bw << 48)) | 1;
 }
 
 static void tk_end(GSTransfer *t)
@@ -618,9 +675,22 @@ void gs_trx_write(const u8 *d, size_t n)
     if (gs_texpack_on && t->kok && t->kgot == 0 && n >= t->ktotal &&
         gs_texpack_psm_ok(t->psm)) {
         /* the whole transfer at hand: by its key, from the pack */
-        tk_hash(t, d, n);
+        if (!tk_hinted(t, d, n))
+            tk_hash(t, d, n);
         if (t->kok && t->kgot == t->ktotal) {
             u64 key = tk_key(t);
+            u64 k0;
+            u32 g;
+            if (gs_trx_key(t->bp, t->bw, t->psm, t->w, t->h, &k0, &g) &&
+                k0 == key && gs_texpack_unchanged(t, key, g)) {
+                /* the same texture, still in place since: nothing to
+                 * write (as a blit would, a new generation for it) */
+                t->x = 0;
+                t->y = t->h;
+                t->dir = 3;
+                tk_end(t);
+                return;
+            }
             if (gs_texpack_blit(t, key)) {
                 t->x = 0;
                 t->y = t->h;
@@ -636,7 +706,7 @@ void gs_trx_write(const u8 *d, size_t n)
             return;
         }
     }
-    if (t->kok) tk_hash(t, d, n);
+    if (t->kok && !tk_hinted(t, d, n)) tk_hash(t, d, n);
     trx_write(t, d, n);
     if (t->dir != 0) tk_end(t);
 }

@@ -293,6 +293,7 @@ typedef struct Snap {
     uint64_t vif1;                  /* prof>=1, threads=2: the VIF1 parser */
     uint64_t trx;                   /* host->local transfer bytes */
     uint64_t tp_hits, tp_bytes, tp_misses, tp_fails;   /* gs_tp_stats */
+    uint64_t tp_skips, tp_hinted;
     uint64_t io_ticks[2], io_bytes[2];  /* disc, memory card (rt.io_*) */
     uint32_t io_calls[2];
 } Snap;
@@ -586,6 +587,8 @@ static void snap(Snap *s)
     s->vif1 = rt.prof_vif1;
     s->trx = gs_get_stats()->transfers_bytes;
     s->tp_hits = gs_tp_stats.hits;
+    s->tp_skips = gs_tp_stats.skips;
+    s->tp_hinted = gs_tp_stats.hinted;
     s->tp_bytes = gs_tp_stats.hit_bytes;
     s->tp_misses = gs_tp_stats.misses;
     s->tp_fails = gs_tp_stats.check_fails;
@@ -761,10 +764,13 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
            (unsigned long long)(b->pica.clip_dropped - a->pica.clip_dropped),
            (unsigned long long)(b->pica.clip_overflow - a->pica.clip_overflow));
     if (b->trx != a->trx)
-        printf("  gs transfers %s: %llu KB; prepared %llu (%llu KB), not prepared %llu%s\n", what,
+        printf("  gs transfers %s: %llu KB; prepared %llu (%llu KB copied, %llu already "
+               "in place; %llu hashed by the VU thread), not prepared %llu%s\n", what,
                (unsigned long long)((b->trx - a->trx) >> 10),
                (unsigned long long)(b->tp_hits - a->tp_hits),
                (unsigned long long)((b->tp_bytes - a->tp_bytes) >> 10),
+               (unsigned long long)(b->tp_skips - a->tp_skips),
+               (unsigned long long)(b->tp_hinted - a->tp_hinted),
                (unsigned long long)(b->tp_misses - a->tp_misses),
                b->tp_fails != a->tp_fails ? ", CHECK FAILED" : "");
     if (b->pica.hle_batches + b->pica.hle_fallback != a->pica.hle_batches + a->pica.hle_fallback)

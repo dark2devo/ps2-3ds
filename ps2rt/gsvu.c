@@ -246,7 +246,7 @@ void vu_xgkick(VUState *vu, uint16_t addr)
 #define Q2_BATCH (8u << 10)         /* q2 data published at least this often */
 
 enum { R_PAD, R_UNP, R_MPGMAP, R_MPGCOPY, R_GIF, R_PRIV, R_VSYNC, R_VU1,
-       R_CALL, R_QUIT, R_KICK, R_HLE, R_UNPQ, R_VIFRAW };
+       R_CALL, R_QUIT, R_KICK, R_HLE, R_UNPQ, R_VIFRAW, R_TKHINT };
 
 typedef struct QHdr {
     uint32_t type, size;            /* size: the whole record */
@@ -381,6 +381,9 @@ static int q2_ready(void)
 /* ---- the GS stage (EE thread) ---- */
 
 /* one record of q2; 0 if there is none */
+/* the GS stage: hashes the VU thread made for the next R_GIF's IMAGE runs */
+static uint32_t tkh[GS_TRX_HINTS][4], tkh_n;
+
 static int q2_run(void)
 {
     uint32_t tail = q2.tail;
@@ -396,7 +399,21 @@ static int q2_run(void)
                       (unsigned)n, (unsigned)h->b);
         break;
     }
-    case R_GIF: gif_exec((int)h->a, d, h->b); break;
+    case R_GIF:
+        if (tkh_n) {
+            for (uint32_t i = 0; i < tkh_n; i++)
+                gs_trx_hint(d + tkh[i][0] * 16u, tkh[i][1] * 16u, &tkh[i][2]);
+            gif_exec((int)h->a, d, h->b);
+            gs_trx_hints_clear();
+            tkh_n = 0;
+        } else {
+            gif_exec((int)h->a, d, h->b);
+        }
+        break;
+    case R_TKHINT:
+        tkh_n = h->a < GS_TRX_HINTS ? h->a : GS_TRX_HINTS;
+        memcpy(tkh, d, tkh_n * 16u);
+        break;
     case R_HLE: hle_exec((const VuHleBatch *)(const void *)d); break;
     case R_PRIV: {
         uint64_t v;
@@ -935,14 +952,42 @@ static int gif_data_sig(int path, const uint8_t *p, uint32_t nqw)
     return sig;
 }
 
-/* GIF data reaching the GS (VU thread): its part in the register shadow */
+/*
+ * GIF data reaching the GS (VU thread): its part in the register shadow,
+ * and its IMAGE runs hashed for the GS stage (R_TKHINT ahead of the data:
+ * {qword offset, qwords, the hash} each). Area 1 sends ~35 MB of textures
+ * a second, all known to the pack; hashing them to find each was a third
+ * of the GS thread, which is the busier one. A run is hashed whole, so it
+ * helps only a transfer it holds exactly (gs_trx_hint checks).
+ */
+#define TKH_MIN 16u                 /* qwords: 256 bytes, as tk_begin */
 static void gif_data_apply(int path, const uint8_t *p, uint32_t nqw)
 {
     GifWalk *w = path == 2 ? &v2s : &v3s;
-    uint32_t i = 0;
+    uint32_t i = 0, run[GS_TRX_HINTS][4], nrun = 0;
     int sig = 0;
-    while (i < nqw)
-        i += gif_walk_step(w, p, ~0u, i, nqw - i, &sig, 1);
+    while (i < nqw) {
+        int img = w->active && w->flg == 2;
+        uint32_t c = gif_walk_step(w, p, ~0u, i, nqw - i, &sig, 1);
+        if (img && c >= TKH_MIN && nrun < GS_TRX_HINTS) {
+            run[nrun][0] = i;
+            run[nrun][1] = c;
+            gs_trx_hash(p + i * 16, c * 16u, &run[nrun][2]);
+            nrun++;
+        }
+        i += c;
+    }
+    if (nrun) {
+        uint32_t size = 16u + nrun * 16u;
+        uint8_t *q = q2_reserve(size);
+        QHdr *h = (QHdr *)(void *)q;
+        h->type = R_TKHINT;
+        h->size = size;
+        h->a = nrun;
+        h->b = 0;
+        memcpy(q + 16, run, nrun * 16u);
+        q2_commit(size);
+    }
 }
 
 /* XGKICK on the VU thread: the packet, copied out of VU1 memory */

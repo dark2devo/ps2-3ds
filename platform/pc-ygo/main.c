@@ -481,10 +481,14 @@ int main(int argc, char **argv)
     int rc = ps2rt_run(&cfg);
     if (texpack || tex_capture) {
         gs_texpack_close();
-        printf("texpack: %llu hits (%llu MB), %llu misses, %llu check fails; "
+        printf("texpack: %llu hits (%llu MB; %llu already in place, %llu MB), "
+               "%llu hashed before the GS stage, %llu misses, %llu check fails; "
                "%llu captured, %llu not whole blocks\n",
                (unsigned long long)gs_tp_stats.hits,
                (unsigned long long)(gs_tp_stats.hit_bytes >> 20),
+               (unsigned long long)gs_tp_stats.skips,
+               (unsigned long long)(gs_tp_stats.skip_bytes >> 20),
+               (unsigned long long)gs_tp_stats.hinted,
                (unsigned long long)gs_tp_stats.misses,
                (unsigned long long)gs_tp_stats.check_fails,
                (unsigned long long)gs_tp_stats.captured,

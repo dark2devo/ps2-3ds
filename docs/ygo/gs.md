@@ -143,6 +143,17 @@ same either way.
   6 % -> 41 % idle (uploads 56 % -> 24 % of it: the hash and the copy);
   not faster yet, the main thread is the bound (`perf.md`).
 
+The key is the transfer's bytes hashed from fixed seeds (tk_steps), with
+the width, height, PSM and BW mixed in at the end (tk_key): any thread
+that has the bytes can hash them. The VU thread does, for every IMAGE run
+of 256 bytes or more as it passes the GIF data on (R_TKHINT ahead of the
+R_GIF record in q2); the GS stage takes that hash for a transfer that run
+holds exactly (gs_trx_hint) instead of hashing it on the GS thread. Packs
+made before this key (commit e358516's) no longer match: build them again.
+A pack hit whose blocks are still in place since the same texture was
+put there is not copied again (gs_texpack_unchanged); in Area 1 that is
+rare (463 of 59 213: textures take turns in a shared VRAM area).
+
 ## Rasterizer
 
 Coordinates are the GS's: XYZ X/Y unsigned 12.4, minus XYOFFSET; pixel

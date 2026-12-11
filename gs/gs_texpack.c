@@ -162,6 +162,29 @@ int gs_texpack_blit(const GSTransfer *t, u64 key)
     return 1;
 }
 
+int gs_texpack_unchanged(const GSTransfer *t, u64 key, u32 g)
+{
+    const TpEntry *e;
+    const u16 *bo;
+    u32 i, bp = t->bp;
+    if (!tp_buf || tp_check)
+        return 0;
+    e = tp_find(key);
+    if (!e || e->psm != (u32)t->psm || e->bw != t->bw || e->w != t->w ||
+        e->h != t->h)
+        return 0;
+    bo = (const u16 *)(const void *)(tp_buf + e->offs);
+    for (i = 0; i < e->nblk; i++) {
+        u32 b = (bp + bo[i]) & (GS_BLOCKS - 1);
+        if (gs_blk_gen[b] > g || gs_page_cgen[b >> 5] > g)
+            return 0;
+    }
+    gs_tp_stats.hits++;
+    gs_tp_stats.skips++;
+    gs_tp_stats.skip_bytes += (u64)e->nblk * 256u;
+    return 1;
+}
+
 int gs_texpack_capture(const char *path)
 {
     cap_f = fopen(path, "ab");

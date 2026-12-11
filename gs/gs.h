@@ -221,8 +221,20 @@ const gs_stats *gs_get_stats(void);
 int gs_texpack_load(const char *path, int check);
 int gs_texpack_capture(const char *path);
 void gs_texpack_close(void);
+/* The transfer hash of n bytes (n a multiple of 16), the same as a
+ * host->local transfer of exactly those bytes gets: a thread that has the
+ * bytes before the GS stage (the VU thread) hashes them, and the GS stage
+ * is told so (gs_trx_hint) instead of hashing them itself. */
+void gs_trx_hash(const uint8_t *d, size_t n, uint32_t h[2]);
+/* the next gs_trx_write of exactly n bytes at d: their hash is h (up to
+ * GS_TRX_HINTS of them, until gs_trx_hints_clear) */
+#define GS_TRX_HINTS 8
+void gs_trx_hint(const uint8_t *d, size_t n, const uint32_t h[2]);
+void gs_trx_hints_clear(void);
 typedef struct gs_texpack_stats {
     uint64_t hits, misses, hit_bytes, check_fails;
+    uint64_t skips, skip_bytes;     /* hits already in place: not copied */
+    uint64_t hinted;                /* transfers hashed before the GS stage */
     uint64_t captured, capture_partial;
     uint32_t entries;
     uint64_t bytes;

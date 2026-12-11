@@ -1848,3 +1848,10 @@ memcpy calls (~800 -> ~300 ticks a call; ~625 calls a vsync) and its
 over-cautious bounds test (11 % of calls, with a matrix on the stack near
 the top of RAM, had gone to the original). Area 1 28.44 -> 29.34 vsync/s,
 menus 98.8 -> 102.9. The GS thread is now 92 % busy in Area 1.
+
+Texture transfers (Area 1: ~35 MB a second, all pack hits): hashing them
+was most of the GS thread's "upload" (a third of it), with the GS thread
+92 % busy. The VU thread hashes each IMAGE run as it passes the GIF data
+on (docs/ygo/gs.md, "Prepared textures"; a new key, so the pack is built
+again). Area 1 29.34 -> 29.91 vsync/s; GS thread 92 -> 61 % busy, VU
+thread 65 -> 87 %.
