@@ -1527,6 +1527,17 @@ the interrupt) before it goes on, so there is little EE work to overlap.
 More would need virtual time to run ahead of the drawing (an automatic
 frame skip, not more pictures). Not worth a non-exact mode.
 
+**The native VU1 modules in Azahar.** With `vunative=0` (the three
+hand-written modules off) Select Area runs 6.34 and Area 1 7.82 vsync/s
+against 8.26 and 9.62: VU1 ~111 -> ~77 ms a vsync in Select Area. In
+Azahar, which charges by instruction, the native modules pay far more
+than the PC's -25 % suggested (the generated code's per-pair work).
+**TRANS_MP native** (TRANS_MVP_SCALE without the colours; check mode over
+the route 0 differences): menus 63.3 -> 66.2, Select Area 8.26 -> 8.52,
+Area 1 9.62 -> 9.86 vsync/s. FOG_LINEAR's generated code is already lean
+(17 inline helpers, no pipelines); TEXGEN_SPHERICAL (rsqrt Q, erleng P,
+software-pipelined by a vertex) is the next candidate.
+
 Texture creation (the new-area spikes, e.g. 27 % of the GS thread for a
 second at vsync 4485) is 1.4 % of the GS thread over the run: smaller or
 16-bit textures would shorten those moments, not raise the steady speed,

@@ -306,7 +306,9 @@ byte-identical between `ygo_pc` and `ygo_pc_exact`.
 `ps2recomp/vu/vu_native.c`: hand-written C for the three modules that
 take ~72 % of VU1's time on the 3D screens (Select Area, the loading
 screens): TRANS_MVP_SCALE (library `0x007e0`), LIGHT_INFINITE_4_MC_AD
-(`0x05de0`) and VIEWPORT_KICK_END_ARRAY (`0x0b1b0`). Each is a block of
+(`0x05de0`) and VIEWPORT_KICK_END_ARRAY (`0x0b1b0`); and TRANS_MP
+(`0x01120`, TRANS_MVP_SCALE without the colours, its matrix at qwords
+12..15), added 2026-12-11. Each is a block of
 its own with one entry; `vu_exec` runs the native function instead of the
 generated block when it enters that block at its start (`run_block`). The
 identity is the library offset the upload map gives for the address,
@@ -362,6 +364,9 @@ printed at exit); `vu_check` with `VU_NATIVE=1|2` in the environment
 test the generated code); 3DS: `vunative=0` in `sdmc:/ygocmc_config.txt`,
 `vunative_from=V` to switch them on at vsync V (a before/after in one
 run).
+
+**TRANS_MP checked** the same way (2026-12-11, vsyncs 0..6600): 194 406
+runs compared, 0 differences, 0 declined.
 
 **Checked**: `ygo_pc --vu-native check` over the Free Battle route to the
 duel arena (`freebattle_psv.txt`, vsyncs 0..6600): 481 483

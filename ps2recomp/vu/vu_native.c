@@ -314,6 +314,154 @@ static int nat_trans_mvp_scale(VUState *vu)
     return VU_RET_JUMP;
 }
 
+/* ---- TRANS_MP (library 0x01120) ---------------------------------------
+ *
+ * TRANS_MVP_SCALE without the colours: the matrix at qwords 12..15 (vi05
+ * = 12), batch header at TOP +0.x count n, +1.x positions (in place),
+ * +1.w STQ out (z = Q, w = 0). Per vertex p = M p (w = 1 implied), clip
+ * codes, Q = 1/p.w. Pairs of vertices, the same clip bookkeeping into
+ * qword 32 and the jump list pointer parked in qword 77.x. The prologue's
+ * "add.xyzw vf00,vf00,vfNN" pairs only take time (vf00 is constant, the
+ * fast mode keeps no MAC/status flags for them). Pairs: 27 + 18 per loop
+ * + 16 (15 when the count was even and reached 0); the first div at 18.
+ */
+static int nat_trans_mp(VUState *vu)
+{
+    uint32_t *m = vu->mem.w;
+    const uint32_t c0 = vu->cycle;
+    const uint16_t vi1 = vu->vi[1], vi3 = vu->vi[3];
+    uint16_t n, pos0, stq0, vi4, vi9 = 63, vi14 = 0, v1, vi2f;
+    uint32_t pos, stq, k, P, j, l, clip, q = 0, st, sticky = 0, lst = 0;
+    uint32_t mat[4][4], a0b[4], accb[4] = {0}, raw5[4], none[4];
+    float mf[4][4], a0[4];
+    int s, fast = 1;
+
+    if (vu->data_mask != 0x3fffu || ((vi3 + 1u) & 0x3ffu) == 77u)
+        return VU_NATIVE_DECLINE;
+    n = (uint16_t)m[QWI(vi3)];
+    pos0 = (uint16_t)m[QWI(vi3 + 1u)];
+    stq0 = (uint16_t)m[QWI(vi3 + 1u) + 3];
+    s = (int16_t)(uint16_t)(n - 2u);
+    k = s > 0 ? ((uint32_t)s + 1u) / 2u : 0u;
+    P = 2u + 2u * k;
+    pos = pos0 & 0x3ffu;
+    stq = stq0 & 0x3ffu;
+    if (P > 1000u || pos + P + 1u > 1024u || stq + P > 1024u ||
+            !disj(pos, P + 1u, stq, P))
+        return VU_NATIVE_DECLINE;
+    for (l = 0; l < 2; l++) {
+        uint32_t f = l ? 77u : 32u;
+        if (!outside(f, pos, P + 1u) || !outside(f, stq, P) ||
+                !outside(f, 12u, 4u))
+            return VU_NATIVE_DECLINE;
+    }
+    /* the matrix is read once, before any store: not inside the buffers */
+    if (!disj(12u, 4u, pos, P + 1u) || !disj(12u, 4u, stq, P))
+        return VU_NATIVE_DECLINE;
+    if (k > 0 && vu->budget < (int32_t)(k - 1u))
+        return VU_NATIVE_DECLINE;
+    /* the first div is at pair 18 */
+    if (!settle(vu, c0 + 18u))
+        return VU_NATIVE_DECLINE;
+
+    m[QWI(77)] = vi1;                                    /* isw.x vi01,77 */
+    for (l = 0; l < 4; l++) {
+        mat[0][l] = m[QWI(12) + l];                      /* vf01 */
+        mat[1][l] = m[QWI(13) + l];                      /* vf02 */
+        mat[2][l] = m[QWI(14) + l];                      /* vf03 */
+        mat[3][l] = m[QWI(15) + l];                      /* vf04 */
+        a0b[l] = vu_xadd(0u, mat[3][l]);                 /* adda vf29,vf04 */
+    }
+    /* bounds: matrix and position < 2^40 (p < 2^82) */
+    for (j = 0; j < 4; j++)
+        for (l = 0; l < 4; l++) {
+            fast &= !BIG(mat[j][l], E40);
+            mf[j][l] = fl(mat[j][l]);
+        }
+    for (l = 0; l < 4; l++)
+        a0[l] = fl(a0b[l]);
+    vi4 = (uint16_t)m[QWI(vi1)];
+    clip = vu->clip;
+    for (j = 0; j < P; j++) {
+        uint32_t *pv = m + (pos + j) * 4u, *sv = m + (stq + j) * 4u, bits = 0;
+        if (fast && j + 1u < P && !BIG(pv[0], E40) && !BIG(pv[1], E40) &&
+                !BIG(pv[2], E40)) {
+            float x = fl(pv[0]), y = fl(pv[1]), z = fl(pv[2]), r[4], aw;
+            for (l = 0; l < 4; l++) {
+                r[l] = FZ(FZ(FZ(a0[l] + mf[0][l] * x) + mf[1][l] * y) +
+                          mf[2][l] * z);
+                pv[l] = fb(r[l]);
+            }
+            /* vu_clipbits: |p| > |w| per lane (no exponent-0 values here) */
+            aw = r[3] < 0.0f ? -r[3] : r[3];
+            for (l = 0; l < 3; l++) {
+                if (r[l] > aw)
+                    bits |= 1u << (2 * l);
+                else if (r[l] < -aw)
+                    bits |= 2u << (2 * l);
+            }
+        } else {
+            /* trans_x without the colour (a scratch colour, unused) */
+            memset(none, 0, sizeof none);
+            trans_x(mat, a0b, none, pv, none, accb);
+            vu_native_stats.exact_vtx[3]++;
+            bits = vu_clipbits(pv[0], pv[1], pv[2], pv[3]);
+        }
+        clip = ((clip << 6) | bits) & 0xffffffu;
+        v1 = (uint16_t)(clip & 0xfffu);
+        if (j == 0) {
+            vi14 = (uint16_t)(v1 & 63u);
+            vi9 = (uint16_t)(v1 & 63u);
+        } else {
+            vi9 &= v1;
+            vi14 |= v1;
+        }
+        q = vu_xdiv(VU_ONE, pv[3], &st);
+        sticky |= st;
+        lst = st;
+        sv[2] = vu_xadd(0u, q);                          /* addq.z vf08 */
+        sv[3] = 0u;                                      /* vf08.w = 0 */
+    }
+    memcpy(raw5, m + (pos + P) * 4u, 16);                /* read-ahead */
+    vi2f = (uint16_t)(n - P);
+    if (vi2f != 0)
+        vi14 &= 4032u;
+    m[QWI(32) + 1] = vi9;
+    m[QWI(32)] = vi14;
+
+    setvq(vu, 1, mat[0]);
+    setvq(vu, 2, mat[1]);
+    setvq(vu, 3, mat[2]);
+    setvq(vu, 4, mat[3]);
+    setvq(vu, 5, raw5);
+    vu->vf[8].u[2] = vu_xadd(0u, q);
+    vu->vf[8].u[3] = 0u;
+    setvq(vu, 19, m + (pos + P - 1u) * 4u);
+    setvf(vu, 29, 0u, 0u, 0u, 0u);
+    memcpy(vu->acc.u, accb, 16);
+    vu->vi[1] = (uint16_t)((uint16_t)m[QWI(77)] + 1u);
+    vu->vi[2] = vi2f;
+    vu->vi[4] = vi4;
+    vu->vi[5] = 4032u;
+    vu->vi[8] = (uint16_t)(stq0 + P);
+    vu->vi[9] = vi9;
+    vu->vi[13] = (uint16_t)(pos0 + P + 1u);
+    vu->vi[14] = vi14;
+    vu->vi[15] = (uint16_t)(pos0 + P);
+    vu->clip = clip;
+    vu->q = q;
+    vu->q_next = q;
+    vu->q_flags = lst;
+    vu->q_busy = 0;
+    vu->q_ready = c0 + 27u + 18u * k + 7u;
+    vu->status = (vu->status & ~0x30u) | lst | (sticky << 6);
+    vu->cycle = c0 + 27u + 18u * k + (vi2f == 0 ? 15u : 16u);
+    if (k > 0)
+        vu->budget -= (int32_t)(k - 1u);
+    vu->tpc = ((uint32_t)vi4 * 8u) & vu->micro_mask;
+    return VU_RET_JUMP;
+}
+
 /* ---- LIGHT_INFINITE_4_MC_AD (library 0x05de0) --------------------------
  *
  * Four infinite lights, material colour as ambient and diffuse. Batch
@@ -687,6 +835,7 @@ static const struct {
     { 0x05de0, 0x060d0, "LIGHT_INFINITE_4_MC_AD", nat_light_inf4_mc_ad },
     { 0x0b1b0, 0x0b350, "VIEWPORT_KICK_END_ARRAY",
       nat_viewport_kick_end_array },
+    { 0x01120, 0x01310, "TRANS_MP", nat_trans_mp },
 };
 
 /* per block: native index + 1, 0 = none */
