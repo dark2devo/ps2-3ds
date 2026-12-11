@@ -167,6 +167,13 @@ u32 gs_rect_newest(u32 bp, u32 bw, int psm, int x0, int x1, int y0, int y1);
  * blocks hold those bytes while none was written after gen. 0: none. */
 int gs_trx_key(u32 bp, u32 bw, int psm, u32 w, u32 h, u64 *key, u32 *gen);
 
+/* gs_texpack.c: a whole transfer's key -- its blocks copied from the pack
+ * (1), or 0; a transfer just written, to the capture file */
+extern int gs_texpack_on;
+int gs_texpack_psm_ok(int psm);
+int gs_texpack_blit(const GSTransfer *t, u64 key);
+void gs_texpack_record(const GSTransfer *t, u64 key);
+
 /* gs_draw.c */
 void gs_vertex_kick(int draw);
 

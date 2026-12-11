@@ -239,6 +239,10 @@ void vu_xgkick(VUState *vu, uint16_t addr)
 #define Q1_SIZE  (4u << 20)
 #define Q2_SIZE  (2u << 20)
 #define Q_CHUNK  (64u << 10)        /* the most data in one record */
+/* GIF data: a DMA tag's IMAGE data in one record up to this, so that the
+ * GS stage gets a whole texture transfer at once (gs_texpack.c needs its
+ * hash before it writes; Area 1's largest: 256 KB) */
+#define GIF_CHUNK (512u << 10)
 #define Q2_BATCH (8u << 10)         /* q2 data published at least this often */
 
 enum { R_PAD, R_UNP, R_MPGMAP, R_MPGCOPY, R_GIF, R_PRIV, R_VSYNC, R_VU1,
@@ -1064,7 +1068,7 @@ void rt_gif(int path, const uint8_t *p, uint32_t nqw)
     if (gif_data_sig(path, p, nqw))
         irq_due_sig = 1;
     while (nqw) {
-        uint32_t k = nqw < Q_CHUNK / 16 ? nqw : Q_CHUNK / 16;
+        uint32_t k = nqw < GIF_CHUNK / 16 ? nqw : GIF_CHUNK / 16;
         q1_put(R_GIF, (uint32_t)path, k, p, k * 16);
         p += k * 16;
         nqw -= k;

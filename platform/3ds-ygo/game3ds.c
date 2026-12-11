@@ -108,6 +108,7 @@ static unsigned s_presents;
  * sdmc:/ygocmc_config.txt says "gs=sw" */
 static int s_hw;
 #define CONFIG_FILE "sdmc:/ygocmc_config.txt"
+#define TEXPACK_FILE "sdmc:/ygocmc_texpack.bin"   /* tools/ygo_texpack.py */
 #define MAX_SHOTS 32
 static uint32_t s_shots[MAX_SHOTS];
 static int s_nshots, s_shot_next;
@@ -289,6 +290,7 @@ typedef struct Snap {
     uint64_t cat[GS_CAT_N], cat_sw; /* prof>=1: the GS stage by part (gs.h) */
     uint64_t vif1;                  /* prof>=1, threads=2: the VIF1 parser */
     uint64_t trx;                   /* host->local transfer bytes */
+    uint64_t tp_hits, tp_bytes, tp_misses, tp_fails;   /* gs_tp_stats */
     uint64_t io_ticks[2], io_bytes[2];  /* disc, memory card (rt.io_*) */
     uint32_t io_calls[2];
 } Snap;
@@ -581,6 +583,10 @@ static void snap(Snap *s)
     s->cat_sw = gs_cat_switches;
     s->vif1 = rt.prof_vif1;
     s->trx = gs_get_stats()->transfers_bytes;
+    s->tp_hits = gs_tp_stats.hits;
+    s->tp_bytes = gs_tp_stats.hit_bytes;
+    s->tp_misses = gs_tp_stats.misses;
+    s->tp_fails = gs_tp_stats.check_fails;
     memcpy(s->io_ticks, rt.io_ticks, sizeof s->io_ticks);
     memcpy(s->io_bytes, rt.io_bytes, sizeof s->io_bytes);
     memcpy(s->io_calls, rt.io_calls, sizeof s->io_calls);
@@ -753,7 +759,12 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
            (unsigned long long)(b->pica.clip_dropped - a->pica.clip_dropped),
            (unsigned long long)(b->pica.clip_overflow - a->pica.clip_overflow));
     if (b->trx != a->trx)
-        printf("  gs transfers %s: %llu KB\n", what, (unsigned long long)((b->trx - a->trx) >> 10));
+        printf("  gs transfers %s: %llu KB; prepared %llu (%llu KB), not prepared %llu%s\n", what,
+               (unsigned long long)((b->trx - a->trx) >> 10),
+               (unsigned long long)(b->tp_hits - a->tp_hits),
+               (unsigned long long)((b->tp_bytes - a->tp_bytes) >> 10),
+               (unsigned long long)(b->tp_misses - a->tp_misses),
+               b->tp_fails != a->tp_fails ? ", CHECK FAILED" : "");
     if (b->pica.hle_batches + b->pica.hle_fallback != a->pica.hle_batches + a->pica.hle_fallback)
         printf("  vu hle %s: %llu batches (%llu vertices, %llu uniform sets), %llu as packets\n", what,
                (unsigned long long)(b->pica.hle_batches - a->pica.hle_batches),
@@ -1129,8 +1140,11 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * with the GPU GS only) on VU1 as before; with threads=2,
      * "gsthread=0|1", "gscore=1|2" (the GS thread's core), "vucore=1|2"
      * (the VU thread's core) and "core1limit=N" (the share of core 1 asked
-     * for, 5-89; default 89 with vucore=1, else 80); */
+     * for, 5-89; default 89 with vucore=1, else 80); "texpack=0": no
+     * prepared textures (gs/gs_texpack.c; else TEXPACK_FILE if there),
+     * "texpack=check": write by pixels too and compare; */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
+    int want_texpack = 1;
     int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1;
     FILE *cf = fopen(CONFIG_FILE, "r");
     int have_cfg = cf != NULL;
@@ -1167,6 +1181,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 vu_native_mode = atoi(line + 9) ? 1 : 0;
             else if (!strncmp(line, "vuhle=", 6))
                 want_hle = atoi(line + 6) != 0;
+            else if (!strncmp(line, "texpack=check", 13))
+                want_texpack = 2;
+            else if (!strncmp(line, "texpack=", 8))
+                want_texpack = atoi(line + 8) != 0;
             else if (!strncmp(line, "vunative_from=", 14))
                 s_native_from = (uint32_t)strtoul(line + 14, NULL, 10);
             else if (!strncmp(line, "vsyncs=", 7))
@@ -1238,6 +1256,15 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     }
     if (s_hw && want_pica_prof)
         gs_pica_set_prof(1);
+    if (want_texpack) {
+        int n = gs_texpack_load(TEXPACK_FILE, want_texpack == 2);
+        if (n >= 0)
+            printf("texpack: %s, %d textures, %llu KB%s\n", TEXPACK_FILE, n,
+                   (unsigned long long)(gs_tp_stats.bytes >> 10),
+                   want_texpack == 2 ? " (check)" : "");
+        else if (n != -1)
+            printf("texpack: %s not loaded (%d)\n", TEXPACK_FILE, n);
+    }
     /* the GS stage by part ("gst" line): a tick read at each switch,
      * whose own cost is measured here once */
     if (cfg.prof_detail) {

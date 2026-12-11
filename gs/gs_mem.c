@@ -527,6 +527,11 @@ static void tk_hash(GSTransfer *t, const u8 *d, size_t n)
     t->kgot += k;
 }
 
+static u64 tk_key(const GSTransfer *t)
+{
+    return (((u64)t->kh[0] << 32 | t->kh[1]) ^ ((u64)t->psm << 56) ^ ((u64)t->bw << 48)) | 1;
+}
+
 static void tk_end(GSTransfer *t)
 {
     u32 i, slot = tk_next;
@@ -539,7 +544,7 @@ static void tk_end(GSTransfer *t)
     tk[slot].psm = t->psm;
     tk[slot].w = t->w;
     tk[slot].h = t->h;
-    tk[slot].key = (((u64)t->kh[0] << 32 | t->kh[1]) ^ ((u64)t->psm << 56) ^ ((u64)t->bw << 48)) | 1;
+    tk[slot].key = tk_key(t);
     tk[slot].gen = gs_gen++;
 }
 
@@ -610,6 +615,27 @@ void gs_trx_write(const u8 *d, size_t n)
     if (t->dir != 0) return;
     gs.regs_gen++;
     gs.stats.transfers_bytes += n;
+    if (gs_texpack_on && t->kok && t->kgot == 0 && n >= t->ktotal &&
+        gs_texpack_psm_ok(t->psm)) {
+        /* the whole transfer at hand: by its key, from the pack */
+        tk_hash(t, d, n);
+        if (t->kok && t->kgot == t->ktotal) {
+            u64 key = tk_key(t);
+            if (gs_texpack_blit(t, key)) {
+                t->x = 0;
+                t->y = t->h;
+                t->dir = 3;
+                tk_end(t);
+                return;
+            }
+            trx_write(t, d, n);
+            if (t->dir != 0) {
+                tk_end(t);
+                gs_texpack_record(t, key);
+            }
+            return;
+        }
+    }
     if (t->kok) tk_hash(t, d, n);
     trx_write(t, d, n);
     if (t->dir != 0) tk_end(t);

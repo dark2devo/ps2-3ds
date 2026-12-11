@@ -58,7 +58,7 @@ ARGS    := $(ROOT)/ps2rt/recomp.args
 
 RT_SRC  := $(wildcard $(ROOT)/ps2rt/*.c) $(wildcard $(ROOT)/platform/3ds-ygo/*.c) \
            $(ROOT)/ps2recomp/vu/vu_runtime.c $(ROOT)/ps2recomp/vu/vu_native.c $(ROOT)/ps2recomp/vu/vu_hle.c \
-           $(addprefix $(ROOT)/gs/,gs_mem.c gs_gif.c gs_draw.c gs_display.c gs_hw.c gs_hw_pica.c)
+           $(addprefix $(ROOT)/gs/,gs_mem.c gs_gif.c gs_draw.c gs_display.c gs_hw.c gs_hw_pica.c gs_texpack.c)
 RT_OBJ  := $(patsubst $(ROOT)/%.c,$(OUT)/%.o,$(RT_SRC)) \
            $(OUT)/platform/3ds-ygo/coro_arm.o $(OUT)/platform/3ds-ygo/gs_pica.shbin.o
 RT_HDR  := $(wildcard $(ROOT)/ps2rt/*.h $(ROOT)/gs/*.h $(ROOT)/ps2recomp/vu/*.h \

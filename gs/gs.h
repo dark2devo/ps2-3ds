@@ -213,6 +213,22 @@ typedef struct gs_stats {
 } gs_stats;
 const gs_stats *gs_get_stats(void);
 
+/* Prepared textures (gs_texpack.c): a pack of the blocks known transfers
+ * leave in VRAM, by the hash of their bytes. load: the number of entries,
+ * or < 0 (no file, not a pack, no memory); check: write by pixels anyway
+ * and compare. capture: append each transfer not seen yet to a file (for
+ * tools/ygo_texpack.py). */
+int gs_texpack_load(const char *path, int check);
+int gs_texpack_capture(const char *path);
+void gs_texpack_close(void);
+typedef struct gs_texpack_stats {
+    uint64_t hits, misses, hit_bytes, check_fails;
+    uint64_t captured, capture_partial;
+    uint32_t entries;
+    uint64_t bytes;
+} gs_texpack_stats;
+extern gs_texpack_stats gs_tp_stats;
+
 #ifdef __cplusplus
 }
 #endif

@@ -110,6 +110,39 @@ CBP; CSM2: one line at (COU*16, CBV) of a CBW-wide buffer. CSA picks one of
 16 (CT32) or 32 (CT16) sets of 16 for 4-bit textures; CT16 entries get
 TEXA's TA0/TA1/AEM when looked up.
 
+## Prepared textures (`gs/gs_texpack.c`)
+
+The game sends its textures to VRAM again every frame: the Free Battle
+run sends 1 372 MB in 68 924 transfers, of 178 different ones (5 MB);
+Area 1 ~1.2 MB a vsync. A texture pack holds, for each transfer seen on
+PC, the 256-byte blocks it leaves in VRAM, keyed by the hash of its bytes
+(the transfer key, `tk_hash`). Every GS address is BP * 256 plus an
+offset that depends only on (PSM, BW, x, y), so a transfer's blocks are
+the same at any BP. A host->local transfer that comes whole (from 0, 0,
+all its bytes in one `gs_trx_write`: `GIF_CHUNK`, 512 KB, in
+`ps2rt/gsvu.c`) in CT32, CT16, CT16S, T8 or T4, whose key is in the pack,
+is a copy of whole blocks (`qcpy`) and their generations, instead of the
+write by pixels; anything else is written as before. VRAM ends up the
+same either way.
+
+* Capture: `ygo_pc --tex-capture FILE` appends each such transfer not
+  seen yet in the run, checking that it wrote each of its blocks in full
+  (formats that leave bytes alone, 24-bit and T8H/T4HL/T4HH, are never
+  taken).
+* Pack: `tools/ygo_texpack.py OUT CAPTURE...` merges captures by key (a
+  key with two different contents is dropped). Game-derived: never
+  committed.
+* Use: the 3DS loads `sdmc:/ygocmc_texpack.bin` whole at boot if it is
+  there (`texpack=0` in the config: not; `texpack=check`: written by
+  pixels as well and compared); PC: `--texpack FILE [--texpack-check]`.
+  The "gs transfers" line counts the transfers taken from the pack and
+  those not.
+* Checked: the Free Battle run with the pack: 59 213 transfers taken
+  (1 372 MB), none missed, 0 check failures, the frames byte-identical
+  (PC); the 3DS screenshots byte-identical. Azahar Area 1: the GS thread
+  6 % -> 41 % idle (uploads 56 % -> 24 % of it: the hash and the copy);
+  not faster yet, the main thread is the bound (`perf.md`).
+
 ## Rasterizer
 
 Coordinates are the GS's: XYZ X/Y unsigned 12.4, minus XYOFFSET; pixel

@@ -372,12 +372,15 @@ static void usage(void)
             "              [--memcard DIR|none] [--wav FILE] [--profile N]\n"
             "              [--threads 1|2] [--frameskip]\n"
             "              [--vu-native 0|1|check] [--vu-hle 0|1|check]\n"
+            "              [--texpack FILE] [--texpack-check] [--tex-capture FILE]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
     exit(64);
 }
 
 int main(int argc, char **argv)
 {
+    const char *texpack = NULL, *tex_capture = NULL;
+    int texpack_check = 0;
     Ps2rtConfig cfg;
     int gs_stage = 1;
     const char *savedir = "save", *memcard = NULL;
@@ -396,6 +399,9 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--trace") && v)
             cfg.trace = ps2rt_parse_trace(argv[++i]);
         else if (!strcmp(a, "--dump-dir") && v) cfg.dump_dir = argv[++i];
+        else if (!strcmp(a, "--texpack") && v) texpack = argv[++i];
+        else if (!strcmp(a, "--texpack-check")) texpack_check = 1;
+        else if (!strcmp(a, "--tex-capture") && v) tex_capture = argv[++i];
         else if (!strcmp(a, "--probe") && v) cfg.probe = argv[++i];
         else if (!strcmp(a, "--savedir") && v) savedir = argv[++i];
         else if (!strcmp(a, "--memcard") && v) memcard = argv[++i];
@@ -457,8 +463,33 @@ int main(int argc, char **argv)
         }
     }
     /* the EE FPU chops: round toward zero for all host float code */
+    if (texpack) {
+        int n = gs_texpack_load(texpack, texpack_check);
+        if (n < 0) {
+            fprintf(stderr, "%s: not a texture pack (%d)\n", texpack, n);
+            return 1;
+        }
+        printf("texpack: %s, %d textures, %llu KB%s\n", texpack, n,
+               (unsigned long long)(gs_tp_stats.bytes >> 10),
+               texpack_check ? " (check)" : "");
+    }
+    if (tex_capture && gs_texpack_capture(tex_capture) < 0) {
+        perror(tex_capture);
+        return 1;
+    }
     fesetround(FE_TOWARDZERO);
     int rc = ps2rt_run(&cfg);
+    if (texpack || tex_capture) {
+        gs_texpack_close();
+        printf("texpack: %llu hits (%llu MB), %llu misses, %llu check fails; "
+               "%llu captured, %llu not whole blocks\n",
+               (unsigned long long)gs_tp_stats.hits,
+               (unsigned long long)(gs_tp_stats.hit_bytes >> 20),
+               (unsigned long long)gs_tp_stats.misses,
+               (unsigned long long)gs_tp_stats.check_fails,
+               (unsigned long long)gs_tp_stats.captured,
+               (unsigned long long)gs_tp_stats.capture_partial);
+    }
     if (prof_every)
         prof_report();
     if (prof_every || vu_native_mode == 2)

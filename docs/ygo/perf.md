@@ -1726,3 +1726,11 @@ the parser was 27 % of the main thread.
   (EE -> q1, q1 -> q2, XGKICK packets, HLE batches, vertex records).
   17.31 -> 18.65 vsync/s, the screenshots byte-identical. The GS thread
   is now the bound (91 % busy, IMAGE uploads 56 % of it).
+
+## Azahar, 2026-12-11: prepared textures, idle spinning
+
+* Prepared textures (`gs.md`): the GS thread 91 % -> 59 % busy, Area 1
+  18.57 -> 18.27 vsync/s (same build, `texpack=0` against the pack): the
+  main thread is the bound (EE+runtime ~81 %, kick-end waits ~13 %). Kept.
+* The VU and GS threads spinning 4 096 times before they sleep, the EE's
+  waits 4 096 instead of 256: 18.14. Not kept.

@@ -1,0 +1,261 @@
+/*
+ * Prepared textures (docs/ygo/gs.md, "Prepared textures").
+ *
+ * The game sends its textures to VRAM again every frame (Area 1: ~1.2 MB
+ * a vsync, of ~2 MB that differ), and the model writes each one pixel by
+ * pixel through the swizzle. A texture pack holds, for each transfer seen
+ * on PC, the 256-byte blocks it leaves in VRAM, keyed by the hash of its
+ * bytes (the transfer key, gs_mem.c tk_*): a host->local transfer that
+ * comes whole, from 0, 0, whose key is in the pack, is a copy of whole
+ * blocks to BP + their offsets instead. Every GS address is BP * 256 plus
+ * an offset that depends only on (PSM, BW, x, y), so the blocks are the
+ * same at any BP; only formats whose transfers write whole blocks are
+ * kept (not 24-bit or T8H/T4HL/T4HH, which leave bytes alone), and the
+ * capture checks that each block was written in full.
+ *
+ * Capture (gs_texpack_capture, ygo_pc --tex-capture): each such transfer
+ * not seen yet in the run is appended to a file as it lands in VRAM:
+ *   "YTC1", u64 key, u16 psm, bw, w, h, u32 nblk,
+ *   nblk u16 block offsets (from BP; padded to 4 bytes), nblk * 256 bytes.
+ * tools/ygo_texpack.py merges captures into a pack:
+ *   "YTP1", u32 n, u32 0, u32 0,
+ *   n entries: u64 key, u16 psm, bw, w, h, u32 nblk, u32 offsets, u32 data,
+ *              u32 0 (offsets and data: from the file's start, 4-aligned),
+ *   then the offsets and blocks.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "gs_internal.h"
+#include "../ps2rt/qcpy.h"
+
+typedef struct TpEntry {
+    u32 key_lo, key_hi;
+    u16 psm, bw, w, h;
+    u32 nblk, offs, data, pad;
+} TpEntry;
+
+static u8 *tp_buf;                  /* the pack, whole */
+static size_t tp_size;
+static const TpEntry *tp_ent;
+static u32 tp_n;
+static u32 *tp_tab, tp_mask;        /* open addressing: entry + 1, 0 empty */
+static int tp_check;                /* also write by pixels and compare */
+static const TpEntry *chk_e;        /* check: the hit to compare after */
+gs_texpack_stats gs_tp_stats;
+
+static FILE *cap_f;
+static u64 *cap_seen;
+static u32 cap_n, cap_cap;
+static u16 *cap_cnt;                /* bits written per block */
+
+int gs_texpack_on;
+
+static u32 tp_slot(u64 key)
+{
+    u64 h = key * 0x9e3779b97f4a7c15ull;
+    return (u32)(h >> 32);
+}
+
+int gs_texpack_load(const char *path, int check)
+{
+    FILE *f = fopen(path, "rb");
+    long sz;
+    u32 i, cap;
+    if (!f)
+        return -1;
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 16 ||
+        fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return -2;
+    }
+    tp_buf = (u8 *)malloc((size_t)sz);
+    if (!tp_buf) {
+        fclose(f);
+        return -3;
+    }
+    if (fread(tp_buf, 1, (size_t)sz, f) != (size_t)sz ||
+        memcmp(tp_buf, "YTP1", 4) != 0) {
+        fclose(f);
+        free(tp_buf);
+        tp_buf = NULL;
+        return -4;
+    }
+    fclose(f);
+    tp_size = (size_t)sz;
+    memcpy(&tp_n, tp_buf + 4, 4);
+    if (16u + (u64)tp_n * sizeof(TpEntry) > tp_size) {
+        free(tp_buf);
+        tp_buf = NULL;
+        return -5;
+    }
+    tp_ent = (const TpEntry *)(const void *)(tp_buf + 16);
+    for (cap = 16; cap < tp_n * 2u; cap <<= 1)
+        ;
+    tp_tab = (u32 *)calloc(cap, sizeof *tp_tab);
+    if (!tp_tab) {
+        free(tp_buf);
+        tp_buf = NULL;
+        return -3;
+    }
+    tp_mask = cap - 1;
+    for (i = 0; i < tp_n; i++) {
+        const TpEntry *e = &tp_ent[i];
+        u64 key = (u64)e->key_hi << 32 | e->key_lo;
+        u32 s;
+        if ((u64)e->offs + e->nblk * 2u > tp_size ||
+            (u64)e->data + (u64)e->nblk * 256u > tp_size || (e->data & 3))
+            continue;
+        for (s = tp_slot(key) & tp_mask; tp_tab[s]; s = (s + 1) & tp_mask)
+            ;
+        tp_tab[s] = i + 1;
+    }
+    tp_check = check;
+    gs_texpack_on = 1;
+    gs_tp_stats.entries = tp_n;
+    gs_tp_stats.bytes = tp_size;
+    return (int)tp_n;
+}
+
+static const TpEntry *tp_find(u64 key)
+{
+    u32 s, i;
+    for (s = tp_slot(key) & tp_mask; (i = tp_tab[s]) != 0; s = (s + 1) & tp_mask) {
+        const TpEntry *e = &tp_ent[i - 1];
+        if (e->key_lo == (u32)key && e->key_hi == (u32)(key >> 32))
+            return e;
+    }
+    return NULL;
+}
+
+int gs_texpack_blit(const GSTransfer *t, u64 key)
+{
+    const TpEntry *e;
+    const u16 *bo;
+    const u8 *d;
+    u32 i, bp = t->bp;
+    chk_e = NULL;
+    if (!tp_buf)
+        return 0;
+    e = tp_find(key);
+    if (!e || e->psm != (u32)t->psm || e->bw != t->bw || e->w != t->w ||
+        e->h != t->h) {
+        gs_tp_stats.misses++;
+        return 0;
+    }
+    bo = (const u16 *)(const void *)(tp_buf + e->offs);
+    d = tp_buf + e->data;
+    if (tp_check) {
+        /* written by pixels all the same; compared in gs_texpack_record */
+        chk_e = e;
+        gs_tp_stats.hits++;
+        return 0;
+    }
+    for (i = 0; i < e->nblk; i++) {
+        u32 b = (bp + bo[i]) & (GS_BLOCKS - 1);
+        qcpy(gs_mem.b + b * 256u, d + i * 256u, 256);
+        gs_blk_touch(b);
+    }
+    gs_tp_stats.hits++;
+    gs_tp_stats.hit_bytes += (u64)e->nblk * 256u;
+    return 1;
+}
+
+int gs_texpack_capture(const char *path)
+{
+    cap_f = fopen(path, "ab");
+    if (!cap_f)
+        return -1;
+    cap_cnt = (u16 *)calloc(GS_BLOCKS, sizeof *cap_cnt);
+    if (!cap_cnt) {
+        fclose(cap_f);
+        cap_f = NULL;
+        return -1;
+    }
+    gs_texpack_on = 1;
+    return 0;
+}
+
+int gs_texpack_psm_ok(int psm)
+{
+    return psm == GS_PSMCT32 || psm == GS_PSMCT16 || psm == GS_PSMCT16S ||
+           psm == GS_PSMT8 || psm == GS_PSMT4;
+}
+
+void gs_texpack_record(const GSTransfer *t, u64 key)
+{
+    static u16 order[GS_BLOCKS];
+    u32 i, n = 0, x, y, bits, sh;
+    u32 hdr[6];
+    if (chk_e) {
+        const u16 *bo = (const u16 *)(const void *)(tp_buf + chk_e->offs);
+        for (i = 0; i < chk_e->nblk; i++)
+            if (memcmp(gs_mem.b + ((t->bp + bo[i]) & (GS_BLOCKS - 1)) * 256u,
+                       tp_buf + chk_e->data + i * 256u, 256) != 0) {
+                gs_tp_stats.check_fails++;
+                break;
+            }
+        chk_e = NULL;
+    }
+    if (!cap_f || !gs_texpack_psm_ok(t->psm))
+        return;
+    for (i = 0; i < cap_n; i++)
+        if (cap_seen[i] == key)
+            return;
+    bits = (u32)gs_psm_bits(t->psm);
+    /* gs_mem_addr's units: words, halfwords, bytes, nibbles */
+    sh = bits == 32 ? 6 : bits == 16 ? 7 : bits == 8 ? 8 : 9;
+    for (y = 0; y < t->h; y++)
+        for (x = 0; x < t->w; x++) {
+            u32 b = (gs_mem_addr(t->psm, t->bp, t->bw, (int)x, (int)y) >> sh) &
+                    (GS_BLOCKS - 1);
+            if (!cap_cnt[b])
+                order[n++] = (u16)((b - t->bp) & (GS_BLOCKS - 1));
+            cap_cnt[b] = (u16)(cap_cnt[b] + bits);
+        }
+    for (i = 0; i < n; i++) {
+        u32 b = (t->bp + order[i]) & (GS_BLOCKS - 1);
+        if (cap_cnt[b] != 2048)
+            break;
+    }
+    if (i == n) {
+        hdr[0] = 0x31435459u;               /* "YTC1" */
+        hdr[1] = (u32)key;
+        hdr[2] = (u32)(key >> 32);
+        hdr[3] = (u32)t->psm | t->bw << 16;
+        hdr[4] = t->w | t->h << 16;
+        hdr[5] = n;
+        fwrite(hdr, 4, 6, cap_f);
+        fwrite(order, 2, n, cap_f);
+        if (n & 1) {
+            u16 z = 0;
+            fwrite(&z, 2, 1, cap_f);
+        }
+        for (i = 0; i < n; i++)
+            fwrite(gs_mem.b + ((t->bp + order[i]) & (GS_BLOCKS - 1)) * 256u,
+                   1, 256, cap_f);
+        gs_tp_stats.captured++;
+    } else {
+        gs_tp_stats.capture_partial++;
+    }
+    for (i = 0; i < n; i++)
+        cap_cnt[(t->bp + order[i]) & (GS_BLOCKS - 1)] = 0;
+    if (cap_n == cap_cap) {
+        u32 c = cap_cap ? cap_cap * 2 : 256;
+        u64 *p = (u64 *)realloc(cap_seen, c * sizeof *p);
+        if (!p)
+            return;
+        cap_seen = p;
+        cap_cap = c;
+    }
+    cap_seen[cap_n++] = key;
+}
+
+void gs_texpack_close(void)
+{
+    if (cap_f) {
+        fclose(cap_f);
+        cap_f = NULL;
+    }
+}
