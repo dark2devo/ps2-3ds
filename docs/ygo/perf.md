@@ -1756,3 +1756,8 @@ mask before most masked UNPACKs); DMA, interrupts, the sound mix ~3 %.
   went to 0 but moved to the CSR reads of the game's SIGNAL handler
   (11 %); the EE's own CSR/SIGLBLID removed those as well. The main
   thread is now all EE and runtime (95 %, the VIF1 parser 23 % of it).
+* `sceVu0MulMatrix` (001d9b90) in C, its 16 multiply-adds in locals
+  (checked against the original on 720 896 calls, all in place: 0
+  differences): Area 1 21.71 -> 21.69. Not kept: the PC sampler's 4 %
+  for it does not carry over to the 3DS; the game's own code needs a
+  profile taken on the 3DS (Azahar) before more of it is written by hand.
