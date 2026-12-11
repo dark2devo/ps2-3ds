@@ -127,11 +127,14 @@ $(OUT)/%.o: $(ROOT)/%.s
 	@echo $(notdir $<)
 	@$(CC) $(ARCH) -c $< -o $@
 
-# the GS back end's vertex shader (picasso, then bin2s: gs_pica_shbin[])
-$(OUT)/platform/3ds-ygo/gs_pica.shbin.o: $(ROOT)/platform/3ds-ygo/gs_pica.v.pica
+# the GS back end's vertex shaders, one DVLB (picasso, then bin2s:
+# gs_pica_shbin[]): DVLE 0 for the CPU's vertices, DVLE 1 for the VU1
+# chains taken over (gs_pica_hle.v.pica)
+$(OUT)/platform/3ds-ygo/gs_pica.shbin.o: $(ROOT)/platform/3ds-ygo/gs_pica.v.pica \
+                                         $(ROOT)/platform/3ds-ygo/gs_pica_hle.v.pica
 	@mkdir -p $(dir $@)
 	@echo $(notdir $<)
-	@$(DEVKITPRO)/tools/bin/picasso -o $(OUT)/platform/3ds-ygo/gs_pica.shbin $<
+	@$(DEVKITPRO)/tools/bin/picasso -o $(OUT)/platform/3ds-ygo/gs_pica.shbin $^
 	@cd $(OUT)/platform/3ds-ygo && $(DEVKITPRO)/tools/bin/bin2s gs_pica.shbin > gs_pica.shbin.s
 	@$(CC) $(ARCH) -c $(OUT)/platform/3ds-ygo/gs_pica.shbin.s -o $@
 

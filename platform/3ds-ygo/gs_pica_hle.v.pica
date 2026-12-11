@@ -1,0 +1,63 @@
+; gs_pica_hle.v.pica -- the vertex shader for VU1 render chains taken over
+; (ps2recomp/vu/vu_hle.c, VU_HLE_LIGHT_FOG): what LIGHT_INFINITE_4_MC_AD,
+; TRANS_MVP_SCALE, FOG_LINEAR and VIEWPORT_KICK_END_ARRAY do per vertex,
+; with the outputs of gs_pica.v.pica (the same fragment set-up).
+;
+;   position  cm * (p, 1): the game's matrix with the GS viewport,
+;             XYOFFSET, the target's mapping and the Z scale folded in
+;             (gs_pica.c, hle_uniforms); w = the clip w
+;   colour    D = n.x*ldir0 + n.y*ldir1 + n.z*ldir2 (one light per lane),
+;             L = amb + sum max(D, 0).l * lcol_l, O = min(L*C + emis, 255)
+;             with O.w = min(C.w, 255), times csc (the colour scale / 255)
+;   fog       F = clamp(w*fogp.x + fogp.y, 0, 255), texcoord1 = F/256 + 1/512
+;
+; mad takes at most one uniform, as its second or third source.
+.fvec cm[4]
+.fvec ldir[3]
+.fvec lcol[4]
+.fvec amb
+.fvec emis
+.fvec csc
+.fvec fogp
+.constf hk(0.0, 1.0, 255.0, 0.0)
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.alias inpos v0
+.alias innrm v1
+.alias inclr v2
+.alias intc v3
+.entry hmain
+.proc hmain
+    mov r0.xyz, inpos
+    mov r0.w, hk.y
+    dp4 outpos.x, cm[0], r0
+    dp4 outpos.y, cm[1], r0
+    dp4 outpos.z, cm[2], r0
+    dp4 outpos.w, cm[3], r0
+    dp4 r1.x, cm[3], r0
+    ; light
+    mul r2, ldir[0], innrm.xxxx
+    mad r2, innrm.yyyy, ldir[1], r2
+    mad r2, innrm.zzzz, ldir[2], r2
+    max r2, hk.xxxx, r2
+    mov r3, amb
+    mad r3, r2.xxxx, lcol[0], r3
+    mad r3, r2.yyyy, lcol[1], r3
+    mad r3, r2.zzzz, lcol[2], r3
+    mad r3, r2.wwww, lcol[3], r3
+    mad r4, r3, inclr, emis
+    mov r4.w, inclr.w
+    min r4, hk.zzzz, r4
+    mul outclr, csc, r4
+    mov outtc0, intc
+    ; fog
+    mul r5, fogp.xxxx, r1.xxxx
+    add r5, fogp.yyyy, r5
+    max r5, hk.xxxx, r5
+    min r5, hk.zzzz, r5
+    mul r5, fogp.zzzz, r5
+    add outtc1, fogp.wwww, r5
+    end
+.end

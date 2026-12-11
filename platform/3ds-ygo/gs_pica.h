@@ -37,6 +37,9 @@ typedef struct GSPicaStats {
     /* triangles clipped to the target on the CPU, dropped (wholly
      * outside), left unclipped for want of arena room */
     uint64_t clip_tris, clip_dropped, clip_overflow;
+    /* VU1 chain batches drawn by the HLE program, their vertices, those
+     * handed back (drawn as packets), uniform uploads */
+    uint64_t hle_batches, hle_verts, hle_fallback, hle_unif;
 } GSPicaStats;
 void gs_pica_stats_reset_max(void);
 /* mipmaps for the game's textures of 32x32 and up (default on; before

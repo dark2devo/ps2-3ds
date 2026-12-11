@@ -1226,6 +1226,42 @@ int gs_hw_packed_stq(const gs_u128 *q, u32 loops, int xyz)
     return 1;
 }
 
+/* ---- strips the back end transforms (gs_hw.h) ---- */
+
+int gs_hw_hle_begin(uint64_t prim, GSHwHleInfo *h)
+{
+    int p;
+    if (!be)
+        return 0;
+    gs_write_reg(GS_PRIM, prim);
+    p = (int)(gs.prim & 7);
+    if (p < GS_TRIANGLE || p > GS_TRIFAN)
+        return 0;
+    if (!S_ok || S_gen != gs.regs_gen) {
+        S_ok = 0;
+        if (!build_state())
+            return 0;
+    }
+    if (!S_iip || (S.tme && S_fst))
+        return 0;
+    batch_close();
+    if (S_t->up)
+        apply_pending_upload(S_t);
+    h->s = &S;
+    h->ofx = (float)S_ofx * (1.0f / 16.0f);
+    h->ofy = (float)S_ofy * (1.0f / 16.0f);
+    h->zscale = S_zscale;
+    return 1;
+}
+
+void gs_hw_hle_done(uint32_t tris)
+{
+    st.prims += tris;
+    st.tris += tris;
+    S_t->dirty = 1;
+    S_nprims += tris;
+}
+
 /* ---- display ---- */
 
 int gs_hw_present(void)

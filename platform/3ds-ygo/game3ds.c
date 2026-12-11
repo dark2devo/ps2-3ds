@@ -60,6 +60,7 @@
 #include "gs_hw.h"
 #include "gs_pica.h"
 #include "vu_state.h"
+#include "vu_hle.h"
 
 #define INPUT_SCRIPT "sdmc:/ygocmc_input.txt"
 
@@ -749,6 +750,12 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
            (unsigned long long)(b->pica.clip_tris - a->pica.clip_tris),
            (unsigned long long)(b->pica.clip_dropped - a->pica.clip_dropped),
            (unsigned long long)(b->pica.clip_overflow - a->pica.clip_overflow));
+    if (b->pica.hle_batches + b->pica.hle_fallback != a->pica.hle_batches + a->pica.hle_fallback)
+        printf("  vu hle %s: %llu batches (%llu vertices, %llu uniform sets), %llu as packets\n", what,
+               (unsigned long long)(b->pica.hle_batches - a->pica.hle_batches),
+               (unsigned long long)(b->pica.hle_verts - a->pica.hle_verts),
+               (unsigned long long)(b->pica.hle_unif - a->pica.hle_unif),
+               (unsigned long long)(b->pica.hle_fallback - a->pica.hle_fallback));
 }
 
 static void report(const Snap *a, const Snap *b, const char *what, int row)
@@ -1113,12 +1120,14 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "mip=0": no mipmaps for the game's textures (gs_pica.c, tex_create);
      * "vunative=0" runs the hot VU1 modules as recompiled instead of the
      * hand-written C (docs/ygo/vu-microcode.md, "Native modules"),
-     * "vunative_from=V" switches them on at vsync V; with threads=2,
+     * "vunative_from=V" switches them on at vsync V; "vuhle=0" runs the
+     * VU1 render chains the GPU can draw itself (ps2recomp/vu/vu_hle.c,
+     * with the GPU GS only) on VU1 as before; with threads=2,
      * "gsthread=0|1", "gscore=1|2" (the GS thread's core), "vucore=1|2"
      * (the VU thread's core) and "core1limit=N" (the share of core 1 asked
      * for, 5-89; default 89 with vucore=1, else 80); */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
-    int res_full = 0, texmax = -1, want_mip = 1;
+    int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1;
     FILE *cf = fopen(CONFIG_FILE, "r");
     int have_cfg = cf != NULL;
     if (cf) {
@@ -1152,6 +1161,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_mip = atoi(line + 4) != 0;
             else if (!strncmp(line, "vunative=", 9))
                 vu_native_mode = atoi(line + 9) ? 1 : 0;
+            else if (!strncmp(line, "vuhle=", 6))
+                want_hle = atoi(line + 6) != 0;
             else if (!strncmp(line, "vunative_from=", 14))
                 s_native_from = (uint32_t)strtoul(line + 14, NULL, 10);
             else if (!strncmp(line, "vsyncs=", 7))
@@ -1192,11 +1203,11 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                s_vu_want == s_gss_want ? ", below the VU thread" : ", alone");
     if (have_cfg)
         printf("config: %s: GS %s, threads %d, vsyncs %llu, %d shots, "
-               "prof %d, frameskip %d, res %s, texmax %d, mip %d, vunative %d\n",
+               "prof %d, frameskip %d, res %s, texmax %d, mip %d, vunative %d, vuhle %d\n",
                CONFIG_FILE, want_hw ? "hw" : "sw", want_threads,
                (unsigned long long)cfg.max_vsyncs, s_nshots, cfg.prof_detail,
                cfg.frameskip, res_full ? "full" : "native", texmax, want_mip,
-               vu_native_mode);
+               vu_native_mode, want_hle);
     {
         /* the console, for logs from real hardware */
         bool n3ds = false;
@@ -1216,6 +1227,11 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         want_hw = 0;
     gs_pica_set_mip(want_mip);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
+    /* the VU1 chains the GPU draws itself (it clips: no clip check) */
+    if (s_hw && want_hle) {
+        vu_hle_mode = 1;
+        vu_hle_clipcheck = 0;
+    }
     if (s_hw && want_pica_prof)
         gs_pica_set_prof(1);
     /* the GS stage by part ("gst" line): a tick read at each switch,

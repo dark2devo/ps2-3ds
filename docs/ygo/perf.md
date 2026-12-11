@@ -1621,3 +1621,30 @@ frame is 2 vsyncs), at 411746a:
 - Ceiling: with VU1 at zero the frame would still be the EE's ~104 ms
   (~19 vsync/s); 30 game fps needs the EE ~3x faster as well.
 
+## Azahar, 2026-12-11: the light+fog VU1 chain drawn by the GPU
+
+The VU1 chain that carries ~60 % of the vertices of Select Area and Area
+1 (EXECUTE_CONVERT_COLOR, LIGHT_INFINITE_4_MC_AD, TRANS_MVP_SCALE,
+[clip stage], FOG_LINEAR, VIEWPORT_KICK_END_ARRAY) is no longer run: the
+VU thread captures the batch's unpacked vertices and parameters
+(`vu_hle.c`), and the GS thread draws them with a PICA vertex shader
+(`be_hle`, `gs.md`). On the PC the capture is checked exact: the packets
+`vu_hle_build` makes from it are the chain's, bit for bit (444 751
+batches to vsync 5100), and with the chain skipped the 1 390 frames are
+byte-identical. The 3DS screenshots of Select Area and Select Stage
+(vsyncs 4300, 4700, 5000) look as before.
+
+| vsync/s | menus | Select Area | Area 1 |
+|---|---|---|---|
+| a92830a (before) | 67.9 | 8.61 | 9.98 |
+| HLE, strips' tags compared whole | 67.7 | 10.62 | 10.94 |
+| HLE, tags compared on the bits that count | 67.7 | 13.25 | 13.86 |
+
+The first try drew only 2/3 of the batches: from the tenth strip on, the
+templates' unused REGS word (registers 8..15) holds 1.0 from whatever
+was in VU memory. In Area 1 after it (per second, ~14.5 vsync/s): main
+thread EE+runtime ~73 %, waiting at kick ends ~23 %; VU thread VU ~32 %,
+VIF unpacks and other ~18 %; GS thread ~76 % busy, texture uploads and
+lookups the largest part (upload 7-29 %, tex 6-17 %). EE ~50 ms and GS
+thread ~52 ms a vsync: both near the ~19 vsync/s ceiling.
+

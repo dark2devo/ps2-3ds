@@ -174,6 +174,24 @@ typedef struct GSHwBackend {
     void (*batch_done)(int nv, int ni);
 } GSHwBackend;
 
+/* Strips a back end transforms itself (its own vertex shader: a VU1
+ * render chain taken over, ps2rt/gsvu.c). gs_hw_hle_begin writes PRIM as
+ * the strips' GIFtag would and makes the state current, as the first
+ * strip of a PACKED ST/RGBAQ/XYZF2 packet would: 0 if the back end
+ * cannot draw them so (no target, not Gouraud, UV texture coordinates,
+ * not triangles) -- then nothing else changed but PRIM. The mapping of a
+ * GS window position to the state's target is the back end's own; *h
+ * gives what comes before it: window x = X - ofx (X in pixels), z = Z *
+ * zscale. gs_hw_hle_done: the strips were drawn (tris triangles); the
+ * GS registers RGBAQ, ST and FOG are not set to the last vertex's. */
+typedef struct GSHwHleInfo {
+    const GSHwState *s;
+    float ofx, ofy;        /* XYOFFSET, pixels */
+    float zscale;          /* Z to 0..1 */
+} GSHwHleInfo;
+int gs_hw_hle_begin(uint64_t prim, GSHwHleInfo *h);
+void gs_hw_hle_done(uint32_t tris);
+
 /* Installs (or with NULL removes) the back end; resets the front end's
  * targets and texture cache. */
 void gs_hw_set_backend(const GSHwBackend *be);

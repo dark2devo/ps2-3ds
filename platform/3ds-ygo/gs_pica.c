@@ -44,6 +44,7 @@
 #include "gs_hw.h"
 #include "gs_hw_pica.h"
 #include "gs_pica.h"
+#include "vu_hle.h"
 
 extern const u8 gs_pica_shbin[];
 extern const u32 gs_pica_shbin_size;
@@ -88,6 +89,26 @@ typedef struct PTex { C3D_Tex tex; u8 levels; } PTex;
 static DVLB_s *s_dvlb;
 static shaderProgram_s s_prog;
 static C3D_AttrInfo s_attr;
+
+/* The VU1 render chains taken over (ps2recomp/vu/vu_hle.c; be_hle): their
+ * own program (DVLE 1, gs_pica_hle.v.pica: the chain's transform, light
+ * and fog), vertex format (VuHleVtx, as the VIF unpacked them) and arena;
+ * the indices share s_idx. The uniforms are kept while they stay the same,
+ * so consecutive batches of one object are one draw. */
+#define HARENA_BYTES (1024 * 1024)
+#define HMAX_V (HARENA_BYTES / (int)sizeof(VuHleVtx))
+#define HLE_NU 15                          /* vec4 uniforms, from "cm" on */
+extern int (*gs_hw_hle_hook)(const VuHleBatch *b);   /* ps2rt/gsvu.c */
+static shaderProgram_s s_hprog;
+static C3D_AttrInfo s_hattr;
+static C3D_BufInfo s_hbuf;
+static VuHleVtx *s_harena;
+static int s_hused, s_hflushed;            /* vertices in the arena; out of the cache */
+static int s_hle_on;                       /* the HLE program is bound */
+static int s_hle_uok;                      /* s_hle_u is what the uniforms hold */
+static int s_hloc;                         /* location of "cm" */
+static float s_hle_u[HLE_NU][4];
+static u64 s_hle_batches, s_hle_verts, s_hle_fallback, s_hle_unif;
 static C3D_BufInfo s_buf[NSEG];       /* one per arena segment */
 static C3D_RenderTarget *s_top;
 static PV *s_arena;                    /* NSEG segments of MAX_V vertices */
@@ -194,6 +215,8 @@ static void frame_begin(void)
     }
     s_in_frame = 1;
     s_used = s_iused = s_ifirst = 0;
+    s_hused = s_hflushed = 0;
+    s_hle_on = 0;
     s_vflushed = s_iflushed = 0;
     s_kick_draws = s_kick_verts = 0;
     s_cur_ok = s_app_ok = 0;
@@ -255,6 +278,11 @@ static void flush_arena(void)
         s_kick_verts += s_used - s_vflushed;
         s_vflushed = s_used;
     }
+    if (s_hused > s_hflushed) {
+        dcache_flush(s_harena + s_hflushed, (u32)(s_hused - s_hflushed) * sizeof(VuHleVtx));
+        s_kick_verts += s_hused - s_hflushed;
+        s_hflushed = s_hused;
+    }
     if (s_iused > s_iflushed) {
         dcache_flush(s_idx + s_iflushed, (u32)(s_iused - s_iflushed) * sizeof(u16));
         s_iflushed = s_iused;
@@ -287,7 +315,8 @@ static void flush(void)
          * before mipmaps */
         PTex *x = s_app_ok && s_app.tme ? s_app.tex : NULL;
         if (x && x->levels) {
-            u8 lv = gs_pica_mip_draw(&s_app, s_vbase, 0, s_idx + s_ifirst, s_iused - s_ifirst)
+            u8 lv = s_hle_on || gs_pica_mip_draw(&s_app, s_vbase, 0, s_idx + s_ifirst,
+                                                 s_iused - s_ifirst)
                         ? x->levels : 0;
             if (x->tex.maxLevel != lv) {
                 x->tex.maxLevel = lv;
@@ -346,8 +375,10 @@ static void frame_end(void)
  * a field) fills C3D_Init's command buffer before the arena; a full one
  * is a libctru panic (svcBreak in GPUCMD_AddInternal) */
 #define CMD_SLACK_WORDS 0x4000u     /* 64 KB */
+static void hle_off(void);
 static void need(int nv, int ni)
 {
+    hle_off();      /* room in the PV arena: for its program */
     int room_i = s_iused + ni + 8 <= MAX_I;
     int room_cmd = gpuCmdBufOffset + CMD_SLACK_WORDS <= gpuCmdBufSize;
     if (s_used + nv <= MAX_V && room_i && room_cmd)
@@ -383,10 +414,23 @@ static void need(int nv, int ni)
     frame_begin();
 }
 
+/* back to the program for the CPU's vertices (PV) */
+static void hle_off(void)
+{
+    if (!s_hle_on)
+        return;
+    flush();
+    C3D_BindProgram(&s_prog);
+    C3D_SetAttrInfo(&s_attr);
+    C3D_SetBufInfo(&s_buf[s_seg]);
+    s_hle_on = 0;
+}
+
 /* the n vertices just written at s_used drawn as they are, without
  * indices (the present's and the upload's quads: see be_present) */
 static void draw_arrays(int n)
 {
+    hle_off();
     flush();
     int pc = gs_cat_enter(GS_CAT_DRAW);
     C3D_DrawArrays(GPU_TRIANGLES, s_used, n);
@@ -665,6 +709,7 @@ static void prep(const GSHwState *s, int nv, int ni)
 {
     gs_cat_where = "prep";
     frame_begin();
+    hle_off();
     need(nv, ni);
     if (!s_cur_ok || s->serial != s_cur.serial) {
         if (!s_cur_ok || memcmp(s, &s_cur, offsetof(GSHwState, serial))) {
@@ -774,6 +819,171 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
     for (int i = 0; i < n; i++)
         s_idx[s_iused + i] = (u16)(s_used - n + i);
     clip_commit(n);
+}
+
+/* ---- the VU1 chains taken over ---- */
+
+static void hle_on(void)
+{
+    if (s_hle_on)
+        return;
+    flush();
+    C3D_BindProgram(&s_hprog);
+    C3D_SetAttrInfo(&s_hattr);
+    C3D_SetBufInfo(&s_hbuf);
+    s_hle_on = 1;
+    /* the other program's constants may sit in the same registers */
+    s_hle_uok = 0;
+}
+
+/* room for nv vertices and ni indices in the HLE arena (as need) */
+static void hle_need(int nv, int ni)
+{
+    int room_i = s_iused + ni + 8 <= MAX_I;
+    int room_cmd = gpuCmdBufOffset + CMD_SLACK_WORDS <= gpuCmdBufSize;
+    if (s_hused + nv <= HMAX_V && room_i && room_cmd)
+        return;
+    s_splits++;
+    if (s_split_log < 16) {
+        s_split_log++;
+        printf("gspica: frame split (hle: %s full)\n",
+               !room_cmd ? "command buffer" : !room_i ? "index arena" : "vertex arena");
+    }
+    frame_end();
+    frame_begin();
+}
+
+static inline float fbits(uint32_t b)
+{
+    float f;
+    memcpy(&f, &b, 4);
+    return f;
+}
+
+/* PS2 floats the GPU cannot take (exponent 255: an IEEE Inf/NaN) */
+static int hle_big(const uint32_t *w, int n)
+{
+    for (int i = 0; i < n; i++)
+        if ((w[i] & 0x7f800000u) == 0x7f800000u)
+            return 1;
+    return 0;
+}
+
+/* the shader's uniforms for batch b drawn with state s */
+static void hle_uniforms(const VuHleBatch *b, const GSHwState *s, const GSHwHleInfo *h)
+{
+    const PTarget *t = s->target;
+    float u[HLE_NU][4];
+    float kx = 2.0f * t->sx / s_rt_w, ky = 2.0f * t->sy / s_rt_h;
+    float bx = (0.5f * t->sx) * (2.0f / s_rt_w) - 1.0f;
+    float by = (0.5f * t->sy) * (2.0f / s_rt_h) - 1.0f;
+    float sx = fbits(b->vscale[0]), sy = fbits(b->vscale[1]), sz = fbits(b->vscale[2]);
+    float ox = fbits(b->voff[0]), oy = fbits(b->voff[1]), oz = fbits(b->voff[2]);
+    /* clip = mat * (p, 1); GS window x = ox + sx * clip.x / clip.w - ofx,
+     * y alike, z = (oz + sz * clip.z / clip.w) * zscale; the target's
+     * x = (x * kx + bx) * w, z = -z * w, w = clip.w (as be_batch maps) */
+    float Bx = kx * (ox - h->ofx) + bx, By = ky * (oy - h->ofy) + by;
+    for (int j = 0; j < 4; j++) {
+        float r0 = fbits(b->mat[j][0]), r1 = fbits(b->mat[j][1]);
+        float r2 = fbits(b->mat[j][2]), r3 = fbits(b->mat[j][3]);
+        u[0][j] = kx * sx * r0 + Bx * r3;
+        u[1][j] = ky * sy * r1 + By * r3;
+        u[2][j] = -h->zscale * (sz * r2 + oz * r3);
+        u[3][j] = r3;
+    }
+    for (int l = 0; l < 4; l++) {
+        for (int k = 0; k < 3; k++)
+            u[4 + k][l] = fbits(b->ldir[k][l]);
+        for (int k = 0; k < 4; k++)
+            u[7 + k][l] = fbits(b->lcol[k][l]);
+        u[11][l] = fbits(b->amb[l]);
+        u[12][l] = fbits(b->emis[l]);
+        u[13][l] = fbits(b->cscale[l]) * (1.0f / 255.0f);
+    }
+    u[14][0] = s->fog ? fbits(b->fog[0]) : 0.0f;
+    u[14][1] = s->fog ? fbits(b->fog[1]) : 255.0f;
+    u[14][2] = 1.0f / 256.0f;
+    u[14][3] = 0.5f / 256.0f;
+    if (s_hle_uok && !memcmp(u, s_hle_u, sizeof u))
+        return;
+    flush();
+    for (int i = 0; i < HLE_NU; i++)
+        *C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, s_hloc + i, 1) =
+            FVec4_New(u[i][0], u[i][1], u[i][2], u[i][3]);
+    memcpy(s_hle_u, u, sizeof u);
+    s_hle_uok = 1;
+    s_hle_unif++;
+}
+
+/* a batch of a VU1 chain taken over, drawn here; 0: not (gsvu.c then
+ * kicks the packets the chain would have made) */
+static int be_hle(const VuHleBatch *b)
+{
+    const uint32_t *tg = vu_hle_tags(b);
+    /* the tag bits that count: PRE, PRIM, FLG, NREG; REGS 0..2 (the
+     * templates' other bits are whatever was in VU memory) */
+    uint32_t w1 = tg[1] & 0xffffc000u, w2 = tg[2] & 0xfffu, prim = (w1 >> 15) & 0x7ffu;
+    int nv = b->nv, ni = 0;
+    GSHwHleInfo h;
+    if (b->kind != VU_HLE_LIGHT_FOG || !s_harena)
+        goto no;
+    for (uint32_t t = 0; t < b->ns; t++) {
+        int nl = (int)(tg[4 * t] & 0x7fffu);
+        if ((tg[4 * t + 1] & 0xffffc000u) != w1 || (tg[4 * t + 2] & 0xfffu) != w2)
+            goto no;
+        if (nl >= 3)
+            ni += 3 * (nl - 2);
+    }
+    /* PRE, PACKED, 3 registers ST RGBAQ XYZF2, triangle strips */
+    if (!((w1 >> 14) & 1u) || ((w1 >> 26) & 3u) || (w1 >> 28) != 3u ||
+        w2 != 0x412u || (prim & 7u) != GS_TRISTRIP)
+        goto no;
+    if (nv > HMAX_V || ni + 8 > MAX_I ||
+        hle_big(&b->mat[0][0], (int)((offsetof(VuHleBatch, voff) + 16 -
+                                       offsetof(VuHleBatch, mat)) / 4)))
+        goto no;
+    if (!gs_hw_hle_begin(prim, &h))
+        goto no;
+    const GSHwState *s = h.s;
+    int pc = gs_cat_enter(GS_CAT_DRAW);
+    gs_cat_where = "hle";
+    frame_begin();
+    hle_need(nv, ni);
+    if (!s_cur_ok || s->serial != s_cur.serial) {
+        if (!s_cur_ok || memcmp(s, &s_cur, offsetof(GSHwState, serial))) {
+            flush();
+            apply(s);
+        }
+        s_cur = *s;
+        s_cur_ok = 1;
+    }
+    hle_on();
+    hle_uniforms(b, s, &h);
+    memcpy(s_harena + s_hused, vu_hle_vtx(b), (size_t)nv * sizeof(VuHleVtx));
+    {
+        u16 *ix = s_idx + s_iused;
+        int a = s_hused;
+        for (uint32_t t = 0; t < b->ns; t++) {
+            int nl = (int)(tg[4 * t] & 0x7fffu);
+            for (int i = 0; i + 2 < nl; i++) {
+                ix[0] = (u16)(a + i);
+                ix[1] = (u16)(a + i + 1);
+                ix[2] = (u16)(a + i + 2);
+                ix += 3;
+            }
+            a += nl;
+        }
+    }
+    s_hused += nv;
+    s_iused += ni;
+    s_hle_batches++;
+    s_hle_verts += (u64)nv;
+    gs_hw_hle_done((uint32_t)(ni / 3));
+    gs_cat_leave(pc);
+    return 1;
+no:
+    s_hle_fallback++;
+    return 0;
 }
 
 /* the mipmap levels of an RGBA8 texture from its level 0: each texel the
@@ -1161,6 +1371,25 @@ int gs_pica_init(int res_full, int texmax)
     }
     s_idx = (u16 *)((u8 *)s_arena + NSEG * ARENA_BYTES);
     s_vbase = s_arena;
+    /* the VU1 chains' program, vertex format and arena (be_hle) */
+    if (s_dvlb->numDVLE >= 2) {
+        shaderProgramInit(&s_hprog);
+        shaderProgramSetVsh(&s_hprog, &s_dvlb->DVLE[1]);
+        s_hloc = shaderInstanceGetUniformLocation(s_hprog.vertexShader, "cm");
+        AttrInfo_Init(&s_hattr);
+        AttrInfo_AddLoader(&s_hattr, 0, GPU_FLOAT, 3);           /* position */
+        AttrInfo_AddLoader(&s_hattr, 1, GPU_FLOAT, 3);           /* normal */
+        AttrInfo_AddLoader(&s_hattr, 2, GPU_UNSIGNED_BYTE, 4);   /* colour */
+        AttrInfo_AddLoader(&s_hattr, 3, GPU_FLOAT, 2);           /* S, T */
+        s_harena = s_hloc >= 0 ? (VuHleVtx *)linearAlloc(HARENA_BYTES) : NULL;
+        if (s_harena) {
+            BufInfo_Init(&s_hbuf);
+            BufInfo_Add(&s_hbuf, s_harena, sizeof(VuHleVtx), 4, 0x3210);
+            gs_hw_hle_hook = be_hle;
+        }
+    }
+    if (!s_harena)
+        printf("gspica: no HLE program or arena: VU1 chains as packets\n");
     for (int i = 0; i < NSEG; i++) {
         BufInfo_Init(&s_buf[i]);
         BufInfo_Add(&s_buf[i], s_arena + i * MAX_V, sizeof(PV), 4, 0x2310);
@@ -1221,6 +1450,10 @@ void gs_pica_stats(GSPicaStats *s)
     s->clip_tris = s_clip.clipped;
     s->clip_dropped = s_clip.dropped;
     s->clip_overflow = s_clip.overflow;
+    s->hle_batches = s_hle_batches;
+    s->hle_verts = s_hle_verts;
+    s->hle_fallback = s_hle_fallback;
+    s->hle_unif = s_hle_unif;
     memcpy(s->cb_ticks, s_cb_ticks, sizeof s_cb_ticks);
     memcpy(s->cb_calls, s_cb_calls, sizeof s_cb_calls);
 }
