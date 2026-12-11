@@ -21,12 +21,16 @@ from decoder import (decode, branch_target, jump_target, disasm, K_NORMAL,
                      K_BRANCH, K_LIKELY, K_J, K_JAL, K_JR, K_JALR, K_BAL,
                      K_BAL_LIKELY, K_ERET, K_INVALID,
                      is_unconditional_branch)
+import os
 import codegen
+from regcache import regcache
 
 
 class FuncEmitter(object):
-    def __init__(self, prog, funcs, comments=True):
+    def __init__(self, prog, funcs, comments=True,
+                 regs=not os.environ.get("PS2RECOMP_NO_REGCACHE")):
         self.prog = prog
+        self.regs = regs            # GPRs in C locals (regcache.py)
         self.funcs = funcs
         self.comments = comments
         self.untranslated = {}      # name -> count (sites)
@@ -162,7 +166,8 @@ class FuncEmitter(object):
                 out.append("L_%08x:;" % pc)
             out.extend(l for l in lines if l.strip())
         out.append("}\n")
-        return "\n".join(out)
+        text = "\n".join(out)
+        return regcache(text) if self.regs else text
 
     # ---- pieces -----------------------------------------------------------
 
@@ -173,7 +178,12 @@ class FuncEmitter(object):
             self.untranslated[name] = self.untranslated.get(name, 0) + 1
             return "    ctx->pc = 0x%08xu; ee_bad_insn(ctx, 0x%08xu, " \
                    "0x%08xu); return;" % (pc, pc, w)
-        return "    " + s if s else ""
+        return "    " + self._mark(s) if s else ""
+
+    def _mark(self, s):
+        # one instruction's C between \x01 and \x02, for regcache's syncs
+        # around 128-bit uses (the marks are gone from what is written)
+        return "\x01%s\x02" % s if self.regs and s else s
 
     def _delay(self, pc, info):
         if pc not in info:
@@ -188,7 +198,7 @@ class FuncEmitter(object):
         if s is None:
             self.untranslated[name] = self.untranslated.get(name, 0) + 1
             return "ee_bad_insn(ctx, 0x%08xu, 0x%08xu); " % (pc, w)
-        return s + " " if s else ""
+        return self._mark(s) + " " if s else ""
 
     def _jump(self, t, pc, hook=True):
         """Control goes to t (a branch, j, or fall-through)."""
