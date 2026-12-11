@@ -193,6 +193,8 @@ typedef struct Rt {
     uint64_t prof_gs_idle, prof_ee_idle;
     uint64_t prof_vu_q2;    /* of prof_gs_idle: the VU thread waiting for room in q2 */
     uint32_t gs_syncs;
+    uint32_t vu_sig_late;           /* VU1 runs whose SIGNAL/FINISH the EE
+                                     * foresaw wrongly (gsvu.c, ee_kick_irq) */
     /* prof_wait by where the EE waited (RT_WAIT_*; the rest of prof_wait
      * is waiting for room in the queue), and the number of waits */
     uint64_t prof_wait_site[4];

@@ -832,10 +832,12 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                            (unsigned)(b->wait_n[k] - a->wait_n[k]));
                 }
                 printf(" queue room %.1f%%; VU thread waits for GS queue room "
-                       "%.1f%%; VIF1 parser (of EE+runtime) %.1f%%\n",
+                       "%.1f%%; VIF1 parser (of EE+runtime) %.1f%%; "
+                       "interrupts not as foreseen (so far) %u\n",
                        (wait - ws) * 100 / wall,
                        (double)(b->vu_q2 - a->vu_q2) * 100 / wall,
-                       (double)(b->vif1 - a->vif1) * 100 / wall);
+                       (double)(b->vif1 - a->vif1) * 100 / wall,
+                       (unsigned)rt.vu_sig_late);
             }
             printf("  gpu %s: %u draw calls\n", what,
                    (unsigned)(b->draws - a->draws));

@@ -305,6 +305,11 @@ static uint64_t vs_csr, vs_siglblid;
 static uint32_t vs_imr;
 
 /* as gs_raise: SIGNAL/FINISH unmasked in IMR interrupt the EE */
+/* VU thread: a VU1 run whose interrupts the EE raised itself (ee_kick_irq):
+ * the ones it raises go to vu_quiet_fired, to be checked, not pend_irq */
+static int vu_quiet;
+static uint32_t vu_quiet_fired;
+
 static void vs_raise(uint32_t bits)
 {
     uint32_t fire = 0;
@@ -313,7 +318,9 @@ static void vs_raise(uint32_t bits)
         fire |= GS_CSR_SIGNAL;
     if ((bits & GS_CSR_FINISH) && !(vs_imr & (1u << 9)))
         fire |= GS_CSR_FINISH;
-    if (fire)
+    if (fire && vu_quiet)
+        vu_quiet_fired |= fire;
+    else if (fire)
         __atomic_fetch_or(&pend_irq, fire, __ATOMIC_SEQ_CST);
 }
 
@@ -639,9 +646,10 @@ static uint32_t gif_walk_step(GifWalk *w, const uint8_t *mem, uint32_t mask,
             if (((w->regs >> (4 * r)) & 15) == 0xe) {
                 const uint8_t *q = mem + ((i + j) & mask) * 16;
                 uint8_t a = q[8];
-                if (a == GS_SIGNAL || a == GS_FINISH ||
-                    (apply && a == GS_LABEL))
-                    *sig = 1;
+                if (a == GS_SIGNAL || a == GS_FINISH)
+                    *sig |= 1;
+                else if (a == GS_LABEL)
+                    *sig |= apply ? 1 : 2;  /* scan only: LABEL apart */
                 if (apply == 1 && a >= GS_SIGNAL && a <= GS_LABEL) {
                     uint64_t v;
                     memcpy(&v, q, 8);
@@ -695,6 +703,136 @@ static int fs_skippable(uint32_t addr)
         return fs_last_skipped;
     return __atomic_load_n(&fs_prog[(addr >> 3) & 2047u], __ATOMIC_SEQ_CST)
            == FS_RAN;
+}
+
+/* ---- the EE's foresight of a kick's interrupts (threaded) ----
+ *
+ * At a VIF1 kick's end the EE waits for the VU thread if VU1 programs it
+ * queued may write SIGNAL or FINISH, and raises their interrupts then
+ * (irq_check). Nearly all those waits (~135 a second in Area 1, ~14 % of
+ * the main thread) are for one program, XGKICK_GS (library 0x240: xtop,
+ * xgkick), which kicks the packet the EE itself has just unpacked at TOP:
+ * the game's frame fences (SIGNAL, LABEL) and plain drawing alike. So the
+ * EE keeps which library code its MPGs put at each micro address
+ * (ee_ulib) and the V4-32 vectors it unpacked since the last VU1 start
+ * (ee_sh; valid per qword in ee_shv: a VU1 program may write its memory),
+ * walks such a packet itself and, if all of it is known, raises at the
+ * kick's end the interrupts its SIGNAL/FINISH writes raise (IMR as the
+ * EE wrote it: the GS sees it in the same order) without waiting. The
+ * record tells the VU thread, which keeps CSR and SIGLBLID as before but
+ * raises nothing for that run, and counts a run that raised other than
+ * foreseen (rt.vu_sig_late; then raised at the next sync). Any other
+ * program that has run and never written SIGNAL or FINISH (fs_skippable:
+ * the drawing chains) is foreseen to raise nothing, checked the same way.
+ * (Whether the VU thread has marked a program's first run yet only
+ * decides whether the EE waits, never what it raises.) */
+#define LIB_XGKICK_GS 0x240u
+static uint16_t ee_ulib[2048];      /* micro address / 8 -> library / 8 + 1 */
+static uint8_t ee_sh[1024 * 16];
+static uint32_t ee_shv[32];
+static uint32_t ee_pred_irq;        /* foreseen this kick: GS_CSR_* bits */
+
+/* CSR and SIGLBLID as the GS will have them once everything queued has
+ * run, kept by the EE (ee_csr_ok) while it can foresee every write: the
+ * game reads them in its SIGNAL handler, right after the kick, and a read
+ * waited for the VU thread (~180 a second in Area 1). Taken from the VU
+ * thread's shadow at each sync; then the EE's own CSR/SIGLBLID writes and
+ * vsyncs, and the foreseen packets' SIGNAL/FINISH/LABEL writes, as vs_*
+ * does them; anything else that may write them (a VU1 run not foreseen,
+ * GIF data with SIGNAL, FINISH or LABEL) leaves it unknown until the next
+ * sync. YGO_CSR_CHECK=1 (PC): every read waits all the same and compares. */
+static uint64_t ee_csr, ee_siglblid;
+static int ee_csr_ok, ee_csr_check;
+
+static void ee_reg(uint32_t a, uint64_t v)
+{
+    uint32_t id = (uint32_t)v, msk = (uint32_t)(v >> 32), cur;
+    switch (a) {
+    case GS_SIGNAL:
+        cur = (uint32_t)ee_siglblid;
+        ee_siglblid = (ee_siglblid & ~0xffffffffull) |
+                      ((cur & ~msk) | (id & msk));
+        ee_csr |= GS_CSR_SIGNAL;
+        break;
+    case GS_FINISH: ee_csr |= GS_CSR_FINISH; break;
+    case GS_LABEL:
+        cur = (uint32_t)(ee_siglblid >> 32);
+        ee_siglblid = (ee_siglblid & 0xffffffffull) |
+                      (uint64_t)((cur & ~msk) | (id & msk)) << 32;
+        break;
+    default: break;
+    }
+}
+
+static void ee_sh_put(uint32_t qa, const void *q)
+{
+    qa &= 0x3ffu;
+    memcpy(ee_sh + qa * 16u, q, 16);
+    ee_shv[qa >> 5] |= 1u << (qa & 31u);
+}
+
+static void ee_sh_drop(uint32_t qa)
+{
+    qa &= 0x3ffu;
+    ee_shv[qa >> 5] &= ~(1u << (qa & 31u));
+}
+
+/* n qwords from qa, one run (wrapping at 1024) */
+static void ee_sh_drop_run(uint32_t qa, uint32_t n)
+{
+    if (n >= 1024u) {
+        memset(ee_shv, 0, sizeof ee_shv);
+        return;
+    }
+    while (n) {
+        uint32_t b = qa & 31u, k = 32u - b;
+        qa &= 0x3ffu;
+        if (k > n)
+            k = n;
+        ee_shv[qa >> 5] &= ~(k == 32u ? ~0u : ((1u << k) - 1u) << b);
+        qa += k;
+        n -= k;
+    }
+}
+
+/* the packet at top: 1 and the SIGNAL/FINISH interrupts it raises in
+ * *fire (IMR as now), its SIGNAL/FINISH/LABEL writes in kw (up to 16, *nk),
+ * or 0 if any of it is not known */
+static int ee_kick_irq(uint32_t top, uint32_t *fire, uint32_t *ka,
+                       uint64_t *kv, uint32_t *nk)
+{
+    GifWalk w;
+    uint32_t i = 0, imr = (uint32_t)sh_priv[GS_IMR >> 4];
+    int sig = 0;
+    memset(&w, 0, sizeof w);
+    *fire = 0;
+    *nk = 0;
+    while (i < 1024) {
+        uint32_t qa = (top + i) & 0x3ffu;
+        if (!(ee_shv[qa >> 5] >> (qa & 31u) & 1u))
+            return 0;
+        if (w.active && w.ad && w.flg == 0) {
+            /* PACKED: this qword's register */
+            if (((w.regs >> (4 * w.reg)) & 15) == 0xe) {
+                uint8_t a = ee_sh[qa * 16u + 8];
+                if (a == GS_SIGNAL && !(imr & (1u << 8)))
+                    *fire |= GS_CSR_SIGNAL;
+                if (a == GS_FINISH && !(imr & (1u << 9)))
+                    *fire |= GS_CSR_FINISH;
+                if (a == GS_SIGNAL || a == GS_FINISH || a == GS_LABEL) {
+                    if (*nk == 16)
+                        return 0;
+                    ka[*nk] = a;
+                    memcpy(&kv[*nk], ee_sh + qa * 16u, 8);
+                    (*nk)++;
+                }
+            }
+        }
+        i += gif_walk_step(&w, ee_sh, 0x3ffu, top + i, 1, &sig, 0);
+        if (!w.active && w.eop)
+            return 1;
+    }
+    return 0;
 }
 
 /* Skipping goes by the game's own flips (a DISPFB write that changes the
@@ -881,10 +1019,28 @@ static void gs_thread_main(void *arg)
             memcpy(vus[1]->micro + h->a, d, h->b);
             vu_unmap_code(vus[1], h->a, h->b);
             break;
-        case R_VU1:
+        case R_VU1: {
+            /* bit 31: the EE raised its interrupts (bits 29, 30: SIGNAL,
+             * FINISH it expects) */
+            uint32_t want = (h->b >> 29) & 3u;
+            vu_quiet = (int)(h->b >> 31);
+            vu_quiet_fired = 0;
             vu_go(1, h->a == ~0u ? vus[1]->tpc : h->a, h->b & 0xffffu,
-                  h->b >> 16);
+                  (h->b >> 16) & 0x3ffu);
+            if (vu_quiet) {
+                uint32_t got = (vu_quiet_fired & GS_CSR_SIGNAL ? 1u : 0u) |
+                               (vu_quiet_fired & GS_CSR_FINISH ? 2u : 0u);
+                vu_quiet = 0;
+                if (got != want) {
+                    /* not as the EE foresaw: raised late, counted */
+                    __atomic_fetch_add(&rt.vu_sig_late, 1u, __ATOMIC_SEQ_CST);
+                    if (vu_quiet_fired)
+                        __atomic_fetch_or(&pend_irq, vu_quiet_fired,
+                                          __ATOMIC_SEQ_CST);
+                }
+            }
             break;
+        }
         case R_PRIV: {
             uint64_t v;
             memcpy(&v, d, 8);
@@ -960,6 +1116,10 @@ static void side_sync(int full, int site)
     uint64_t w0 = rt.prof_wait;
     rt.gs_syncs++;
     ee_wait(q1.head, full);
+    /* the VU thread has run everything queued: its shadow is current */
+    ee_csr = vs_csr;
+    ee_siglblid = vs_siglblid;
+    ee_csr_ok = 1;
     rt.prof_wait_site[site] += rt.prof_wait - w0;
     rt.wait_site_n[site]++;
     uint32_t bits = __atomic_exchange_n(&pend_irq, 0, __ATOMIC_SEQ_CST);
@@ -985,8 +1145,10 @@ void rt_gsvu_sync(void)
 /* VU1's memories: the VU thread done is enough */
 void rt_gsvu_vu_sync(void)
 {
-    if (threaded)
+    if (threaded) {
         side_sync(0, RT_WAIT_VUMEM);
+        memset(ee_shv, 0, sizeof ee_shv);   /* the EE may write VU memory */
+    }
 }
 
 void ps2rt_gs_sync(void)
@@ -1032,7 +1194,14 @@ static int irq_due_sig, irq_due_vu;
 static void irq_check(void)
 {
     int sig = irq_due_sig, vu = irq_due_vu;
+    uint32_t pred = ee_pred_irq;
     irq_due_sig = irq_due_vu = 0;
+    ee_pred_irq = 0;
+    if (pred) {
+        /* foreseen (ee_kick_irq): raised as side_sync would */
+        rt_trace(RT_T_GS, "GS irq %x (foreseen)\n", pred);
+        rt_intc_raise(0);
+    }
     if ((sh_priv[GS_IMR >> 4] & 0x300u) == 0x300u)
         return;
     if (sig || vu)
@@ -1065,8 +1234,11 @@ void rt_gif(int path, const uint8_t *p, uint32_t nqw)
         gif_exec(path, p, nqw);
         return;
     }
-    if (gif_data_sig(path, p, nqw))
+    int g = gif_data_sig(path, p, nqw);
+    if (g & 1)
         irq_due_sig = 1;
+    if (g)
+        ee_csr_ok = 0;
     while (nqw) {
         uint32_t k = nqw < GIF_CHUNK / 16 ? nqw : GIF_CHUNK / 16;
         q1_put(R_GIF, (uint32_t)path, k, p, k * 16);
@@ -1091,6 +1263,13 @@ void rt_gs_priv_write(uint32_t off, uint64_t v)
         sh_priv[GS_IMR >> 4] = v & 0x7f00;
     else if (off != GS_CSR && off <= GS_SIGLBLID)
         sh_priv[off >> 4] = v;
+    if (off == GS_CSR) {                /* as vs_priv */
+        ee_csr &= ~(v & 0x1f);
+        if (v & GS_CSR_RESET)
+            ee_csr &= ~(uint64_t)0x1f;
+    } else if (off == GS_SIGLBLID) {
+        ee_siglblid = v;
+    }
     q1_put(R_PRIV, off, 0, &v, 8);
 }
 
@@ -1101,8 +1280,22 @@ uint64_t rt_gs_priv_read(uint32_t off)
     off &= 0x1ff0;
     switch (off) {
     case GS_CSR: case GS_SIGLBLID:
-        /* the shadow, once the VU thread has caught up */
-        side_sync(0, RT_WAIT_CSR);
+        if (ee_csr_ok && !ee_csr_check)
+            return off == GS_CSR ? ee_csr : ee_siglblid;
+        if (ee_csr_ok) {
+            uint64_t c = ee_csr, l = ee_siglblid;
+            side_sync(0, RT_WAIT_CSR);
+            if (c != vs_csr || l != vs_siglblid) {
+                rt.vu_sig_late++;
+                rt_log("CSR/SIGLBLID foreseen %llx/%llx, are %llx/%llx\n",
+                       (unsigned long long)c, (unsigned long long)l,
+                       (unsigned long long)vs_csr,
+                       (unsigned long long)vs_siglblid);
+            }
+        } else {
+            /* the shadow, once the VU thread has caught up */
+            side_sync(0, RT_WAIT_CSR);
+        }
         return off == GS_CSR ? vs_csr : vs_siglblid;
     /* the registers gs_read_priv returns that only the EE writes */
     case GS_PMODE: case GS_SMODE1: case GS_SMODE2: case GS_DISPFB1:
@@ -1121,6 +1314,8 @@ void rt_gs_vsync(void)
         return;
     }
     q1_put(R_VSYNC, 0, 0, NULL, 0);
+    ee_csr ^= GS_CSR_FIELD;             /* as the VU thread's R_VSYNC */
+    ee_csr |= GS_CSR_VSINT;
     if (!(sh_priv[GS_IMR >> 4] & (1u << 11))) {
         rt_trace(RT_T_GS, "GS irq %x\n", GS_CSR_VSINT);
         rt_intc_raise(0);
@@ -1264,8 +1459,26 @@ static void vu_run(int unit, uint32_t addr)
         }
         fs_last_skipped = 0;
         if (threaded) {
-            q1_put(R_VU1, addr, top | itop << 16, NULL, 0);
-            irq_due_vu = 1;
+            uint32_t fire = 0, b = top | itop << 16, ka[16], nk;
+            uint64_t kv[16];
+            if (addr != ~0u &&
+                ee_ulib[(addr >> 3) & 2047u] == LIB_XGKICK_GS / 8u + 1u &&
+                ee_kick_irq(top, &fire, ka, kv, &nk)) {
+                b |= 1u << 31 | (fire & GS_CSR_SIGNAL ? 1u << 29 : 0u) |
+                     (fire & GS_CSR_FINISH ? 1u << 30 : 0u);
+                ee_pred_irq |= fire;
+                for (uint32_t j = 0; j < nk; j++)
+                    ee_reg(ka[j], kv[j]);
+            } else if (addr != ~0u && fs_skippable(addr)) {
+                /* a program that has run, never writing SIGNAL or FINISH
+                 * (the drawing chains): foreseen to raise nothing */
+                b |= 1u << 31;
+            } else {
+                irq_due_vu = 1;
+                ee_csr_ok = 0;
+            }
+            memset(ee_shv, 0, sizeof ee_shv);
+            q1_put(R_VU1, addr, b, NULL, 0);
             return;
         }
     }
@@ -1902,6 +2115,31 @@ static uint32_t unp_quick(Vif *v, uint32_t code, const uint8_t *s,
     unpq_fns[fmt][(imm >> 14) & 1][msk](v, (uint32_t *)(void *)(p + 32), s,
                                         n, wl);
     q1_publish(q1.head + size);
+    /* the EE's copy (ee_kick_irq): V4-32 kept, anything else forgotten */
+    if (fmt == 9 && !msk) {
+        const uint32_t *d = (const uint32_t *)(const void *)(p + 32);
+        uint32_t pos = 0;
+        for (uint32_t j = 0; j < n; j++, d += 4) {
+            ee_sh_put(qa, d);
+            qa++;
+            if (++pos == wl) {
+                pos = 0;
+                qa += cl - wl;
+            }
+        }
+    } else if (cl == wl) {
+        ee_sh_drop_run(qa, n);
+    } else {
+        uint32_t pos = 0;
+        for (uint32_t j = 0; j < n; j++) {
+            ee_sh_drop(qa);
+            qa++;
+            if (++pos == wl) {
+                pos = 0;
+                qa += cl - wl;
+            }
+        }
+    }
     return words;
 }
 
@@ -1969,6 +2207,9 @@ static void mpg_store(const Vif *v, uint32_t ua, const uint8_t *p, uint32_t k,
 {
     VUState *vu = vus[v->unit];
     if (v->rec) {
+        for (uint32_t j = 0; j < k; j += 8)
+            ee_ulib[((ua + j) >> 3) & 2047u] =
+                lib_off != ~0u ? (uint16_t)((lib_off + j) / 8u + 1u) : 0u;
         if (lib_off != ~0u)
             q1_put(R_MPGMAP, ua, k, &lib_off, 4);
         else
@@ -2108,6 +2349,8 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
                         break;
                     }
                 }
+                if (v->rec)
+                    memset(ee_shv, 0, sizeof ee_shv);   /* rare: forgotten */
                 v->need = unpack_words_c(v->cycle, code);
                 unpack_begin(v);
                 if (!v->need)
@@ -2173,6 +2416,8 @@ static int gs_thread_start(void)
     vs_csr = gs_read_priv(GS_CSR);
     vs_imr = (uint32_t)gs_read_priv(GS_IMR);
     vs_siglblid = gs_read_priv(GS_SIGLBLID);
+    ee_csr_ok = 0;
+    ee_csr_check = getenv("YGO_CSR_CHECK") != NULL;
     irq_due_sig = irq_due_vu = 0;
     vu_sleeping = vu_space = vu_space_target = 0;
     ee_waiting = ee_target = pend_irq = 0;
@@ -2272,7 +2517,8 @@ void rt_gsvu_close(void)
         gs_own = 0;
         threaded = 0;
         vif[1].rec = 0;
-        rt_log("GS side: the EE waited for it %u times\n", rt.gs_syncs);
+        rt_log("GS side: the EE waited for it %u times; interrupts not as "
+               "foreseen %u\n", rt.gs_syncs, rt.vu_sig_late);
     }
 #ifdef VU_PROFILE
     if (rec_f) {

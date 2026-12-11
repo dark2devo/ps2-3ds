@@ -1749,3 +1749,10 @@ mask before most masked UNPACKs); DMA, interrupts, the sound mix ~3 %.
   again only when STMASK, STROW or STCOL change a value. Area 1 18.27 ->
   19.07 vsync/s, menus 77.7 -> 80.1; PC frames and 3DS screenshots
   identical.
+* The kick-end and CSR waits foreseen (`threads.md`, "Which kicks
+  wait"): the main thread's waits 13.8 % -> 0 % (Area 1), Area 1 19.07 ->
+  21.71 vsync/s, Select Area 18.99 -> 23.47, menus 80.1 -> 82.1; the
+  screenshots identical, nothing foreseen wrongly. Kick-end waits alone
+  went to 0 but moved to the CSR reads of the game's SIGNAL handler
+  (11 %); the EE's own CSR/SIGLBLID removed those as well. The main
+  thread is now all EE and runtime (95 %, the VIF1 parser 23 % of it).

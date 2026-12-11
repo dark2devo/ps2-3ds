@@ -221,6 +221,37 @@ of the kick; it is done later, and still in order.
   meanwhile, as in any wait): the register shadow then holds whatever its
   packets raised (`kick_len`'s walk, the same step function).
 
+* **PATH1, foreseen** (`ee_kick_irq`, since 2026-12-11): most VU1 starts
+  need no wait after all. XGKICK_GS (library 0x240: `xtop`, `xgkick`)
+  kicks the packet the EE itself has just unpacked at TOP -- the game's
+  frame fences (SIGNAL, LABEL) and plain drawing alike, ~135 waits a
+  second in Area 1. The EE keeps which library code its MPGs put at each
+  micro address (`ee_ulib`) and the V4-32 vectors it unpacked since the
+  last VU1 start (`ee_sh`, valid per qword: a VU1 program may write its
+  memory; forgotten at a VU1-memory sync and at an UNPACK of the general
+  path), walks such a packet and, if all of it is known, raises at the
+  kick's end the interrupts its SIGNAL/FINISH writes raise (IMR as the
+  EE wrote it), without waiting. Any other program that has run and never
+  written SIGNAL, FINISH or LABEL (`fs_skippable`: the drawing chains) is
+  foreseen to raise nothing. The R_VU1 record carries the foresight (bit
+  31, and 29/30: SIGNAL/FINISH expected); the VU thread keeps CSR and
+  SIGLBLID as before for that run but raises nothing, and counts a run
+  that raised other than foreseen (`rt.vu_sig_late`, "interrupts not as
+  foreseen"; then raised at the next sync). Whether the VU thread has
+  marked a program's first run yet decides only whether the EE waits.
+* **CSR and SIGLBLID, foreseen**: the game reads them in its SIGNAL
+  handler right after the kick, and each read waited for the VU thread
+  instead. The EE keeps both as the GS will have them once everything
+  queued has run (`ee_csr`, `ee_siglblid`): taken from the VU thread's
+  shadow at each sync, then its own CSR/SIGLBLID writes and vsyncs and
+  the foreseen packets' SIGNAL/FINISH/LABEL writes applied as `vs_*` does;
+  a VU1 run not foreseen or GIF data writing SIGNAL, FINISH or LABEL
+  leaves them unknown until the next sync, and a read then waits as
+  before. `YGO_CSR_CHECK=1` (PC): every read waits all the same and
+  compares. Free Battle, PC: the main thread's waits 40 881 -> 10 202
+  (4 in the Azahar run), 0 foreseen wrongly, 0 CSR/SIGLBLID differences in
+  the compare mode, frames identical.
+
 So the wait is exact: every record that may raise SIGNAL or FINISH is
 still followed by a wait for the VU thread at the end of its kick, and
 only those. (Before the register shadow, a raise also waited for the GS
