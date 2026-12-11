@@ -1823,3 +1823,11 @@ helpers. Checked against the original on every call of the bench run
 (1 228 800, every GPR, VF, ACC, SA and the 64 bytes stored: 0
 differences). Aligned calls only: 25.34 -> 25.36; all: 26.05 vsync/s in
 Area 1, Select Area 30.17.
+
+Memory outside the inlined RAM test, Area 1 per vsync (PC counts): 6 378
+accesses through RAM's accelerated uncached mirror (0x30000000: the game
+writes DMA packets there), 143 through 0x20000000, 235 to hardware
+registers, none to the scratchpad. A mirror access went through
+ee_mem_*_slow, rt_ptr and a memcpy of variable size; mirror_ptr
+(ps2rt/hooks.c) now takes it first with a copy of fixed size: Area 1
+26.05 -> 26.50 vsync/s.

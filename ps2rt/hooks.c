@@ -93,10 +93,29 @@ void rt_rdstr(char *buf, size_t cap, uint32_t a)
 
 /* ---- memory hooks ------------------------------------------------------- */
 
+/* RAM through its uncached mirrors (0x20000000, 0x30000000: the game
+ * writes its DMA packets through the accelerated one, ~6 400 accesses a
+ * vsync in Area 1, and reads some back): first, without rt_ptr or a
+ * memcpy of variable size. NULL if addr is not one. */
+static inline uint8_t *mirror_ptr(uint32_t addr)
+{
+    uint32_t p = addr & 0x0FFFFFFFu;
+    return (addr >> 29) == 1 && p <= EE_RAM_SIZE - 16u ? rt.ram + p : NULL;
+}
+
 uint64_t ee_mem_read_slow(EECtx *ctx, uint32_t addr, int size)
 {
     uint64_t v = 0;
-    uint8_t *p = rt_ptr(addr, (uint32_t)size);
+    uint8_t *p = mirror_ptr(addr);
+    if (p) {
+        switch (size) {
+        case 1: return p[0];
+        case 2: { uint16_t x; memcpy(&x, p, 2); return x; }
+        case 4: { uint32_t x; memcpy(&x, p, 4); return x; }
+        default: memcpy(&v, p, 8); return v;
+        }
+    }
+    p = rt_ptr(addr, (uint32_t)size);
     if (p) {
         memcpy(&v, p, (size_t)size);
         return v;
@@ -119,7 +138,16 @@ uint64_t ee_mem_read_slow(EECtx *ctx, uint32_t addr, int size)
 
 void ee_mem_write_slow(EECtx *ctx, uint32_t addr, uint64_t v, int size)
 {
-    uint8_t *p = rt_ptr(addr, (uint32_t)size);
+    uint8_t *p = mirror_ptr(addr);
+    if (p) {
+        switch (size) {
+        case 1: p[0] = (uint8_t)v; return;
+        case 2: { uint16_t x = (uint16_t)v; memcpy(p, &x, 2); return; }
+        case 4: { uint32_t x = (uint32_t)v; memcpy(p, &x, 4); return; }
+        default: memcpy(p, &v, 8); return;
+        }
+    }
+    p = rt_ptr(addr, (uint32_t)size);
     if (p) {
         memcpy(p, &v, (size_t)size);
         return;
@@ -145,7 +173,12 @@ void ee_mem_write_slow(EECtx *ctx, uint32_t addr, uint64_t v, int size)
 
 void ee_mem_read128_slow(EECtx *ctx, uint32_t addr, ee_u128 *out)
 {
-    uint8_t *p = rt_ptr(addr, 16);
+    uint8_t *p = mirror_ptr(addr);
+    if (p) {
+        memcpy(out, p, 16);
+        return;
+    }
+    p = rt_ptr(addr, 16);
     if (p) {
         memcpy(out, p, 16);
         return;
@@ -156,7 +189,12 @@ void ee_mem_read128_slow(EECtx *ctx, uint32_t addr, ee_u128 *out)
 
 void ee_mem_write128_slow(EECtx *ctx, uint32_t addr, const ee_u128 *v)
 {
-    uint8_t *p = rt_ptr(addr, 16);
+    uint8_t *p = mirror_ptr(addr);
+    if (p) {
+        memcpy(p, v, 16);
+        return;
+    }
+    p = rt_ptr(addr, 16);
     if (p) {
         memcpy(p, v, 16);
         return;
