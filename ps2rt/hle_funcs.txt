@@ -18,3 +18,4 @@
 002b6c80  # the game's frame step: counted, then the original runs
 0028bb18  # _InitSys: find the kernel's syscall table (FindAddress loop)
 003bb040  # the PSS movie player loop: movies are skipped (no IPU model)
+001d9b90  # sceVu0MulMatrix: without the clamps when they cannot apply (hle_vu0.c)

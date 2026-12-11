@@ -12,8 +12,9 @@ import argparse
 import collections
 import struct
 
-TAGS = ["", "VIF1 parser", "sound", "wait", "GS call", "DMA kick",
-        "VIF1 UNPACK quick", "VIF1 UNPACK", "VIF1 DIRECT", "VIF1 MSCAL"]
+TAGS = ["", "VIF1 parser", "sound", "wait", "GIF PATH3 DMA", "DMA kick",
+        "VIF1 UNPACK quick", "VIF1 UNPACK", "VIF1 DIRECT", "VIF1 MSCAL",
+        "VU thread wake", "VIF1 raw run put", "irq check"]
 
 
 def read(path):

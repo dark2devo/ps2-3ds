@@ -504,8 +504,11 @@ static void ee_wait(uint32_t target, int full)
 static void q1_publish(uint32_t head)
 {
     __atomic_store_n(&q1.head, head, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&vu_sleeping, __ATOMIC_SEQ_CST))
+    if (__atomic_load_n(&vu_sleeping, __ATOMIC_SEQ_CST)) {
+        EE_PROF_TAG_BEGIN(EE_TAG_WAKE);
         rt.gs_thread->event_signal(ev_work);
+        EE_PROF_TAG_END();
+    }
 }
 
 /* room for a record of up to size bytes in q1: where to write it (it is
@@ -2312,6 +2315,7 @@ static void vifraw_apply(const QHdr *h)
 /* the EE: a run of nbytes at p, the VIF state at its start st */
 static void vifraw_put(const VrState *st, const uint8_t *p, uint32_t nbytes)
 {
+    EE_PROF_TAG_BEGIN(EE_TAG_RAWPUT);
     uint32_t size = 16u + (uint32_t)sizeof(VrState) + ((nbytes + 15u) & ~15u);
     uint8_t *q = q1_reserve(size);
     QHdr *h = (QHdr *)(void *)q;
@@ -2322,6 +2326,7 @@ static void vifraw_put(const VrState *st, const uint8_t *p, uint32_t nbytes)
     memcpy(q + 16, st, sizeof *st);
     qcpy(q + 16 + sizeof *st, p, nbytes);
     q1_publish(q1.head + size);
+    EE_PROF_TAG_END();
 }
 
 /* the EE: an UNPACK that can go in a raw run (unp_quick's conditions):

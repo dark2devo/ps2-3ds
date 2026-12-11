@@ -39,9 +39,12 @@ static void chan_data(int ch, const uint8_t *p, uint32_t nqw)
     case 0: case 1:
         rt_vif(ch, p, nqw * 16, ee_addr(p));
         break;
-    case 2:
+    case 2: {
+        EE_PROF_TAG_BEGIN(EE_TAG_GSCALL);
         rt_gif(3, p, nqw);
+        EE_PROF_TAG_END();
         break;
+    }
     default:
         break;
     }
@@ -172,7 +175,11 @@ void rt_dma_kick(int ch)
         rt.prof_vif1 += rt.clock() - t0 - (rt.prof_wait - w0);
     rt.dma[ch].busy = 1;
     rt.dma[ch].done_at = rt_cycles + DMA_MIN_CYCLES + n * DMA_QW_CYCLES;
-    rt_gsvu_irq_check();
+    {
+        EE_PROF_TAG_BEGIN(EE_TAG_IRQCHK);
+        rt_gsvu_irq_check();
+        EE_PROF_TAG_END();
+    }
     rt_update_next_event();
     EE_PROF_TAG_END();
 }

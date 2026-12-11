@@ -21,12 +21,16 @@
 
 #define EE_PROF_DEPTH 64
 
-enum { EE_TAG_NONE, EE_TAG_VIF1, EE_TAG_SOUND, EE_TAG_WAIT, EE_TAG_GSCALL,
+enum { EE_TAG_NONE, EE_TAG_VIF1, EE_TAG_SOUND, EE_TAG_WAIT,
+       EE_TAG_GSCALL,   /* GIF DMA (PATH3) into q1 */
        EE_TAG_DMA,      /* rt_dma_kick, less the VIF1 parser below it */
        EE_TAG_UNPQ,     /* VIF1 parser: the quick UNPACK path */
        EE_TAG_UNP,      /* VIF1 parser: the general UNPACK path */
        EE_TAG_DIRECT,   /* VIF1 parser: DIRECT(HL) to PATH2 */
        EE_TAG_MSCAL,    /* VIF1 parser: MSCAL/MSCNT (a VU1 program) */
+       EE_TAG_WAKE,     /* waking the VU thread (an event signal) */
+       EE_TAG_RAWPUT,   /* VIF1 parser: a raw run into q1 */
+       EE_TAG_IRQCHK,   /* the GS side's interrupts checked (a DMA kick's end) */
        EE_TAG_N };
 
 #if EE_PROF

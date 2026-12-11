@@ -1758,9 +1758,9 @@ mask before most masked UNPACKs); DMA, interrupts, the sound mix ~3 %.
   thread is now all EE and runtime (95 %, the VIF1 parser 23 % of it).
 * `sceVu0MulMatrix` (001d9b90) in C, its 16 multiply-adds in locals
   (checked against the original on 720 896 calls, all in place: 0
-  differences): Area 1 21.71 -> 21.69. Not kept: the PC sampler's 4 %
-  for it does not carry over to the 3DS; the game's own code needs a
-  profile taken on the 3DS (Azahar) before more of it is written by hand.
+  differences): Area 1 21.71 -> 21.69. Not kept then: each of its 112
+  operations still went through the EE's clamp. See below for the
+  version that is kept.
 
 ## The EE profile on the 3DS (PROF=1)
 
@@ -1812,3 +1812,14 @@ piece; the VU thread (57 % idle) decodes the UNPACKs into VU1 memory.
 Area 1 23.10 -> 25.34 vsync/s, Select Area 25.08 -> 29.45; VIF1 DMA
 23.1 -> 15.3 % of the main thread; VU thread idle 57 -> 42 %, GS thread
 busy 72 -> 80 %. PC frames and 3DS screenshots identical.
+
+`sceVu0MulMatrix` (001d9b90, ps2rt/hle_vu0.c), 6-8 % of the main thread
+by itself in the 3DS profile: its 112 float operations each carried the
+EE's clamp of an infinity/NaN result. With all 32 inputs below 2^62 none
+can overflow, so it runs them without (one check of the inputs); ~40 %
+of the calls have an unaligned matrix, where the original's QFSRV loads,
+word stores and the SA/r6/r7 it leaves are reproduced with the same
+helpers. Checked against the original on every call of the bench run
+(1 228 800, every GPR, VF, ACC, SA and the 64 bytes stored: 0
+differences). Aligned calls only: 25.34 -> 25.36; all: 26.05 vsync/s in
+Area 1, Select Area 30.17.
