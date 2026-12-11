@@ -174,6 +174,7 @@ static void frame_begin(void)
     if (s_in_frame)
         return;
     int pc = gs_cat_enter(GS_CAT_GPUWAIT);
+    gs_cat_where = "frame begin";
     u64 t0 = svcGetSystemTick();
     C3D_FrameBegin(0);
     s_wait_ticks += svcGetSystemTick() - t0;
@@ -233,18 +234,29 @@ static void busy_mark(void)
         __atomic_store_n(&s_busy_t0, svcGetSystemTick(), __ATOMIC_RELEASE);
 }
 
+/* n bytes at p out of the CPU's data cache, for the GPU: the kernel call
+ * itself (svcFlushProcessDataCache, in the exheader's list), not a request
+ * to GSP (GSPGPU_FlushDataCache: an IPC round trip to the GSP service,
+ * whose thread runs on core 1 -- the GS thread's core with gscore=1 --
+ * and then makes the same kernel call); GSP's if the kernel refuses */
+static void dcache_flush(const void *p, u32 n)
+{
+    if (R_FAILED(svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)p, n)))
+        GSPGPU_FlushDataCache(p, n);
+}
+
 /* the vertices and indices written since the last time out of the CPU's
  * data cache (the GPU reads them from memory): the vertex arena's
  * current segment from s_vflushed, the indices from s_iflushed */
 static void flush_arena(void)
 {
     if (s_used > s_vflushed) {
-        GSPGPU_FlushDataCache(s_vbase + s_vflushed, (u32)(s_used - s_vflushed) * sizeof(PV));
+        dcache_flush(s_vbase + s_vflushed, (u32)(s_used - s_vflushed) * sizeof(PV));
         s_kick_verts += s_used - s_vflushed;
         s_vflushed = s_used;
     }
     if (s_iused > s_iflushed) {
-        GSPGPU_FlushDataCache(s_idx + s_iflushed, (u32)(s_iused - s_iflushed) * sizeof(u16));
+        dcache_flush(s_idx + s_iflushed, (u32)(s_iused - s_iflushed) * sizeof(u16));
         s_iflushed = s_iused;
     }
 }
@@ -256,6 +268,7 @@ static void flush_arena(void)
  * again before the next frame begin, which waits for the GPU. */
 static void kick(void)
 {
+    gs_cat_where = "kick";
     flush_arena();
     busy_mark();
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
@@ -268,6 +281,7 @@ static void flush(void)
 {
     if (s_iused > s_ifirst) {
         int pc = gs_cat_enter(GS_CAT_DRAW);
+        gs_cat_where = "draw";
         /* a mipmapped texture: its smaller levels for a 3D draw only;
          * 2D drawing (menus, text, cards, pictures) samples level 0 as
          * before mipmaps */
@@ -341,9 +355,12 @@ static void need(int nv, int ni)
     if (room_i && room_cmd && s_seg + 1 < NSEG) {
         /* the next arena segment, in the same frame: a vertex buffer
          * change is GPU state like any other (16-bit indices address one
-         * segment) */
+         * segment); the rest of the old one flushed, as a kick would */
         flush();
+        int pc = gs_cat_enter(GS_CAT_DRAW);
+        gs_cat_where = "segment";
         flush_arena();
+        gs_cat_leave(pc);
         s_seg++;
         s_vbase = s_arena + s_seg * MAX_V;
         s_used = s_vflushed = 0;
@@ -562,6 +579,7 @@ static void apply(const GSHwState *s)
     PTarget *t = s->target;
     const GSHwState *o = s_app_ok ? &s_app : NULL;
     bind_target(t, s->depth);
+    gs_cat_where = "apply";
 
     /* scissor, in target pixels */
     if (!o || o->target != s->target || o->sc_x0 != s->sc_x0 || o->sc_y0 != s->sc_y0 ||
@@ -645,6 +663,7 @@ static float s_kx, s_ky, s_bx, s_by, s_iu, s_iv;
 /* a frame, room, the state applied and its vertex mapping */
 static void prep(const GSHwState *s, int nv, int ni)
 {
+    gs_cat_where = "prep";
     frame_begin();
     need(nv, ni);
     if (!s_cur_ok || s->serial != s_cur.serial) {
@@ -827,6 +846,7 @@ static void *tex_create(const uint32_t *rgba, int w, int h, int cap, int mip)
     }
     u32 size = (u32)pw * ph * 4;
     if (x->tex.maxLevel > 0) {
+        gs_cat_where = "mipmaps";
         mip_fill(&x->tex);
         C3D_Tex2DGetImagePtr(&x->tex, -1, &size);
         /* the nearest level (no blend between two levels), no LOD bias;
@@ -835,7 +855,7 @@ static void *tex_create(const uint32_t *rgba, int w, int h, int cap, int mip)
         x->levels = (u8)x->tex.maxLevel;
         x->tex.maxLevel = 0;
     }
-    GSPGPU_FlushDataCache(x->tex.data, size);
+    dcache_flush(x->tex.data, size);
     return x;
 }
 
@@ -1066,9 +1086,9 @@ static u64 s_cb_ticks[GSPICA_NCB], s_cb_calls[GSPICA_NCB];
                                         s_cb_calls[k]++; } gs_cat_leave(pc_); } while (0)
 
 static void *pf_target_create(uint32_t fbp, uint32_t fbw, int psm)
-{ PROF_BEGIN(0, GS_CAT_STATE); void *r = be_target_create(fbp, fbw, psm); PROF_END(0); return r; }
+{ PROF_BEGIN(0, GS_CAT_STATE); gs_cat_where = "target create"; void *r = be_target_create(fbp, fbw, psm); PROF_END(0); return r; }
 static void *pf_depth_create(uint32_t zbp, uint32_t fbw, int psm)
-{ PROF_BEGIN(0, GS_CAT_STATE); void *r = be_depth_create(zbp, fbw, psm); PROF_END(0); return r; }
+{ PROF_BEGIN(0, GS_CAT_STATE); gs_cat_where = "depth create"; void *r = be_depth_create(zbp, fbw, psm); PROF_END(0); return r; }
 static void pf_draw(const GSHwState *st, const GSHwVertex *v, int n)
 { PROF_BEGIN(1, GS_CAT_VERTEX); be_draw(st, v, n); PROF_END(1); }
 static void *pf_tex_create(const uint32_t *rgba, int w, int h)

@@ -821,6 +821,7 @@ static int build_state_(void)
 static int build_state(void)
 {
     int pc = gs_cat_enter(GS_CAT_STATE);
+    gs_cat_where = "state build";
     int r = build_state_();
     gs_cat_leave(pc);
     return r;

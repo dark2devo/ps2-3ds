@@ -681,6 +681,30 @@ static void report_gst(const Snap *a, const Snap *b, const char *what,
         printf(" other %.1f idle %.1f", d[GS_CAT_OTHER] * 100 / wall, idle * 100 / wall);
     printf(" (%%; %llu switches, clock ~%.1f)\n", (unsigned long long)(b->cat_sw - a->cat_sw),
            (double)(b->cat_sw - a->cat_sw) * s_tick_cost * 100 / wall);
+    /* the once-a-second line: the parts' single stretches of 10 ms or
+     * more (gs_cat_long_*; OTHER, where the thread sleeps, left out),
+     * then counted afresh (read and cleared while the GS thread runs: a
+     * stretch may land in the next second) */
+    if (what[0] != 'l')
+        return;
+    int any = 0;
+    for (int k = 1; k < GS_CAT_N; k++) {
+        uint32_t n = gs_cat_long_n[k];
+        if (!n)
+            continue;
+        const char *where = gs_cat_long_where[k];
+        printf("%s %s %u (max %.1f ms%s%s)", any ? "," : "  gst long stretches:", name[k],
+               (unsigned)n, (double)gs_cat_long_max[k] * 1000.0 / (double)TICKS_PER_SEC,
+               where ? ", at " : "", where ? where : "");
+        any = 1;
+        gs_cat_long_n[k] = 0;
+        gs_cat_long_max[k] = 0;
+        gs_cat_long_where[k] = NULL;
+    }
+    if (any)
+        printf("\n");
+    gs_cat_long_n[GS_CAT_OTHER] = 0;
+    gs_cat_long_max[GS_CAT_OTHER] = 0;
 }
 
 /* the split of a stretch of wall time a..b, to the log and (row) bottom */
@@ -1166,6 +1190,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * whose own cost is measured here once */
     if (cfg.prof_detail) {
         gs_set_prof_clock(clock_ticks);
+        gs_cat_long_ticks = TICKS_PER_SEC / 100;   /* stretches of 10 ms and more */
         u64 best = ~0ull;
         for (int r = 0; r < 8; r++) {
             u64 t0 = svcGetSystemTick();

@@ -179,6 +179,17 @@ extern uint64_t gs_cat_ticks[GS_CAT_N];
 extern uint64_t gs_cat_switches;
 extern uint64_t (*gs_prof_clock)(void);
 int gs_cat_switch(int k);
+/* Long stays: with gs_cat_long_ticks set, a part's single stretches of
+ * that length or more are counted (gs_cat_long_n) and the longest kept
+ * (gs_cat_long_max), with gs_cat_where -- a label the code sets at the
+ * points worth telling apart (NULL: none) -- as it was when that one
+ * ended. A stall in a part (a blocking call, the thread preempted) shows
+ * as a few long stays, steady work as many short ones. */
+extern uint64_t gs_cat_long_ticks;
+extern uint32_t gs_cat_long_n[GS_CAT_N];
+extern uint64_t gs_cat_long_max[GS_CAT_N];
+extern const char *gs_cat_long_where[GS_CAT_N];
+extern const char *gs_cat_where;
 static inline int gs_cat_enter(int k) { return gs_prof_clock ? gs_cat_switch(k) : 0; }
 static inline void gs_cat_leave(int prev) { if (gs_prof_clock) gs_cat_switch(prev); }
 

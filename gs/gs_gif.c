@@ -50,13 +50,26 @@ void gs_set_prof_clock(uint64_t (*clock)(void))
     cat_t = clock ? clock() : 0;
     gs_prof_clock = clock;
 }
+uint64_t gs_cat_long_ticks;
+uint32_t gs_cat_long_n[GS_CAT_N];
+uint64_t gs_cat_long_max[GS_CAT_N];
+const char *gs_cat_long_where[GS_CAT_N];
+const char *gs_cat_where;
 int gs_cat_switch(int k)
 {
     int prev = cat_cur;
     if (k == prev)
         return prev;              /* no clock read: the same part goes on */
     uint64_t t = gs_prof_clock();
-    gs_cat_ticks[prev] += t - cat_t;
+    uint64_t d = t - cat_t;
+    gs_cat_ticks[prev] += d;
+    if (gs_cat_long_ticks && d >= gs_cat_long_ticks) {
+        gs_cat_long_n[prev]++;
+        if (d > gs_cat_long_max[prev]) {
+            gs_cat_long_max[prev] = d;
+            gs_cat_long_where[prev] = gs_cat_where;
+        }
+    }
     cat_t = t;
     cat_cur = k;
     gs_cat_switches++;
