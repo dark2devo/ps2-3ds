@@ -1855,3 +1855,14 @@ was most of the GS thread's "upload" (a third of it), with the GS thread
 on (docs/ygo/gs.md, "Prepared textures"; a new key, so the pack is built
 again). Area 1 29.34 -> 29.91 vsync/s; GS thread 92 -> 61 % busy, VU
 thread 65 -> 87 %.
+
+The SPU2 mixer (spu2_mix) runs voice by voice over blocks of 256 frames
+instead of frame by frame: it went over all 48 voices every frame, silent
+ones too, and made each volume again for every sample. The sums are of
+integers, a voice touches only its own state, the end flags (ORed) and
+SPU2 RAM (not written during a mix), and the two BGM stream channels
+free a ring slot only once both are done with it: the same output.
+Checked on every mix of the bench run against the frame-by-frame loop
+(5 120 calls, 3.58 M frames: samples, voices, end flags and stream state
+equal). Sound 6.1 -> 3.5 % of the main thread; Area 1 29.91 -> 30.60
+vsync/s, menus 101.6 -> 111.6.
