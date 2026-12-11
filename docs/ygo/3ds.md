@@ -245,6 +245,18 @@ takes 40 MB out of what libctru would otherwise leave unallocated.
 
 ## Running it in Azahar (from WSL)
 
+**Speed bench**: `tools/ygo_azahar_bench.sh [vsyncs] [config lines...]`
+installs `ygo3ds/YGO-CMC-3DS.cia`, runs the Free Battle input script
+(the imported save, Load Data, Area 1) with threads=2 and `prof=1`, and
+prints the mean vsync/s of the menus, Select Area and Area 1 (8400
+vsyncs: also the duel). Azahar's tick counter is emulated time, so the
+numbers do not depend on the PC. The card's own config, input script,
+log and save are moved aside for the run and put back afterwards; the
+run's log is `build-ygo/bench/log.txt`. 3feded2, 5100 vsyncs (7.5
+minutes): menus 54.5, Select Area 4.33, Area 1 6.75 vsync/s. A cache in
+front of `ee_lookup_func`'s binary search was measured with it and not
+kept: 4.31 and 6.72 (EE time 32.4 -> 31.7 %).
+
     azahar.exe -i 'C:\...\YGO-CMC-3DS.cia'        # installs title 0004000009AE9A00
     azahar.exe 'C:\...\content\XXXXXXXX.app'       # boots the installed content
 
