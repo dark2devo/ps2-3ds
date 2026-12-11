@@ -1703,3 +1703,26 @@ and found again by comparing their 64 KB with the cached copy).
   the parser 10 points.
 * Wake-ups: the VIF1 parser's ~27 % is not the event signals (batching
   them changed nothing).
+
+## Azahar, 2026-12-11: the VIF1 parser by hand
+
+Azahar charges one tick a plain ARM instruction (20 M `subs`/`bne`: 20.1
+M ticks) and ~355 a clock read; so the profile is an instruction count.
+Timed by part in Area 1 (clock reads subtracted): an UNPACK cost ~1 070
+instructions, ~14 vectors of ~17 each, the rest the streaming general
+path -- the open record, the carry, a lane byte a vector, two divisions
+by the vector size, the mask tables made afresh. 64 000 UNPACKs a second:
+the parser was 27 % of the main thread.
+
+* The quick UNPACK (`threads.md`, `R_UNPQ`): V3-32 10 instructions a
+  vector, V4-8 colours 12, masked ~20 for the rows from 3 on. The parser
+  27 % -> 16 %; but the main thread then waited at kick ends for the VU
+  thread instead (6 % -> 14.5 %): 16.75 -> 17.31 vsync/s.
+* The VU thread, by record (Area 1, per second): VU1 programs 13 %,
+  vertex records 6 % (~340 ticks for 14 vectors), GIF records (the
+  texture data, on to the GS thread) 6 % at ~7 000 ticks each -- mostly a
+  memcpy. newlib's memcpy takes ~0.85 ticks a byte in Azahar, an 8-register
+  LDM/STM loop 0.38: `qcpy` (`ps2rt/qcpy.h`) for the queues' bulk copies
+  (EE -> q1, q1 -> q2, XGKICK packets, HLE batches, vertex records).
+  17.31 -> 18.65 vsync/s, the screenshots byte-identical. The GS thread
+  is now the bound (91 % busy, IMAGE uploads 56 % of it).
