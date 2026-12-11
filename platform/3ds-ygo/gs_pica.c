@@ -95,9 +95,9 @@ static C3D_AttrInfo s_attr;
  * and fog), vertex format (VuHleVtx, as the VIF unpacked them) and arena;
  * the indices share s_idx. The uniforms are kept while they stay the same,
  * so consecutive batches of one object are one draw. */
-#define HARENA_BYTES (1024 * 1024)
+#define HARENA_BYTES (2048 * 1024)
 #define HMAX_V (HARENA_BYTES / (int)sizeof(VuHleVtx))
-#define HLE_NU 15                          /* vec4 uniforms, from "cm" on */
+#define HLE_NU 26                          /* vec4 uniforms, from "cm" on */
 extern int (*gs_hw_hle_hook)(const VuHleBatch *b);   /* ps2rt/gsvu.c */
 static shaderProgram_s s_hprog;
 static C3D_AttrInfo s_hattr;
@@ -107,6 +107,8 @@ static int s_hused, s_hflushed;            /* vertices in the arena; out of the 
 static int s_hle_on;                       /* the HLE program is bound */
 static int s_hle_uok;                      /* s_hle_u is what the uniforms hold */
 static int s_hloc;                         /* location of "cm" */
+static int s_hgen = -1;                    /* the bool "texgen" */
+static int s_hle_gen;                      /* what it holds */
 static float s_hle_u[HLE_NU][4];
 static u64 s_hle_batches, s_hle_verts, s_hle_fallback, s_hle_unif;
 static C3D_BufInfo s_buf[NSEG];       /* one per arena segment */
@@ -873,46 +875,89 @@ static int hle_big(const uint32_t *w, int n)
 static void hle_uniforms(const VuHleBatch *b, const GSHwState *s, const GSHwHleInfo *h)
 {
     const PTarget *t = s->target;
-    float u[HLE_NU][4];
+    const unsigned k = b->kind;
+    float u[HLE_NU][4], C[4][4];
     float kx = 2.0f * t->sx / s_rt_w, ky = 2.0f * t->sy / s_rt_h;
     float bx = (0.5f * t->sx) * (2.0f / s_rt_w) - 1.0f;
     float by = (0.5f * t->sy) * (2.0f / s_rt_h) - 1.0f;
     float sx = fbits(b->vscale[0]), sy = fbits(b->vscale[1]), sz = fbits(b->vscale[2]);
     float ox = fbits(b->voff[0]), oy = fbits(b->voff[1]), oz = fbits(b->voff[2]);
-    /* clip = mat * (p, 1); GS window x = ox + sx * clip.x / clip.w - ofx,
-     * y alike, z = (oz + sz * clip.z / clip.w) * zscale; the target's
-     * x = (x * kx + bx) * w, z = -z * w, w = clip.w (as be_batch maps) */
+    int gen = (k & VU_HLE_TEXGEN) != 0;
+    /* C[j][l]: clip.l = sum_j C[j][l] * (p, 1).j; with MV, MP * (MV * p).xyz1 */
+    for (int j = 0; j < 4; j++)
+        for (int l = 0; l < 4; l++) {
+            if (k & VU_HLE_MV) {
+                float c = j == 3 ? fbits(b->mp[3][l]) : 0.0f;
+                for (int i = 0; i < 3; i++)
+                    c += fbits(b->mat[j][i]) * fbits(b->mp[i][l]);
+                C[j][l] = c;
+            } else {
+                C[j][l] = fbits(b->mat[j][l]);
+            }
+        }
+    /* GS window x = ox + sx * clip.x / clip.w - ofx, y alike, z = (oz + sz
+     * * clip.z / clip.w) * zscale; the target's x = (x * kx + bx) * w,
+     * z = -z * w, w = clip.w (as be_batch maps) */
     float Bx = kx * (ox - h->ofx) + bx, By = ky * (oy - h->ofy) + by;
     for (int j = 0; j < 4; j++) {
-        float r0 = fbits(b->mat[j][0]), r1 = fbits(b->mat[j][1]);
-        float r2 = fbits(b->mat[j][2]), r3 = fbits(b->mat[j][3]);
+        float r0 = C[j][0], r1 = C[j][1], r2 = C[j][2], r3 = C[j][3];
         u[0][j] = kx * sx * r0 + Bx * r3;
         u[1][j] = ky * sy * r1 + By * r3;
         u[2][j] = -h->zscale * (sz * r2 + oz * r3);
         u[3][j] = r3;
     }
     for (int l = 0; l < 4; l++) {
-        for (int k = 0; k < 3; k++)
-            u[4 + k][l] = fbits(b->ldir[k][l]);
-        for (int k = 0; k < 4; k++)
-            u[7 + k][l] = fbits(b->lcol[k][l]);
-        u[11][l] = fbits(b->amb[l]);
-        u[12][l] = fbits(b->emis[l]);
+        int lit = (k & VU_HLE_LIGHT) != 0;
+        for (int i = 0; i < 3; i++)
+            u[4 + i][l] = lit ? fbits(b->ldir[i][l]) : 0.0f;
+        for (int i = 0; i < 4; i++)
+            u[7 + i][l] = lit ? fbits(b->lcol[i][l]) : 0.0f;
+        u[11][l] = lit ? fbits(b->amb[l]) : 1.0f;
+        u[12][l] = lit ? fbits(b->emis[l]) : 0.0f;
         u[13][l] = fbits(b->cscale[l]) * (1.0f / 255.0f);
     }
-    u[14][0] = s->fog ? fbits(b->fog[0]) : 0.0f;
-    u[14][1] = s->fog ? fbits(b->fog[1]) : 255.0f;
+    /* F = 0 without FOG_LINEAR (STQ.w as TRANS leaves it) */
+    u[14][0] = s->fog && (k & VU_HLE_FOG) ? fbits(b->fog[0]) : 0.0f;
+    u[14][1] = !s->fog ? 255.0f : (k & VU_HLE_FOG) ? fbits(b->fog[1]) : 0.0f;
     u[14][2] = 1.0f / 256.0f;
     u[14][3] = 0.5f / 256.0f;
-    if (s_hle_uok && !memcmp(u, s_hle_u, sizeof u))
+    /* tm[2] (15, 16), em[3] (17..19), nm[3] (20..22), tg[3] (23..25) */
+    memset(u[15], 0, sizeof(float) * 4 * (HLE_NU - 15));
+    for (int j = 0; j < 2; j++)
+        for (int i = 0; i < 4; i++)
+            u[15 + j][i] = (k & VU_HLE_TEXMAT) ? fbits(b->tmat[i][j]) : (float)(i == j);
+    if (gen)
+        for (int j = 0; j < 3; j++)
+            for (int i = 0; i < 4; i++) {
+                u[17 + j][i] = fbits(b->mat[i][j]);
+                u[20 + j][i] = i < 3 ? fbits(b->nmat[i][j]) : 0.0f;
+                u[23 + j][i] = fbits(b->tgm[i][j]);
+            }
+    if (s_hle_uok && s_hle_gen == gen && !memcmp(u, s_hle_u, sizeof u))
         return;
     flush();
     for (int i = 0; i < HLE_NU; i++)
         *C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, s_hloc + i, 1) =
             FVec4_New(u[i][0], u[i][1], u[i][2], u[i][3]);
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_hgen, gen);
     memcpy(s_hle_u, u, sizeof u);
+    s_hle_gen = gen;
     s_hle_uok = 1;
     s_hle_unif++;
+}
+
+/* the parameters the chain of kind k reads: none of exponent 255 */
+static int hle_params_big(const VuHleBatch *b)
+{
+    const unsigned k = b->kind;
+    return hle_big(&b->mat[0][0], 16) || hle_big(b->cscale, 4) ||
+           hle_big(b->vscale, 4) || hle_big(b->voff, 4) ||
+           ((k & VU_HLE_LIGHT) && (hle_big(&b->ldir[0][0], 12) || hle_big(&b->lcol[0][0], 16) ||
+                                   hle_big(b->amb, 4) || hle_big(b->emis, 4))) ||
+           ((k & VU_HLE_FOG) && hle_big(b->fog, 4)) ||
+           ((k & VU_HLE_MV) && hle_big(&b->mp[0][0], 16)) ||
+           ((k & VU_HLE_TEXGEN) && (hle_big(&b->nmat[0][0], 12) || hle_big(&b->tgm[0][0], 16))) ||
+           ((k & VU_HLE_TEXMAT) && hle_big(&b->tmat[0][0], 16));
 }
 
 /* a batch of a VU1 chain taken over, drawn here; 0: not (gsvu.c then
@@ -925,7 +970,7 @@ static int be_hle(const VuHleBatch *b)
     uint32_t w1 = tg[1] & 0xffffc000u, w2 = tg[2] & 0xfffu, prim = (w1 >> 15) & 0x7ffu;
     int nv = b->nv, ni = 0;
     GSHwHleInfo h;
-    if (b->kind != VU_HLE_LIGHT_FOG || !s_harena)
+    if (!s_harena)
         goto no;
     for (uint32_t t = 0; t < b->ns; t++) {
         int nl = (int)(tg[4 * t] & 0x7fffu);
@@ -938,9 +983,7 @@ static int be_hle(const VuHleBatch *b)
     if (!((w1 >> 14) & 1u) || ((w1 >> 26) & 3u) || (w1 >> 28) != 3u ||
         w2 != 0x412u || (prim & 7u) != GS_TRISTRIP)
         goto no;
-    if (nv > HMAX_V || ni + 8 > MAX_I ||
-        hle_big(&b->mat[0][0], (int)((offsetof(VuHleBatch, voff) + 16 -
-                                       offsetof(VuHleBatch, mat)) / 4)))
+    if (nv > HMAX_V || ni + 8 > MAX_I || hle_params_big(b))
         goto no;
     if (!gs_hw_hle_begin(prim, &h))
         goto no;
@@ -1380,8 +1423,12 @@ int gs_pica_init(int res_full, int texmax)
         AttrInfo_AddLoader(&s_hattr, 0, GPU_FLOAT, 3);           /* position */
         AttrInfo_AddLoader(&s_hattr, 1, GPU_FLOAT, 3);           /* normal */
         AttrInfo_AddLoader(&s_hattr, 2, GPU_UNSIGNED_BYTE, 4);   /* colour */
-        AttrInfo_AddLoader(&s_hattr, 3, GPU_FLOAT, 2);           /* S, T */
-        s_harena = s_hloc >= 0 ? (VuHleVtx *)linearAlloc(HARENA_BYTES) : NULL;
+        AttrInfo_AddLoader(&s_hattr, 3, GPU_FLOAT, 3);           /* S, T, R */
+        s_hgen = shaderInstanceGetUniformLocation(s_hprog.vertexShader, "texgen");
+        /* hle_uniforms writes the vectors in a row from "cm" */
+        if (shaderInstanceGetUniformLocation(s_hprog.vertexShader, "tg") != s_hloc + HLE_NU - 3)
+            s_hloc = -1;
+        s_harena = s_hloc >= 0 && s_hgen >= 0 ? (VuHleVtx *)linearAlloc(HARENA_BYTES) : NULL;
         if (s_harena) {
             BufInfo_Init(&s_hbuf);
             BufInfo_Add(&s_hbuf, s_harena, sizeof(VuHleVtx), 4, 0x3210);

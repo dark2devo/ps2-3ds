@@ -386,19 +386,35 @@ known chain over one batch is not run at all. `vu_exec` asks `vu_hle_try`
 at every block start; at EXECUTE_CONVERT_COLOR it reads the rest of the
 jump list (library offsets through the upload map) and, for
 
-    EXECUTE_CONVERT_COLOR LIGHT_INFINITE_4_MC_AD TRANS_MVP_SCALE
-    [CLIP_TRIANGLESTRIP_ARRAY CLIP_SHARED+0x270] FOG_LINEAR
+    EXECUTE_CONVERT_COLOR [LIGHT_INFINITE_4_MC_AD]
+    ( TRANS_MVP_SCALE
+    | TRANS_MV [TRANS_MT_NONPROJECTIVE] TRANS_MP SCALE_COLORS
+    | TRANS_MVN TEXGEN_SPHERICAL TRANS_MP SCALE_COLORS )
+    [CLIP_TRIANGLESTRIP_ARRAY CLIP_SHARED+0x270] [FOG_LINEAR]
     VIEWPORT_KICK_END_ARRAY EXECUTE_ENDSTAGE
 
-(`VU_HLE_LIGHT_FOG`; ~60 % of the vertices of Select Area and Area 1),
-captures the batch -- the vertices as the VIF unpacked them (position,
-normal, colour bytes, S/T: 36 bytes each), the GIF tag templates, the
-matrix (qwords 4..7), colour scale (29), lights (qword 75.z: directions,
-colours, ambient, emissive), fog (31) and viewport (44, 45) -- into a
+(the kind: `VU_HLE_LIGHT`, `_MV`, `_NRM`, `_TEXGEN`, `_TEXMAT`, `_FOG`;
+~95 % of the vertices of Select Area and Area 1 -- the light+fog chain
+with TRANS_MVP_SCALE alone ~77 %), captures the batch -- the vertices as
+the VIF unpacked them (position, normal, colour bytes, S/T and the third
+texture word: 40 bytes each), the GIF tag templates, the matrices (qwords
+0..3 MV or 4..7 MVP, 8..10 normals, 12..15 MP, 16..19 texture, 20..23
+TEXGEN), colour scale (29), lights (qword 75.z: directions, colours,
+ambient, emissive), fog (31) and viewport (44, 45) -- into a
 `VuHleBatch`, hands it to `vu_hle_emit`, and goes on at EXECUTE_ENDSTAGE
 with vi01 as VIEWPORT_KICK_END_ARRAY leaves it. The modules' other
 results (registers, the transformed vertices in place, qwords 32 and 77)
 are not made: the next program does not read them (below).
+VIEWPORT_KICK_END_ARRAY's ST.w of even vertices is vf18.w, which it never
+writes: 1.0 after LIGHT, the w of the last normal TRANS_MVN loads (index
+n if n is odd, else n - 1), else as the program found it.
+
+TEXGEN_SPHERICAL per vertex (eye position e and normal n from TRANS_MVN):
+Q = rsqrt(|e|^2), r = (e - 2n (n.e)) Q, m = qwords 20..23 * (r, 1),
+P = erleng(m + (0, 0, 1)), S, T = 0.5 + (0.5 m.xy) P.
+TRANS_MT_NONPROJECTIVE: S, T = qwords 16..19 * (S, T, R, 1), R the third
+word of the unpacked texture coordinate (stale memory where the VIF
+unpacks two: 0 * R).
 
 Where the batch goes (`gsvu.c`, record `R_HLE` on the VU thread's queue):
 `gs_hw_hle_hook` if a GPU back end draws it itself, else `vu_hle_build`,
@@ -411,7 +427,11 @@ clip; a GPU back end clips itself and can set it to 0).
 
 Declined (the chain runs): a count or strip count out of range, a strip
 of 0 or over 1000 vertices, strips longer than the count, a colour word
-over 255. `vu_hle_mode`: 0 off (default), 1 on, 2 check (capture and
+over 255, and, with LIGHT and TRANS_MVN, a colour buffer whose end runs
+into the normals: LIGHT writes max(n, 1) + 4 colours, and where the
+normal buffer starts right after the colours TRANS_MVN and TEXGEN then
+read lit colours as the first normals (in Select Area and Area 1 ~1/6 of
+those batches; vertex 0's S, T differ). `vu_hle_mode`: 0 off (default), 1 on, 2 check (capture and
 build, then run the chain and compare its XGKICKs word for word);
 `ygo_pc --vu-hle 0|1|check`.
 
@@ -419,7 +439,11 @@ build, then run the chain and compare its XGKICKs word for word);
 444 751 batches compared, 0 differences, 2 208 declined (all: the clip
 stage would clip); mode 1, 444 751 batches (21.6 M vertices) taken over,
 the 1 390 PNG frames byte-identical to `--vu-hle 0`, serial and
-`--threads 2`.
+`--threads 2`. With the other kinds (same route): 584 240 batches
+compared, 0 differences (kinds 21: 444 751, 32: 42 308, 23: 33 772, 12:
+30 086, 2f: 28 067, 33: 5 256), 13 083 declined (7 378 would clip, the
+rest the colour/normal overlap); mode 1 with `--threads 2`, 584 240
+batches (28.4 M vertices), the 1 390 frames byte-identical.
 
 ## 4. What the library relies on
 

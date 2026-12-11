@@ -358,6 +358,9 @@ static void hle_report(void)
            (unsigned)vu_hle_stats.runs, (unsigned)vu_hle_stats.verts,
            (unsigned)vu_hle_stats.declined, (unsigned)vu_hle_stats.clipped,
            (unsigned)vu_hle_stats.checked, (unsigned)vu_hle_stats.mismatched);
+    for (int k = 0; k < 64; k++)
+        if (vu_hle_stats.kind_runs[k])
+            printf("  kind %02x: %u\n", k, (unsigned)vu_hle_stats.kind_runs[k]);
 }
 
 static void usage(void)

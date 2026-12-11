@@ -436,29 +436,35 @@ runner never installs a back end (its output is unchanged).
   the batches of a VU1 render chain the VU thread took over
   (`ps2recomp/vu/vu_hle.c`; `docs/ygo/vu-microcode.md`, "HLE chains")
   reach the back end through `gs_hw_hle_hook` as the vertices the VIF
-  unpacked (position, normal, colour bytes, S/T) plus the chain's
+  unpacked (position, normal, colour bytes, S/T/R) plus the chain's
   parameters. `gs_hw_hle_begin` writes PRIM as the strips' GIFtag would
   and makes the state current (`GSHwHleInfo`: XYOFFSET, the Z scale);
-  the back end then copies the vertices into an arena of their own (1
+  the back end then copies the vertices into an arena of their own (2
   MB), makes strip indices, and draws them with DVLE 1 of the same DVLB
   (no shader code upload on a switch): the position is one 4x4 uniform
-  matrix -- the game's (qwords 4..7) with the GS viewport (44, 45),
-  XYOFFSET, the target's mapping and the Z scale folded in, so clip
-  space is what `be_batch` would have written -- the colour is the four
-  infinite lights, ambient, emissive and the colour scale, the fog F from
-  the clip w (texcoord1 as for the CPU's vertices). Uniforms are compared
-  with the last set: consecutive batches of one object are one draw
-  (Select Area: ~3 100 batches a second in ~80 uniform sets). The GPU
-  clips (no `gs_pica_clip`), so the clip stage's batches are all taken
+  matrix -- the game's (qwords 4..7, or MP * MV from 12..15 and 0..3)
+  with the GS viewport (44, 45), XYOFFSET, the target's mapping and the
+  Z scale folded in, so clip space is what `be_batch` would have written
+  -- the colour is the four infinite lights, ambient, emissive and the
+  colour scale (a chain without LIGHT: lights 0, ambient 1), S/T the
+  texture matrix (identity without TRANS_MT_NONPROJECTIVE) or, under
+  the bool uniform `texgen`, TEXGEN_SPHERICAL's sphere map from the eye
+  position and normal; the fog F from the clip w (0 without FOG_LINEAR;
+  texcoord1 as for the CPU's vertices). Uniforms are compared with the
+  last set: consecutive batches of one object are one draw (Area 1:
+  ~4 800 batches a second in ~240 uniform sets). The GPU clips (no
+  `gs_pica_clip`), so the clip stage's batches are all taken
   (`vu_hle_clipcheck` 0). Handed back to `gsvu.c` (drawn as the packets
   the chain would have made): strips whose GIFtags differ in the bits
   that count (PRE, PRIM, FLG, NREG, REGS 0..2), not PACKED ST/RGBAQ/
-  XYZF2 triangle strips, a parameter of exponent 255, or a state
-  `gs_hw_hle_begin` refuses (flat shading, UV coordinates, no target).
-  Not reproduced: the GS's RGBAQ/ST/FOG registers keep their values
-  from before the strips (the packets would leave the last vertex's),
-  the 12.4 and integer truncation of X/Y/Z/F, and the Z clamp to the
-  format's maximum. `vuhle=0` in `sdmc:/ygocmc_config.txt` turns it off.
+  XYZF2 triangle strips, a parameter the chain reads of exponent 255, or
+  a state `gs_hw_hle_begin` refuses (flat shading, UV coordinates, no
+  target). Not reproduced: the GS's RGBAQ/ST/FOG registers keep their
+  values from before the strips (the packets would leave the last
+  vertex's), the 12.4 and integer truncation of X/Y/Z/F, the Z clamp to
+  the format's maximum, and the PS2's float rounding (the sphere-mapped
+  domes of Select Area differ in a few pixels). `vuhle=0` in
+  `sdmc:/ygocmc_config.txt` turns it off.
 * **Textures**: `gs_tc_get` (the raw cache, page generations) -> the
   palette or TEXA -> RGBA8 tiled into linear memory, cached per (TBP,
   TBW, PSM, size, a hash of the palette or TEXA); 24 MB budget on the

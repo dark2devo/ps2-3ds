@@ -2,13 +2,19 @@
  * ps2recomp/vu/vu_hle.c -- VU1 render chains taken over at a higher level
  * (vu_hle.h; docs/ygo/vu-microcode.md, "HLE chains").
  *
- * The chain (VU_HLE_LIGHT_FOG), from the jump list EXECUTE_RENDERLIST set
- * up at qword 78 (vi01 at EXECUTE_CONVERT_COLOR points at the next entry):
+ * The chains (vu_hle.h), from the jump list EXECUTE_RENDERLIST set up at
+ * qword 78 (vi01 at EXECUTE_CONVERT_COLOR points at the next entry):
  *
  *   EXECUTE_CONVERT_COLOR    colours (TOP+1.z) itof0 in place
  *   LIGHT_INFINITE_4_MC_AD   4 infinite lights, normals at TOP+1.y
  *   TRANS_MVP_SCALE          positions (TOP+1.x) to clip space, Q = 1/w
  *                            into STQ.z, colours *= qword 29
+ *   TRANS_MV                 positions to eye space (qwords 0..3)
+ *   TRANS_MVN                that, and normals by qwords 8..10
+ *   TEXGEN_SPHERICAL         STQ.xy from the eye position and normal
+ *   TRANS_MT_NONPROJECTIVE   STQ.xy = qwords 16..19 * STQ.xyz1
+ *   TRANS_MP                 eye positions to clip space (12..15), Q
+ *   SCALE_COLORS             colours *= qword 29
  *   [CLIP_TRIANGLESTRIP_ARRAY + CLIP_SHARED's exit for "no vertex outside
  *    the guard band"]
  *   FOG_LINEAR               STQ.w = clamp(w * fog.x + fog.y, 0, 255)
@@ -38,7 +44,13 @@ int vu_hle_pending;
 /* library offsets of the modules (vu_blocks) */
 #define LIB_CONVERT   0x0c370u
 #define LIB_LIGHT     0x05de0u
-#define LIB_TRANS     0x007e0u
+#define LIB_TRANS     0x007e0u      /* TRANS_MVP_SCALE */
+#define LIB_MV        0x01010u
+#define LIB_MVN       0x00e60u
+#define LIB_MP        0x01120u
+#define LIB_MTNP      0x01520u
+#define LIB_TEXGEN    0x0be60u
+#define LIB_SCALE     0x0c4a0u
 #define LIB_CLIPTSA   0x0cbf0u
 #define LIB_CLIPEXIT  0x0d280u      /* CLIP_SHARED + 0x270 */
 #define LIB_FOG       0x0e640u
@@ -47,6 +59,8 @@ int vu_hle_pending;
 
 #define ONE 0x3f800000u
 #define F255 0x437f0000u
+#define TWO  0x40000000u
+#define HALF 0x3f000000u
 
 /* jump list entry (a micro address / 8) -> library offset, ~0: no code */
 static uint32_t lib_at(const VUState *vu, uint32_t e)
@@ -61,43 +75,117 @@ static uint32_t lib_at(const VUState *vu, uint32_t e)
 typedef struct HV {
     uint32_t r[4];      /* clip position */
     uint32_t c[4];      /* colour after the light and the scale */
+    uint32_t st[2];     /* STQ.xy */
     uint32_t qz, f;     /* STQ.z (0 + Q), STQ.w (F) */
 } HV;
 
-static void chain_vertex(const VuHleBatch *b, const VuHleVtx *v, HV *o)
+/* adda ACC,vf29(0),M3; maddax M0,x; madday M1,y; maddz M2,z */
+static void trans(const uint32_t M[4][4], const uint32_t *x, uint32_t r[4])
 {
-    uint32_t C[4], D[4], M[4], La, L, a0, acc, q, st, F, l;
-    for (l = 0; l < 4; l++)
-        C[l] = vu_xitof(v->c[l], 0);                     /* EXECUTE_CONVERT_COLOR */
-    /* LIGHT_INFINITE_4_MC_AD (light_x, not the last vertex) */
+    uint32_t l, acc;
     for (l = 0; l < 4; l++) {
-        D[l] = vu_xmadd(vu_xmadd(vu_xmul(b->ldir[0][l], v->n[0]), b->ldir[1][l], v->n[1]),
-                        b->ldir[2][l], v->n[2]);
-        M[l] = vu_fmax(D[l], 0u);
+        acc = vu_xmadd(vu_xmadd(vu_xadd(0u, M[3][l]), M[0][l], x[0]), M[1][l], x[1]);
+        r[l] = vu_xmadd(acc, M[2][l], x[2]);
+    }
+}
+
+/* the clip position of v */
+static void clip_pos(const VuHleBatch *b, const uint32_t *p, uint32_t r[4])
+{
+    uint32_t e[4];
+    if (b->kind & VU_HLE_MV) {
+        trans(b->mat, p, e);                             /* TRANS_MV(N) */
+        trans(b->mp, e, r);                              /* TRANS_MP */
+    } else {
+        trans(b->mat, p, r);                             /* TRANS_MVP_SCALE */
+    }
+}
+
+/* TEXGEN_SPHERICAL for one vertex: eye position e, eye normal n */
+static void texgen(const VuHleBatch *b, const uint32_t *e, const uint32_t *n,
+                   uint32_t st[2])
+{
+    uint32_t s2, q, d, r[3], A, v15[4], m[2], P, sti, l;
+    s2 = vu_xmadd(vu_xadd(vu_xmul(e[0], e[0]), vu_xmul(e[1], e[1])), ONE,
+                  vu_xmul(e[2], e[2]));                  /* |e|^2 */
+    q = vu_xrsqrt(ONE, s2, &sti);                        /* rsqrt Q,vf09x,vf14x */
+    d = vu_xmadd(vu_xadd(vu_xmul(n[0], e[0]), vu_xmul(n[1], e[1])), ONE,
+                 vu_xmul(n[2], e[2]));                   /* n.e */
+    for (l = 0; l < 3; l++) {
+        r[l] = vu_xmsub(vu_xadd(0u, e[l]), vu_xmul(n[l], TWO), d);
+        r[l] = vu_xmul(r[l], q);                         /* mulq.xyz vf08 */
     }
     for (l = 0; l < 3; l++) {
-        La = vu_xmadd(vu_xmadd(vu_xmadd(vu_xmul(b->lcol[0][l], M[0]), b->lcol[1][l], M[1]),
-                               b->lcol[2][l], M[2]),
-                      b->lcol[3][l], M[3]);
-        L = vu_xmadd(La, b->amb[l], ONE);
-        o->c[l] = vu_fmin(vu_xmadd(vu_xmul(L, C[l]), b->emis[l], ONE), F255);
+        A = vu_xmadd(vu_xmadd(vu_xmadd(vu_xmul(b->tgm[0][l], r[0]), b->tgm[1][l], r[1]),
+                              b->tgm[2][l], r[2]),
+                     b->tgm[3][l], ONE);
+        v15[l] = vu_xmadd(A, l == 2 ? ONE : 0u, ONE);    /* maddw vf15,vf13 */
+        if (l < 2)
+            m[l] = vu_xmadd(A, 0u, 0u);                  /* madd vf08,vf00,vf00 */
     }
-    o->c[3] = vu_fmin(C[3], F255);
-    /* TRANS_MVP_SCALE (trans_x) */
-    for (l = 0; l < 4; l++) {
-        a0 = vu_xadd(0u, b->mat[3][l]);
-        acc = vu_xmadd(vu_xmadd(a0, b->mat[0][l], v->p[0]), b->mat[1][l], v->p[1]);
-        o->r[l] = vu_xmadd(acc, b->mat[2][l], v->p[2]);
+    v15[3] = 0u;
+    P = vu_efu(VU_EFU_ERLENG, v15, 0);
+    for (l = 0; l < 2; l++)
+        st[l] = vu_xmadd(vu_xadd(0u, HALF), vu_xmul(m[l], HALF), P);
+}
+
+static void chain_vertex(const VuHleBatch *b, const VuHleVtx *v, HV *o)
+{
+    uint32_t C[4], D[4], M[4], La, L, q, st, F, l, e[4], ne[3];
+    const unsigned k = b->kind;
+    for (l = 0; l < 4; l++)
+        C[l] = vu_xitof(v->c[l], 0);                     /* EXECUTE_CONVERT_COLOR */
+    if (k & VU_HLE_LIGHT) {
+        /* LIGHT_INFINITE_4_MC_AD (light_x) */
+        for (l = 0; l < 4; l++) {
+            D[l] = vu_xmadd(vu_xmadd(vu_xmul(b->ldir[0][l], v->n[0]), b->ldir[1][l], v->n[1]),
+                            b->ldir[2][l], v->n[2]);
+            M[l] = vu_fmax(D[l], 0u);
+        }
+        for (l = 0; l < 3; l++) {
+            La = vu_xmadd(vu_xmadd(vu_xmadd(vu_xmul(b->lcol[0][l], M[0]), b->lcol[1][l], M[1]),
+                                   b->lcol[2][l], M[2]),
+                          b->lcol[3][l], M[3]);
+            L = vu_xmadd(La, b->amb[l], ONE);
+            o->c[l] = vu_fmin(vu_xmadd(vu_xmul(L, C[l]), b->emis[l], ONE), F255);
+        }
+        o->c[3] = vu_fmin(C[3], F255);
+    } else {
+        memcpy(o->c, C, sizeof C);
+    }
+    o->st[0] = v->st[0];
+    o->st[1] = v->st[1];
+    if (k & VU_HLE_MV) {
+        trans(b->mat, v->p, e);                          /* TRANS_MV(N) */
+        if (k & VU_HLE_TEXGEN) {
+            for (l = 0; l < 3; l++)                      /* TRANS_MVN's normals */
+                ne[l] = vu_xmadd(vu_xmadd(vu_xmul(b->nmat[0][l], v->n[0]),
+                                          b->nmat[1][l], v->n[1]),
+                                 b->nmat[2][l], v->n[2]);
+            texgen(b, e, ne, o->st);
+        } else if (k & VU_HLE_TEXMAT) {
+            for (l = 0; l < 2; l++)                      /* TRANS_MT_NONPROJECTIVE */
+                o->st[l] = vu_xmadd(vu_xmadd(vu_xmadd(vu_xmul(b->tmat[0][l], v->st[0]),
+                                                      b->tmat[1][l], v->st[1]),
+                                             b->tmat[2][l], v->st[2]),
+                                    b->tmat[3][l], ONE);
+        }
+        trans(b->mp, e, o->r);                           /* TRANS_MP */
+    } else {
+        trans(b->mat, v->p, o->r);                       /* TRANS_MVP_SCALE */
     }
     for (l = 0; l < 4; l++)
-        o->c[l] = vu_xmul(o->c[l], b->cscale[l]);
+        o->c[l] = vu_xmul(o->c[l], b->cscale[l]);        /* or SCALE_COLORS */
     q = vu_xdiv(ONE, o->r[3], &st);
     o->qz = vu_xadd(0u, q);
-    /* FOG_LINEAR: mulay.w ACC,vf00,vf23y; maddx.w; minii.w I=255; maxi.w
-     * I=0; add.w with STQ.w (0 after TRANS) */
-    F = vu_xmadd(vu_xmul(ONE, b->fog[1]), o->r[3], b->fog[0]);
-    F = vu_fmax(vu_fmin(F, F255), 0u);
-    o->f = vu_xadd(F, 0u);
+    o->f = 0u;
+    if (k & VU_HLE_FOG) {
+        /* FOG_LINEAR: mulay.w ACC,vf00,vf23y; maddx.w; minii.w I=255;
+         * maxi.w I=0; add.w with STQ.w (0 after TRANS) */
+        F = vu_xmadd(vu_xmul(ONE, b->fog[1]), o->r[3], b->fog[0]);
+        F = vu_fmax(vu_fmin(F, F255), 0u);
+        o->f = vu_xadd(F, 0u);
+    }
 }
 
 /* ---- the packets ------------------------------------------------------- */
@@ -120,8 +208,8 @@ void vu_hle_build(const VuHleBatch *b,
             HV h;
             const VuHleVtx *v = &vt[a + i];
             chain_vertex(b, v, &h);
-            o[0] = vu_xmul(v->st[0], h.qz);
-            o[1] = vu_xmul(v->st[1], h.qz);
+            o[0] = vu_xmul(h.st[0], h.qz);
+            o[1] = vu_xmul(h.st[1], h.qz);
             o[2] = (i & 1u) ? h.qz : vu_xadd(0u, h.qz);
             o[3] = (i & 1u) ? h.f : b->vf18w;
             for (l = 0; l < 4; l++)
@@ -146,7 +234,7 @@ static void cp4(uint32_t d[4], const uint32_t *m, uint32_t qw)
 }
 
 /* the batch at TOP into cap_buf; 0: declined */
-static VuHleBatch *capture(VUState *vu, int clip)
+static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
 {
     const uint32_t *m = vu->mem.w;
     const uint16_t vi3 = vu->vi[3];
@@ -170,13 +258,34 @@ static VuHleBatch *capture(VUState *vu, int clip)
     }
     if (nv > (uint32_t)sn)
         return NULL;
-    b->kind = VU_HLE_LIGHT_FOG;
+    /* LIGHT writes max(n, 1) + 4 colours: where that runs into the normals
+     * TRANS_MVN reads afterwards, the microcode transforms lit colours
+     * (not reproduced: such a batch runs as microcode) */
+    if ((kind & (VU_HLE_LIGHT | VU_HLE_NRM)) == (VU_HLE_LIGHT | VU_HLE_NRM)) {
+        uint32_t c0 = col0 & 0x3ffu, n0 = nrm0 & 0x3ffu;
+        if (c0 < n0 + (uint32_t)sn + 2u && n0 < c0 + (uint32_t)sn + 4u)
+            return NULL;
+    }
+    b->kind = (uint16_t)kind;
     b->ns = ns;
     b->nv = (uint16_t)nv;
     b->clip = (uint16_t)clip;
-    b->vf18w = ONE;                       /* LIGHT leaves vf18 = (L, 1) */
-    for (l = 0; l < 4; l++)
-        cp4(b->mat[l], m, 4u + l);
+    /* VIEWPORT's even ST.w: vf18.w, written last by TRANS_MVN (a raw
+     * normal's w: the last it loads), else by LIGHT (1), else as it was */
+    if (kind & VU_HLE_NRM) {
+        uint32_t i = (sn & 1) ? (uint32_t)sn : (uint32_t)sn - 1u;
+        b->vf18w = m[QWI(nrm0 + (i ? i : 1u)) + 3];
+    } else {
+        b->vf18w = (kind & VU_HLE_LIGHT) ? ONE : vu->vf[18].u[3];
+    }
+    for (l = 0; l < 4; l++) {
+        cp4(b->mat[l], m, ((kind & VU_HLE_MV) ? 0u : 4u) + l);
+        cp4(b->mp[l], m, 12u + l);
+        cp4(b->tmat[l], m, 16u + l);
+        cp4(b->tgm[l], m, 20u + l);
+    }
+    for (l = 0; l < 3; l++)
+        cp4(b->nmat[l], m, 8u + l);
     cp4(b->cscale, m, 29);
     for (l = 0; l < 3; l++)
         cp4(b->ldir[l], m, vi7 + l);
@@ -198,19 +307,15 @@ static VuHleBatch *capture(VUState *vu, int clip)
         vt[j].c[0] = (uint8_t)c[0]; vt[j].c[1] = (uint8_t)c[1];
         vt[j].c[2] = (uint8_t)c[2]; vt[j].c[3] = (uint8_t)c[3];
         vt[j].st[0] = s[0]; vt[j].st[1] = s[1];
+        vt[j].st[2] = (kind & VU_HLE_TEXMAT) ? s[2] : 0u;
     }
     b->size = ((uint32_t)sizeof(VuHleBatch) + 16u * ns + (uint32_t)sizeof(VuHleVtx) * nv + 15u) & ~15u;
     if (clip && vu_hle_clipcheck) {
         /* the clip stage's test: any of the count's vertices outside the
          * guard band (TRANS_MVP_SCALE's clip codes) */
         for (j = 0; j < (uint32_t)sn; j++) {
-            const uint32_t *p = m + QWI(pos0 + j);
-            uint32_t r[4], acc;
-            for (l = 0; l < 4; l++) {
-                acc = vu_xmadd(vu_xmadd(vu_xadd(0u, b->mat[3][l]), b->mat[0][l], p[0]),
-                               b->mat[1][l], p[1]);
-                r[l] = vu_xmadd(acc, b->mat[2][l], p[2]);
-            }
+            uint32_t r[4];
+            clip_pos(b, m + QWI(pos0 + j), r);
             if (vu_clipbits(r[0], r[1], r[2], r[3])) {
                 vu_hle_stats.clipped++;
                 return NULL;
@@ -224,6 +329,7 @@ static VuHleBatch *capture(VUState *vu, int clip)
 
 typedef struct HLog { uint8_t *b; size_t n, cap; uint32_t kicks; } HLog;
 static HLog hlog[2];
+static unsigned hle_kind;
 
 static void hlog_put(HLog *k, const void *p, size_t n)
 {
@@ -266,16 +372,21 @@ void vu_hle_end(void)
             memcmp(hlog[0].b, hlog[1].b, hlog[0].n)) {
         if (vu_hle_stats.mismatched++ < 8) {
             size_t w, shown = 0;
-            fprintf(stderr, "vu_hle: chain differs (kicks %u/%u, %u/%u bytes)\n",
-                    (unsigned)hlog[0].kicks, (unsigned)hlog[1].kicks,
+            fprintf(stderr, "vu_hle: chain %02x differs (kicks %u/%u, %u/%u bytes)\n",
+                    (unsigned)hle_kind, (unsigned)hlog[0].kicks, (unsigned)hlog[1].kicks,
                     (unsigned)hlog[0].n, (unsigned)hlog[1].n);
             for (w = 0; w + 4 <= hlog[0].n && w + 4 <= hlog[1].n && shown < 12; w += 4) {
                 uint32_t x, y;
                 memcpy(&x, hlog[0].b + w, 4);
                 memcpy(&y, hlog[1].b + w, 4);
                 if (x != y) {
-                    fprintf(stderr, "  word %u (qword %u): hle %08x recomp %08x\n",
-                            (unsigned)(w / 4), (unsigned)(w / 16), (unsigned)x, (unsigned)y);
+                    float fx, fy, qx, qy;
+                    memcpy(&fx, &x, 4); memcpy(&fy, &y, 4);
+                    memcpy(&qx, hlog[0].b + (w & ~15u) + 8, 4);
+                    memcpy(&qy, hlog[1].b + (w & ~15u) + 8, 4);
+                    fprintf(stderr, "  word %u (qword %u): hle %08x recomp %08x (/q: %g %g)\n",
+                            (unsigned)(w / 4), (unsigned)(w / 16), (unsigned)x, (unsigned)y,
+                            fx / qx, fy / qy);
                     shown++;
                 }
             }
@@ -289,38 +400,67 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
 {
     const uint32_t *m = vu->mem.w;
     uint16_t vi1;
-    uint32_t e[7], k, j, end;
+    uint32_t e[10], L[10], k = 0, j, end;
+    unsigned kind = 0;
     VuHleBatch *b;
     int clip = 0;
     if (lib_off != LIB_CONVERT || vu->data_mask != 0x3fffu || vu_hle_pending)
         return 0;
     vi1 = vu->vi[1];
-    for (j = 0; j < 7; j++)
+    for (j = 0; j < 10; j++) {
         e[j] = (uint16_t)m[QWI(vi1 + j)];
-    if (lib_at(vu, e[0]) != LIB_LIGHT || lib_at(vu, e[1]) != LIB_TRANS)
-        return 0;
-    k = 2;
-    if (lib_at(vu, e[2]) == LIB_CLIPTSA) {
-        if (lib_at(vu, e[3]) != LIB_CLIPEXIT)
+        L[j] = lib_at(vu, e[j]);
+    }
+    if (L[k] == LIB_LIGHT) {
+        kind |= VU_HLE_LIGHT;
+        k++;
+    }
+    if (L[k] == LIB_TRANS) {
+        k++;
+    } else {
+        if (L[k] == LIB_MV) {
+            k++;
+            if (L[k] == LIB_MTNP) {
+                kind |= VU_HLE_TEXMAT;
+                k++;
+            }
+        } else if (L[k] == LIB_MVN && L[k + 1] == LIB_TEXGEN) {
+            kind |= VU_HLE_NRM | VU_HLE_TEXGEN;
+            k += 2;
+        } else {
+            return 0;
+        }
+        if (L[k] != LIB_MP || L[k + 1] != LIB_SCALE)
+            return 0;
+        kind |= VU_HLE_MV;
+        k += 2;
+    }
+    if (L[k] == LIB_CLIPTSA) {
+        if (L[k + 1] != LIB_CLIPEXIT)
             return 0;
         clip = 1;
-        k = 4;
+        k += 2;
     }
-    if (lib_at(vu, e[k]) != LIB_FOG || lib_at(vu, e[k + 1]) != LIB_VKEA ||
-            lib_at(vu, e[k + 2]) != LIB_ENDSTAGE)
+    if (L[k] == LIB_FOG) {
+        kind |= VU_HLE_FOG;
+        k++;
+    }
+    if (k + 1 >= 10 || L[k] != LIB_VKEA || L[k + 1] != LIB_ENDSTAGE)
         return 0;
-    end = k + 2;
-    b = capture(vu, clip);
+    end = k + 1;
+    b = capture(vu, kind, clip);
     if (!b) {
         vu_hle_stats.declined++;
         return 0;
     }
+    vu_hle_stats.kind_runs[kind & 63u]++;
     if (vu_hle_mode == 2) {
         /* the chain runs; its kicks are compared with these at the end */
         hlog[0].n = hlog[1].n = 0;
         hlog[0].kicks = hlog[1].kicks = 0;
         vu_hle_build(b, hle_kick_rec, NULL);
         vu_xgkick_tap = hle_tap;
+        hle_kind = kind;
         vu_hle_pending = 1;
         return 0;
     }

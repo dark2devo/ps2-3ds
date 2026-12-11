@@ -25,25 +25,39 @@
 extern "C" {
 #endif
 
-/* the chains */
+/* the chains: EXECUTE_CONVERT_COLOR, then (kind, a set of these)
+ *   [LIGHT_INFINITE_4_MC_AD]                       VU_HLE_LIGHT
+ *   TRANS_MVP_SCALE                                (no MV)
+ *   | TRANS_MV [TRANS_MT_NONPROJECTIVE] TRANS_MP SCALE_COLORS
+ *                                                  VU_HLE_MV [| TEXMAT]
+ *   | TRANS_MVN TEXGEN_SPHERICAL TRANS_MP SCALE_COLORS
+ *                                                  VU_HLE_MV | NRM | TEXGEN
+ *   [CLIP_TRIANGLESTRIP_ARRAY, CLIP_SHARED's no-clip exit]   (clip)
+ *   [FOG_LINEAR]                                   VU_HLE_FOG
+ *   VIEWPORT_KICK_END_ARRAY, EXECUTE_ENDSTAGE */
 enum {
-    /* EXECUTE_CONVERT_COLOR, LIGHT_INFINITE_4_MC_AD, TRANS_MVP_SCALE,
-     * [CLIP_TRIANGLESTRIP_ARRAY, CLIP_SHARED's no-clip exit], FOG_LINEAR,
-     * VIEWPORT_KICK_END_ARRAY */
-    VU_HLE_LIGHT_FOG = 1
+    VU_HLE_LIGHT  = 1,      /* 4 infinite lights on the colours */
+    VU_HLE_MV     = 2,      /* eye = mat * p, clip = mp * eye (else clip = mat * p) */
+    VU_HLE_NRM    = 4,      /* eye normals = nmat * n (for TEXGEN) */
+    VU_HLE_TEXGEN = 8,      /* S, T: sphere map of the eye reflection, tgm */
+    VU_HLE_TEXMAT = 16,     /* S, T = tmat * (S, T, R, 1) */
+    VU_HLE_FOG    = 32      /* F from the clip w (else 0) */
 };
+/* the first chain taken over */
+#define VU_HLE_LIGHT_FOG (VU_HLE_LIGHT | VU_HLE_FOG)
 
 #define VU_HLE_MAXV 1024u
 #define VU_HLE_MAXS 64u
 
 /* one vertex as unpacked: position and normal (float bits), the colour
- * (the unpacked integers, 0..255), S and T (float bits). 36 bytes, the
- * GPU's vertex format for the chain */
+ * (the unpacked integers, 0..255), S, T and the third texture word (float
+ * bits; the third 0 unless VU_HLE_TEXMAT, the one chain that reads it).
+ * 40 bytes, the GPU's vertex format for the chains */
 typedef struct VuHleVtx {
     uint32_t p[3];
     uint32_t n[3];
     uint8_t  c[4];
-    uint32_t st[2];
+    uint32_t st[3];
 } VuHleVtx;
 
 /* a captured batch: this header, ns GIF tag templates (4 words each),
@@ -51,17 +65,22 @@ typedef struct VuHleVtx {
  * its tag (low 15 bits of word 0) vertices. Parameters as VU words. */
 typedef struct VuHleBatch {
     uint32_t size;           /* bytes, everything; a multiple of 16 */
-    uint16_t kind, ns;
+    uint16_t kind, ns;       /* kind: VU_HLE_* */
     uint16_t nv, clip;       /* clip: the chain had the clip stage */
     uint32_t vf18w;          /* VIEWPORT's ST.w of even vertices */
-    uint32_t mat[4][4];      /* qwords 4..7: clip = mat * (p, 1) */
+    uint32_t mat[4][4];      /* qwords 4..7: clip = mat * (p, 1); with
+                                VU_HLE_MV qwords 0..3, eye = mat * (p, 1) */
     uint32_t cscale[4];      /* qword 29: colour scale after the light */
     uint32_t ldir[3][4];     /* light directions: row k = component k, lane l = light l */
     uint32_t lcol[4][4];     /* light l's colour */
     uint32_t amb[4], emis[4];
     uint32_t fog[4];         /* qword 31: F = w * x + y, clamped 0..255 */
     uint32_t vscale[4], voff[4];   /* qwords 44, 45 */
-} VuHleBatch;                 /* 288 bytes */
+    uint32_t mp[4][4];       /* qwords 12..15: clip = mp * (eye.xyz, 1) */
+    uint32_t nmat[3][4];     /* qwords 8..10: eye normal = nmat * n */
+    uint32_t tmat[4][4];     /* qwords 16..19: the texture matrix */
+    uint32_t tgm[4][4];      /* qwords 20..23: TEXGEN_SPHERICAL's matrix */
+} VuHleBatch;                 /* 544 bytes */
 
 static inline const uint32_t *vu_hle_tags(const VuHleBatch *b)
 {
@@ -76,6 +95,7 @@ typedef struct VuHleStats {
     uint32_t runs, verts;            /* taken over */
     uint32_t declined, clipped;      /* declined; of which the clip stage would clip */
     uint32_t checked, mismatched;
+    uint32_t kind_runs[64];          /* taken (or checked), by kind */
 } VuHleStats;
 
 /* 0 off (default), 1 on, 2 check */

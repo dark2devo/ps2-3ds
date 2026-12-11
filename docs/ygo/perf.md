@@ -1648,3 +1648,17 @@ VIF unpacks and other ~18 %; GS thread ~76 % busy, texture uploads and
 lookups the largest part (upload 7-29 %, tex 6-17 %). EE ~50 ms and GS
 thread ~52 ms a vsync: both near the ~19 vsync/s ceiling.
 
+
+The other VU1 chains of the game's 3D (`vu-microcode.md`, "HLE chains":
+the two-step MV/MP transform, the texture matrix, TEXGEN_SPHERICAL, no
+light, no fog) taken over the same way, the shader doing the sphere map
+under a bool uniform; ~95 % of the 3D vertices, all drawn by the GPU
+(none handed back as packets), HLE vertex arena 1 -> 2 MB (Area 1 split
+frames for it):
+
+| vsync/s | menus | Select Area | Area 1 |
+|---|---|---|---|
+| light+fog chain only | 67.7 | 13.25 | 13.86 |
+| all six kinds | 75.4 | 16.83 | 16.69 |
+
+(menus: run to run, the menu window's vsyncs differ.)

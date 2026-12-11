@@ -1,14 +1,21 @@
 ; gs_pica_hle.v.pica -- the vertex shader for VU1 render chains taken over
-; (ps2recomp/vu/vu_hle.c, VU_HLE_LIGHT_FOG): what LIGHT_INFINITE_4_MC_AD,
-; TRANS_MVP_SCALE, FOG_LINEAR and VIEWPORT_KICK_END_ARRAY do per vertex,
-; with the outputs of gs_pica.v.pica (the same fragment set-up).
+; (ps2recomp/vu/vu_hle.c, vu_hle.h): what the chain's modules
+; (LIGHT_INFINITE_4_MC_AD, TRANS_MVP_SCALE or TRANS_MV(N) + TRANS_MP,
+; TEXGEN_SPHERICAL or TRANS_MT_NONPROJECTIVE, SCALE_COLORS, FOG_LINEAR,
+; VIEWPORT_KICK_END_ARRAY) do per vertex, with the outputs of
+; gs_pica.v.pica (the same fragment set-up).
 ;
-;   position  cm * (p, 1): the game's matrix with the GS viewport,
-;             XYOFFSET, the target's mapping and the Z scale folded in
-;             (gs_pica.c, hle_uniforms); w = the clip w
+;   position  cm * (p, 1): the game's matrix (or MP * MV) with the GS
+;             viewport, XYOFFSET, the target's mapping and the Z scale
+;             folded in (gs_pica.c, hle_uniforms); w = the clip w
 ;   colour    D = n.x*ldir0 + n.y*ldir1 + n.z*ldir2 (one light per lane),
 ;             L = amb + sum max(D, 0).l * lcol_l, O = min(L*C + emis, 255)
-;             with O.w = min(C.w, 255), times csc (the colour scale / 255)
+;             with O.w = min(C.w, 255), times csc (the colour scale / 255);
+;             no light: ldir, lcol, emis 0 and amb 1
+;   S, T      texgen: the eye position e = em * (p, 1) and normal
+;             ne = nm * n, r = (e - 2 ne (ne.e)) / |e|, m = tg * (r, 1),
+;             S, T = 0.5 + 0.5 m.xy / |m + (0, 0, 1)|;
+;             else tm * (S, T, R, 1) (tm the identity: S, T as unpacked)
 ;   fog       F = clamp(w*fogp.x + fogp.y, 0, 255), texcoord1 = F/256 + 1/512
 ;
 ; mad takes at most one uniform, as its second or third source.
@@ -19,7 +26,13 @@
 .fvec emis
 .fvec csc
 .fvec fogp
-.constf hk(0.0, 1.0, 255.0, 0.0)
+.fvec tm[2]
+.fvec em[3]
+.fvec nm[3]
+.fvec tg[3]
+.bool texgen
+.constf hk(0.0, 1.0, 255.0, 0.5)
+.constf hk2(-2.0, 0.0, 0.0, 0.0)
 .out outpos position
 .out outclr color
 .out outtc0 texcoord0
@@ -51,7 +64,35 @@
     mov r4.w, inclr.w
     min r4, hk.zzzz, r4
     mul outclr, csc, r4
-    mov outtc0, intc
+    ; S, T
+    mov r6.w, hk.y
+    ifu texgen
+        dp4 r6.x, em[0], r0
+        dp4 r6.y, em[1], r0
+        dp4 r6.z, em[2], r0
+        dp3 r7.x, nm[0], innrm
+        dp3 r7.y, nm[1], innrm
+        dp3 r7.z, nm[2], innrm
+        dp3 r8.x, r6, r6
+        rsq r8.x, r8.x
+        dp3 r9.x, r7, r6
+        mul r9.x, hk2.x, r9.x
+        mad r6.xyz, r7, r9.xxxx, r6
+        mul r6.xyz, r8.xxxx, r6
+        dp4 r7.x, tg[0], r6
+        dp4 r7.y, tg[1], r6
+        dp4 r7.z, tg[2], r6
+        add r7.z, hk.y, r7.z
+        dp3 r8.x, r7, r7
+        rsq r8.x, r8.x
+        mul r7.xy, r8.xxxx, r7.xy
+        mul r7.xy, hk.wwww, r7.xy
+        add outtc0.xy, hk.wwww, r7.xy
+    .else
+        mov r6.xyz, intc
+        dp4 outtc0.x, tm[0], r6
+        dp4 outtc0.y, tm[1], r6
+    .end
     ; fog
     mul r5, fogp.xxxx, r1.xxxx
     add r5, fogp.yyyy, r5
