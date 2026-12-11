@@ -42,6 +42,7 @@
 #include "rt.h"
 #include "ps2rt.h"
 #include "vu_state.h"
+#include "vu_hle.h"
 #include "gs.h"
 #include "gs_dump.h"
 
@@ -168,6 +169,39 @@ static size_t kick_exec(const uint8_t *mem, size_t ring, size_t start)
 static void kick_queue(const VUState *vu, size_t start);
 static void fs_kick_serial(const uint8_t *mem, size_t start);
 
+/* a VU1 chain taken over (vu_hle.c), at the GS: drawn by the GS back end
+ * if it can (gs_hw_hle_hook), else as the packets the chain would have
+ * kicked */
+int (*gs_hw_hle_hook)(const VuHleBatch *b);
+
+static void hle_kick(void *user, const uint32_t *qw, uint32_t n)
+{
+    (void)user;
+    kick_exec((const uint8_t *)(const void *)qw, n, 0);
+}
+
+static void hle_exec(const VuHleBatch *b)
+{
+    if (gs_hw_hle_hook && !dump_f) {
+        uint64_t t0 = prof_t0();
+        int ok = gs_hw_hle_hook(b);
+        prof_gs_add(t0);
+        if (ok)
+            return;
+    }
+    vu_hle_build(b, hle_kick, NULL);
+}
+
+static void hle_queue(const VuHleBatch *b);
+
+static void hle_emit(const VuHleBatch *b)
+{
+    if (threaded)
+        hle_queue(b);
+    else
+        hle_exec(b);
+}
+
 void vu_xgkick(VUState *vu, uint16_t addr)
 {
     size_t start = addr & 0x3ffu;
@@ -204,7 +238,7 @@ void vu_xgkick(VUState *vu, uint16_t addr)
 #define Q2_BATCH (8u << 10)         /* q2 data published at least this often */
 
 enum { R_PAD, R_UNP, R_MPGMAP, R_MPGCOPY, R_GIF, R_PRIV, R_VSYNC, R_VU1,
-       R_CALL, R_QUIT, R_KICK };
+       R_CALL, R_QUIT, R_KICK, R_HLE };
 
 typedef struct QHdr {
     uint32_t type, size;            /* size: the whole record */
@@ -348,6 +382,7 @@ static int q2_run(void)
         break;
     }
     case R_GIF: gif_exec((int)h->a, d, h->b); break;
+    case R_HLE: hle_exec((const VuHleBatch *)(const void *)d); break;
     case R_PRIV: {
         uint64_t v;
         memcpy(&v, d, 8);
@@ -784,6 +819,19 @@ static void kick_queue(const VUState *vu, size_t start)
     q2_commit(size);
     rt_trace(RT_T_GS, "XGKICK %03x: %u qwords\n", (unsigned)start,
              (unsigned)n);
+}
+
+/* a taken-over chain's batch, on to the GS stage */
+static void hle_queue(const VuHleBatch *b)
+{
+    uint32_t size = 16u + b->size;
+    uint8_t *p = q2_reserve(size);
+    QHdr *h = (QHdr *)(void *)p;
+    h->type = R_HLE;
+    h->size = size;
+    h->a = h->b = 0;
+    memcpy(p + 16, b, b->size);
+    q2_commit(size);
 }
 
 /* ---- the VU thread ---- */
@@ -1929,6 +1977,7 @@ void rt_gsvu_init(void)
     rt.vu1code = vus[1]->micro;
     gs_init();
     gs_set_irq_callback(gs_irq, NULL);
+    vu_hle_emit = hle_emit;
     if (rt.dump_dir) {
         char path[1024];
         snprintf(path, sizeof path, "%s/gs.gsdump", rt.dump_dir);

@@ -39,6 +39,7 @@
 #include "sound_out.h"
 #include "gs.h"
 #include "vu_state.h"
+#include "vu_hle.h"
 #include "../../gs/tools/png_write.h"
 
 /* --frameskip: the 3DS's pictures (platform/3ds-ygo/game3ds.c, on_frame):
@@ -349,6 +350,16 @@ static void native_report(void)
                (unsigned)vu_native_stats.exact_vtx[k]);
 }
 
+/* the VU1 chains taken over (vu_hle.c) */
+static void hle_report(void)
+{
+    printf("vu hle: taken %u (%u vertices), declined %u (clip stage would clip %u), "
+           "checked %u differ %u\n",
+           (unsigned)vu_hle_stats.runs, (unsigned)vu_hle_stats.verts,
+           (unsigned)vu_hle_stats.declined, (unsigned)vu_hle_stats.clipped,
+           (unsigned)vu_hle_stats.checked, (unsigned)vu_hle_stats.mismatched);
+}
+
 static void usage(void)
 {
     fprintf(stderr,
@@ -357,7 +368,7 @@ static void usage(void)
             "              [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR]\n"
             "              [--memcard DIR|none] [--wav FILE] [--profile N]\n"
             "              [--threads 1|2] [--frameskip]\n"
-            "              [--vu-native 0|1|check]\n"
+            "              [--vu-native 0|1|check] [--vu-hle 0|1|check]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
     exit(64);
 }
@@ -391,6 +402,10 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--vu-native") && v) {
             const char *m = argv[++i];
             vu_native_mode = !strcmp(m, "check") ? 2 : atoi(m) ? 1 : 0;
+        }
+        else if (!strcmp(a, "--vu-hle") && v) {
+            const char *m = argv[++i];
+            vu_hle_mode = !strcmp(m, "check") ? 2 : atoi(m) ? 1 : 0;
         }
         else if (!strcmp(a, "--threads") && v) {
             int n = atoi(argv[++i]);
@@ -445,6 +460,8 @@ int main(int argc, char **argv)
         prof_report();
     if (prof_every || vu_native_mode == 2)
         native_report();
+    if (vu_hle_mode)
+        hle_report();
     if (wav_f)
         fclose(wav_f);
     return rc;

@@ -5,6 +5,7 @@
 #include <string.h>
 #include "vu_state.h"
 #include "vu_float.h"
+#include "vu_hle.h"
 
 void vu_reset(VUState *vu, int unit)
 {
@@ -108,6 +109,11 @@ int vu_exec(VUState *vu, uint32_t pc)
                 vu->blk_base[bi] = base;
             }
         }
+        /* a render chain taken over (vu_hle.c): on at its end */
+        if (vu_hle_mode && off == b->lo && vu_hle_try(vu, off)) {
+            pc = vu->tpc;
+            continue;
+        }
 #ifdef VU_PROFILE
         if (vu_prof.clock) {
             uint32_t c0 = vu->cycle;
@@ -121,8 +127,11 @@ int vu_exec(VUState *vu, uint32_t pc)
         } else
 #endif
         r = run_block(vu, bi, b, off - b->lo, base);
-        if (r != VU_RET_JUMP)
+        if (r != VU_RET_JUMP) {
+            if (vu_hle_pending)
+                vu_hle_end();
             return r;
+        }
         pc = vu->tpc;
     }
 }

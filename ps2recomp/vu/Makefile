@@ -15,7 +15,7 @@ CFLAGS += -I. -I$(GEN)
 
 GENSRC := $(wildcard $(GEN)/vu_blk_*.c) $(GEN)/vu_modules.c
 OBJS   := $(patsubst $(GEN)/%.c,$(OBJ)/%.o,$(GENSRC)) \
-          $(OBJ)/vu_runtime.o $(OBJ)/vu_native.o $(OBJ)/vu_check_main.o
+          $(OBJ)/vu_runtime.o $(OBJ)/vu_native.o $(OBJ)/vu_hle.o $(OBJ)/vu_check_main.o
 
 $(GEN)/vu_check: $(OBJS)
 	$(CC) -o $@ $^ -lm
@@ -23,10 +23,13 @@ $(GEN)/vu_check: $(OBJS)
 $(OBJ)/%.o: $(GEN)/%.c vu_state.h vu_float.h | $(OBJ)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(OBJ)/vu_runtime.o: vu_runtime.c vu_state.h vu_float.h | $(OBJ)
+$(OBJ)/vu_runtime.o: vu_runtime.c vu_hle.h vu_state.h vu_float.h | $(OBJ)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(OBJ)/vu_native.o: vu_native.c vu_state.h vu_float.h | $(OBJ)
+	$(CC) $(CFLAGS) -ffp-contract=off -c -o $@ $<
+
+$(OBJ)/vu_hle.o: vu_hle.c vu_hle.h vu_state.h vu_float.h | $(OBJ)
 	$(CC) $(CFLAGS) -ffp-contract=off -c -o $@ $<
 
 $(OBJ)/vu_check_main.o: test/vu_check_main.c vu_state.h vu_float.h | $(OBJ)

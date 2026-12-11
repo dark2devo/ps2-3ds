@@ -39,7 +39,7 @@ ENTRIES := $(ROOT)/ps2rt/entries.txt
 ARGS    := $(ROOT)/ps2rt/recomp.args
 
 RT_SRC  := $(wildcard $(ROOT)/ps2rt/*.c) $(wildcard $(ROOT)/platform/pc-ygo/*.c) \
-           $(ROOT)/ps2recomp/vu/vu_runtime.c $(ROOT)/ps2recomp/vu/vu_native.c \
+           $(ROOT)/ps2recomp/vu/vu_runtime.c $(ROOT)/ps2recomp/vu/vu_native.c $(ROOT)/ps2recomp/vu/vu_hle.c \
            $(addprefix $(ROOT)/gs/,gs_mem.c gs_gif.c gs_draw.c gs_display.c gs_hw.c)
 RT_OBJ  := $(patsubst $(ROOT)/%.c,$(OUT)/%.o,$(RT_SRC))
 RT_HDR  := $(wildcard $(ROOT)/ps2rt/*.h $(ROOT)/gs/*.h $(ROOT)/ps2recomp/vu/*.h)
@@ -84,7 +84,7 @@ $(OUT)/$(VUDIR)/%.o: $(VUGEN)/%.c $(ROOT)/ps2recomp/vu/vu_state.h \
 	$(CC) $(VUFLAGS) -c $< -o $@
 
 # the native VU modules: float ops exactly as written (no contraction)
-$(OUT)/ps2recomp/vu/vu_native.o: CFLAGS += -ffp-contract=off -fno-math-errno
+$(OUT)/ps2recomp/vu/vu_native.o $(OUT)/ps2recomp/vu/vu_hle.o: CFLAGS += -ffp-contract=off -fno-math-errno
 
 $(OUT)/%.o: $(ROOT)/%.c $(RT_HDR)
 	@mkdir -p $(dir $@)

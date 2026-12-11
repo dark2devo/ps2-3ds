@@ -379,6 +379,48 @@ the three modules) through `vu_check` with `VU_NATIVE=2`: 0 differences. PC fram
 over vsyncs 0..4600 (1 332 PNGs) byte-identical to the build without the
 native modules.
 
+### HLE chains
+
+`ps2recomp/vu/vu_hle.c` (`vu_hle.h`): a VU1 program whose jump list is a
+known chain over one batch is not run at all. `vu_exec` asks `vu_hle_try`
+at every block start; at EXECUTE_CONVERT_COLOR it reads the rest of the
+jump list (library offsets through the upload map) and, for
+
+    EXECUTE_CONVERT_COLOR LIGHT_INFINITE_4_MC_AD TRANS_MVP_SCALE
+    [CLIP_TRIANGLESTRIP_ARRAY CLIP_SHARED+0x270] FOG_LINEAR
+    VIEWPORT_KICK_END_ARRAY EXECUTE_ENDSTAGE
+
+(`VU_HLE_LIGHT_FOG`; ~60 % of the vertices of Select Area and Area 1),
+captures the batch -- the vertices as the VIF unpacked them (position,
+normal, colour bytes, S/T: 36 bytes each), the GIF tag templates, the
+matrix (qwords 4..7), colour scale (29), lights (qword 75.z: directions,
+colours, ambient, emissive), fog (31) and viewport (44, 45) -- into a
+`VuHleBatch`, hands it to `vu_hle_emit`, and goes on at EXECUTE_ENDSTAGE
+with vi01 as VIEWPORT_KICK_END_ARRAY leaves it. The modules' other
+results (registers, the transformed vertices in place, qwords 32 and 77)
+are not made: the next program does not read them (below).
+
+Where the batch goes (`gsvu.c`, record `R_HLE` on the VU thread's queue):
+`gs_hw_hle_hook` if a GPU back end draws it itself, else `vu_hle_build`,
+which makes the packets the chain would have kicked with the fast mode's
+helpers in the microcode's order (as the native modules' exact paths and
+the generated FOG_LINEAR), and kicks them. With the clip stage,
+`vu_hle_clipcheck` (default 1) transforms the batch at capture and
+declines it when a vertex is outside the guard band (the microcode would
+clip; a GPU back end clips itself and can set it to 0).
+
+Declined (the chain runs): a count or strip count out of range, a strip
+of 0 or over 1000 vertices, strips longer than the count, a colour word
+over 255. `vu_hle_mode`: 0 off (default), 1 on, 2 check (capture and
+build, then run the chain and compare its XGKICKs word for word);
+`ygo_pc --vu-hle 0|1|check`.
+
+**Checked** (2026-12-11, Free Battle route, vsyncs 0..5100): check mode,
+444 751 batches compared, 0 differences, 2 208 declined (all: the clip
+stage would clip); mode 1, 444 751 batches (21.6 M vertices) taken over,
+the 1 390 PNG frames byte-identical to `--vu-hle 0`, serial and
+`--threads 2`.
+
 ## 4. What the library relies on
 
 `python3 -I tools/ygo_vu.py --hazards` (paths followed inside blocks, 14

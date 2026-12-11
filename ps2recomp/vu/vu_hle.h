@@ -1,0 +1,107 @@
+/*
+ * ps2recomp/vu/vu_hle.h -- VU1 render chains taken over at a higher level
+ * (docs/ygo/vu-microcode.md, "HLE chains").
+ *
+ * A VU1 program that runs a known chain of modules over one batch is not
+ * run. vu_exec hands it to vu_hle_try at the chain's first module; the
+ * batch's inputs (the vertices as the VIF unpacked them, the matrix, the
+ * lights, fog, viewport and the GIF tag templates) are captured into a
+ * VuHleBatch, given to vu_hle_emit, and the program goes on at the jump
+ * list's EXECUTE_ENDSTAGE as if the chain had run. What consumes the
+ * batch draws it: on the GPU with a vertex shader doing the chain's work
+ * (the 3DS), or by vu_hle_build, which makes the GIF packets the chain
+ * would have kicked, bit for bit (the PC, and the fall-back).
+ *
+ * vu_hle_mode 2 (check) captures, builds the packets, then runs the chain
+ * as usual and compares its XGKICKs with them.
+ */
+#ifndef PS2RECOMP_VU_HLE_H
+#define PS2RECOMP_VU_HLE_H
+
+#include <stdint.h>
+#include "vu_state.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* the chains */
+enum {
+    /* EXECUTE_CONVERT_COLOR, LIGHT_INFINITE_4_MC_AD, TRANS_MVP_SCALE,
+     * [CLIP_TRIANGLESTRIP_ARRAY, CLIP_SHARED's no-clip exit], FOG_LINEAR,
+     * VIEWPORT_KICK_END_ARRAY */
+    VU_HLE_LIGHT_FOG = 1
+};
+
+#define VU_HLE_MAXV 1024u
+#define VU_HLE_MAXS 64u
+
+/* one vertex as unpacked: position and normal (float bits), the colour
+ * (the unpacked integers, 0..255), S and T (float bits). 36 bytes, the
+ * GPU's vertex format for the chain */
+typedef struct VuHleVtx {
+    uint32_t p[3];
+    uint32_t n[3];
+    uint8_t  c[4];
+    uint32_t st[2];
+} VuHleVtx;
+
+/* a captured batch: this header, ns GIF tag templates (4 words each),
+ * then nv vertices. The strips are consecutive: strip t has the NLOOP of
+ * its tag (low 15 bits of word 0) vertices. Parameters as VU words. */
+typedef struct VuHleBatch {
+    uint32_t size;           /* bytes, everything; a multiple of 16 */
+    uint16_t kind, ns;
+    uint16_t nv, clip;       /* clip: the chain had the clip stage */
+    uint32_t vf18w;          /* VIEWPORT's ST.w of even vertices */
+    uint32_t mat[4][4];      /* qwords 4..7: clip = mat * (p, 1) */
+    uint32_t cscale[4];      /* qword 29: colour scale after the light */
+    uint32_t ldir[3][4];     /* light directions: row k = component k, lane l = light l */
+    uint32_t lcol[4][4];     /* light l's colour */
+    uint32_t amb[4], emis[4];
+    uint32_t fog[4];         /* qword 31: F = w * x + y, clamped 0..255 */
+    uint32_t vscale[4], voff[4];   /* qwords 44, 45 */
+} VuHleBatch;                 /* 288 bytes */
+
+static inline const uint32_t *vu_hle_tags(const VuHleBatch *b)
+{
+    return (const uint32_t *)(const void *)(b + 1);
+}
+static inline const VuHleVtx *vu_hle_vtx(const VuHleBatch *b)
+{
+    return (const VuHleVtx *)(const void *)(vu_hle_tags(b) + 4u * b->ns);
+}
+
+typedef struct VuHleStats {
+    uint32_t runs, verts;            /* taken over */
+    uint32_t declined, clipped;      /* declined; of which the clip stage would clip */
+    uint32_t checked, mismatched;
+} VuHleStats;
+
+/* 0 off (default), 1 on, 2 check */
+extern int vu_hle_mode;
+/* chains with the clip stage: 1 decline the batches the microcode would
+ * clip (the transform runs here to find out; for vu_hle_build, which has
+ * no clipping), 0 take them all (a GPU clips) */
+extern int vu_hle_clipcheck;
+extern VuHleStats vu_hle_stats;
+/* where a captured batch goes (mode 1); NULL: nowhere */
+extern void (*vu_hle_emit)(const VuHleBatch *b);
+
+/* vu_exec, entering a block at its start at library offset lib_off:
+ * nonzero if the chain was taken over (vu->tpc is where to go on) */
+int vu_hle_try(VUState *vu, uint32_t lib_off);
+/* vu_exec, returning: the check of a chain run in mode 2 */
+extern int vu_hle_pending;
+void vu_hle_end(void);
+
+/* The GIF packets of the batch, one per strip, as the chain makes them:
+ * kick(user, qwords, n) with the tag and its 3 * NLOOP qwords. */
+void vu_hle_build(const VuHleBatch *b,
+                  void (*kick)(void *user, const uint32_t *qw, uint32_t n),
+                  void *user);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
