@@ -142,13 +142,26 @@ def generate(prog, an, outdir, per_file=10000, comments=True, src_name="",
                     + ",\n")
         f.write("""};
 
+/* calls through a pointer (jalr, jr to a function): a direct-mapped
+ * cache of the targets found, before the binary search over every
+ * function (~5 % of the EE thread's time in Area 1 without it). Only the
+ * EE thread calls it. */
+#define EE_LC_BITS 11
+static struct { uint32_t addr; ee_func_t f; } ee_lc[1u << EE_LC_BITS];
+
 ee_func_t ee_lookup_func(uint32_t addr)
 {
+    uint32_t h = (addr >> 2) & ((1u << EE_LC_BITS) - 1);
+    if (ee_lc[h].addr == addr && ee_lc[h].f) return ee_lc[h].f;
     uint32_t lo = 0, hi = ee_func_count;
     while (lo < hi) {
         uint32_t mid = (lo + hi) >> 1;
         uint32_t a = ee_func_addrs[mid];
-        if (a == addr) return ee_func_ptrs[mid];
+        if (a == addr) {
+            ee_lc[h].addr = addr;
+            ee_lc[h].f = ee_func_ptrs[mid];
+            return ee_func_ptrs[mid];
+        }
         if (a < addr) lo = mid + 1; else hi = mid;
     }
     return 0;

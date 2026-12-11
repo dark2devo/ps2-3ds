@@ -2034,13 +2034,24 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
             } else if ((cmd & 0x60) == 0x60) {
                 unpack_data(v, d, k * 4);
             } else if (cmd == 0x20) {
-                memcpy(&v->mask, d, 4);
-                v->u_mkey = 0;
+                /* the masked tables made again only if it changed (the
+                 * game sets the same mask before most masked UNPACKs) */
+                uint32_t m;
+                memcpy(&m, d, 4);
+                if (m != v->mask) {
+                    v->mask = m;
+                    v->u_mkey = 0;
+                }
             } else if (cmd == 0x30 || cmd == 0x31) {
-                v->u_mkey = 0;
-                for (uint32_t j = 0; j < k; j++)
-                    memcpy(cmd == 0x30 ? &v->row[v->got + j]
-                                       : &v->col[v->got + j], d + j * 4, 4);
+                for (uint32_t j = 0; j < k; j++) {
+                    uint32_t *r = cmd == 0x30 ? &v->row[v->got + j]
+                                              : &v->col[v->got + j], x;
+                    memcpy(&x, d + j * 4, 4);
+                    if (x != *r) {
+                        *r = x;
+                        v->u_mkey = 0;
+                    }
+                }
             }
             v->got += k;
             v->need -= k;

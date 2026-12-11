@@ -1734,3 +1734,18 @@ the parser was 27 % of the main thread.
   main thread is the bound (EE+runtime ~81 %, kick-end waits ~13 %). Kept.
 * The VU and GS threads spinning 4 096 times before they sleep, the EE's
   waits 4 096 instead of 256: 18.14. Not kept.
+
+## Azahar, 2026-12-11: the main thread, by function
+
+A sampler on the PC build's main thread (Area 1; outside its waits): the
+game's own code ~60 %, spread thin (the hottest, `f_001d9b90`, a VU0
+macro-mode 4x4 matrix product, ~5 %); `ee_lookup_func` ~5 % (every call
+through a pointer: a binary search over all the functions); the VIF1
+parser and its loops ~10 % (`unp_masks` 1.7 %: the game sets the same
+mask before most masked UNPACKs); DMA, interrupts, the sound mix ~3 %.
+
+* `ee_lookup_func`: a 2 048-entry direct-mapped cache of the targets
+  found (`ps2recomp.py`, the dispatch); `unp_masks`: the tables made
+  again only when STMASK, STROW or STCOL change a value. Area 1 18.27 ->
+  19.07 vsync/s, menus 77.7 -> 80.1; PC frames and 3DS screenshots
+  identical.
