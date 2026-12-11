@@ -1515,6 +1515,18 @@ frame waits for. With gscore=1 the limit in Azahar is the EE and VU1 in
 turn: in Area 1 the main thread runs EE code 52 % and waits at kick ends
 45 %, VU1 runs 52 %.
 
+**The EE running on at kick ends (tried, not kept).** A `vuasync=1`
+mode let the EE go on at the end of a kick that may raise SIGNAL or
+FINISH (one such kick at a time) and took its interrupt when the VU
+thread was done, at the latest before the EE idled; CSR/SIGLBLID reads
+still waited. PC Free Battle route (threads=2) reached the same screens.
+Azahar: Select Area 8.26 -> 8.52, Area 1 9.62 -> 9.72 vsync/s; the main
+thread still waited ~52 % at those kicks, about once per kick left
+running: the game itself waits for its frame's GS work (it idles until
+the interrupt) before it goes on, so there is little EE work to overlap.
+More would need virtual time to run ahead of the drawing (an automatic
+frame skip, not more pictures). Not worth a non-exact mode.
+
 Texture creation (the new-area spikes, e.g. 27 % of the GS thread for a
 second at vsync 4485) is 1.4 % of the GS thread over the run: smaller or
 16-bit textures would shorten those moments, not raise the steady speed,
