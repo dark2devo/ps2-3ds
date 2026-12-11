@@ -1499,6 +1499,27 @@ Not kept: a cache in front of `ee_lookup_func`'s binary search (as Dead
 Cells' indirect-call cache): Select Area 4.33 -> 4.31, Area 1 6.74 ->
 6.72, EE time 32.4 -> 31.7 %.
 
+**Texture content compares (tried, not kept).** In Area 1 the texture
+path's steady ~12 % of the GS thread is content hits: ~300 a second,
+~19 MB/s compared, never failing. They are not re-uploads to the same
+place (188 of ~30 000 on the PC replay of the Free Battle route): the
+game streams its textures through VRAM, and every hit was exactly one
+earlier host->local transfer (same place, PSM, BW and size). A hash of
+each transfer's data as it arrives, with the texture recognised by its
+upload's hash, removed the compares (replay hashes unchanged; Azahar
+run: compares 2.1 GB -> 0.12 GB, texture path 7.8 -> 3.6 % of the GS
+thread) but the hashing raised the upload part 17 -> 29 % in Area 1, and
+the speed stayed the same (Area 1 9.62 -> 9.61, Select Area 8.26 ->
+8.26): the GS thread still idles 11-14 % there and is not what the
+frame waits for. With gscore=1 the limit in Azahar is the EE and VU1 in
+turn: in Area 1 the main thread runs EE code 52 % and waits at kick ends
+45 %, VU1 runs 52 %.
+
+Texture creation (the new-area spikes, e.g. 27 % of the GS thread for a
+second at vsync 4485) is 1.4 % of the GS thread over the run: smaller or
+16-bit textures would shorten those moments, not raise the steady speed,
+and the GPU is ~4 % busy.
+
 ## Where I am
 
 **Latest:** run 11 on hardware ("Run 11: mipmaps for 3D only, the log
