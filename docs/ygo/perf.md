@@ -1805,3 +1805,10 @@ prof=1 timed the VIF1 parser by DMA chunk: two clock reads (~710 ticks)
 936 times a vsync, ~5 % of the main thread, in every bench figure before.
 It is timed by kick now (rt_dma_kick): Area 1 21.71 -> 23.10 vsync/s with
 the same code otherwise (a run without prof=1 was already that fast).
+
+The VIF1 parse moved to the VU thread (raw runs, docs/ygo/threads.md,
+`R_VIFRAW`): the EE scans the commands and copies a run of them in one
+piece; the VU thread (57 % idle) decodes the UNPACKs into VU1 memory.
+Area 1 23.10 -> 25.34 vsync/s, Select Area 25.08 -> 29.45; VIF1 DMA
+23.1 -> 15.3 % of the main thread; VU thread idle 57 -> 42 %, GS thread
+busy 72 -> 80 %. PC frames and 3DS screenshots identical.

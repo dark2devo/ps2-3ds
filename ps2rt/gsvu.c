@@ -246,7 +246,7 @@ void vu_xgkick(VUState *vu, uint16_t addr)
 #define Q2_BATCH (8u << 10)         /* q2 data published at least this often */
 
 enum { R_PAD, R_UNP, R_MPGMAP, R_MPGCOPY, R_GIF, R_PRIV, R_VSYNC, R_VU1,
-       R_CALL, R_QUIT, R_KICK, R_HLE, R_UNPQ };
+       R_CALL, R_QUIT, R_KICK, R_HLE, R_UNPQ, R_VIFRAW };
 
 typedef struct QHdr {
     uint32_t type, size;            /* size: the whole record */
@@ -983,6 +983,7 @@ static void hle_queue(const VuHleBatch *b)
 /* ---- the VU thread ---- */
 
 static void unp_qapply(const QHdr *h);
+static void vifraw_apply(const QHdr *h);
 
 static void gs_thread_main(void *arg)
 {
@@ -1009,6 +1010,7 @@ static void gs_thread_main(void *arg)
         switch (h->type) {
         case R_UNP: unp_apply(h); break;
         case R_UNPQ: unp_qapply(h); break;
+        case R_VIFRAW: vifraw_apply(h); break;
         case R_MPGMAP: {
             uint32_t off;
             memcpy(&off, d, 4);
@@ -2143,14 +2145,13 @@ static uint32_t unp_quick(Vif *v, uint32_t code, const uint8_t *s,
     return words;
 }
 
-/* the VU thread: an R_UNPQ record into VU1 data memory */
-static void unp_qapply(const QHdr *h)
+/* the VU thread: n decoded vectors d into VU1 data memory from qa, WL
+ * rows then skip, the lanes written per row en4 (R_UNPQ, R_VIFRAW) */
+static void unp_qput(uint32_t qa, uint32_t wl, uint32_t skip, uint32_t n,
+                     uint32_t en4, const uint32_t *d)
 {
-    const UnpRec *r = (const UnpRec *)(const void *)(h + 1);
-    const uint32_t *d = (const uint32_t *)(const void *)(r + 1);
-    uint32_t n = h->a, en4 = h->b;
     uint32_t *mem = vus[1]->mem.w, qm = vus[1]->data_mask >> 4;
-    uint32_t qa = r->qa, wl = r->wl, skip = r->skip, pos = 0;
+    uint32_t pos = 0;
     if (en4 == 0xffffu && !skip) {
         /* whole vectors, one run (wrapping at the end of data memory) */
         while (n) {
@@ -2196,6 +2197,178 @@ static void unp_qapply(const QHdr *h)
             qa += skip;
         }
     }
+}
+
+/* the VU thread: an R_UNPQ record into VU1 data memory */
+static void unp_qapply(const QHdr *h)
+{
+    const UnpRec *r = (const UnpRec *)(const void *)(h + 1);
+    unp_qput(r->qa, r->wl, r->skip, h->a, h->b,
+             (const uint32_t *)(const void *)(r + 1));
+}
+
+/*
+ * Raw spans (threaded VIF1). The EE's parse of the UNPACKs was ~16 % of
+ * the main thread in Area 1 (~3 700 UNPACKs a vsync, ~560 ticks each for
+ * ~11 vectors: the record's header, the decode, the queue), with the VU
+ * thread mostly idle. Now the EE only scans the commands that need no
+ * answer from it -- NOP, STCYCL, STMASK, STROW, STCOL, STMOD, ITOP, MARK,
+ * MSKPATH3, FLUSH*, and the UNPACKs the quick path takes (unp_scan: the
+ * EE's copy for ee_kick_irq kept as unp_quick keeps it, no decode) -- and
+ * sends a run of them as they are: R_VIFRAW, QHdr {a = bytes}, the VIF
+ * state at its start (VrState), the bytes. The VU thread runs them again
+ * (vifraw_apply), decoding the vectors straight into VU1 data memory.
+ * MSCAL, MPG, DIRECT, OFFSET, BASE and the other UNPACKs end a run and
+ * go as before.
+ */
+typedef struct VrState {
+    uint32_t cycle, mask, tops, pad, row[4], col[4];
+} VrState;
+
+/* vectors of an UNPACK in bits, by VN * 4 + VL (VL 3: V4-5) */
+static const uint8_t unp_bits[16] = { 32, 16, 8, 16, 64, 32, 16, 16,
+                                      96, 48, 24, 16, 128, 64, 32, 16 };
+
+static Vif vif_vu;                  /* the VU thread's VIF state (masks) */
+static uint32_t vr_tmp[256 * 4];    /* the VU thread's decoded vectors */
+
+static void vifraw_apply(const QHdr *h)
+{
+    const VrState *st = (const VrState *)(const void *)(h + 1);
+    const uint32_t *c = (const uint32_t *)(const void *)(st + 1);
+    Vif *w = &vif_vu;
+    uint32_t nw = h->a / 4, i = 0, tops = st->tops;
+    uint32_t *mem = vus[1]->mem.w, qm = vus[1]->data_mask >> 4;
+    if (w->mask != st->mask || memcmp(w->row, st->row, 16) ||
+        memcmp(w->col, st->col, 16)) {
+        w->mask = st->mask;
+        memcpy(w->row, st->row, 16);
+        memcpy(w->col, st->col, 16);
+        w->u_mkey = 0;
+    }
+    w->cycle = st->cycle;
+    while (i < nw) {
+        uint32_t code = c[i++], cmd = (code >> 24) & 0x7f;
+        if ((cmd & 0x60) == 0x60) {
+            uint32_t num = (code >> 16) & 0xff, imm = code & 0xffff;
+            uint32_t wl = (w->cycle >> 8) & 0xff, cl = w->cycle & 0xff;
+            wl = wl ? wl : 1;
+            cl = cl ? cl : 1;
+            uint32_t n = num ? num : 256;
+            uint32_t words = (n * unp_bits[cmd & 15] + 31) >> 5;
+            uint32_t vl = cmd & 3;
+            uint32_t fmt = vl == 3 ? 12 : ((cmd >> 2) & 3) * 3 + vl;
+            uint32_t msk = (cmd >> 4) & 1, en4;
+            uint32_t qa = imm & 0x3ff;
+            if ((imm >> 15) & 1)
+                qa += tops;
+            const uint8_t *s = (const uint8_t *)(c + i);
+            UnpQFn fn = unpq_fns[fmt][(imm >> 14) & 1][msk];
+            i += words;
+            if (msk) {
+                unp_masks(w, fmt);
+                en4 = (uint32_t)w->u_en[0] | (uint32_t)w->u_en[1] << 4 |
+                      (uint32_t)w->u_en[2] << 8 | (uint32_t)w->u_en[3] << 12;
+            } else {
+                en4 = fmt >= 6 && fmt <= 8 ? 0x7777u : 0xffffu;
+                if (wl == cl && (qa & qm) + n <= qm + 1) {
+                    /* one run in memory: decoded in place (V3 writes
+                     * three lanes, as en4 0x7777 says) */
+                    fn(w, mem + (qa & qm) * 4, s, n, wl);
+                    continue;
+                }
+            }
+            fn(w, vr_tmp, s, n, wl);
+            unp_qput(qa, wl, cl - wl, n, en4, vr_tmp);
+            continue;
+        }
+        switch (cmd) {
+        case 0x01: w->cycle = code & 0xffff; break;         /* STCYCL */
+        case 0x20:                                          /* STMASK */
+            if (i + 1 > nw)
+                return;
+            if (c[i] != w->mask) {
+                w->mask = c[i];
+                w->u_mkey = 0;
+            }
+            i++;
+            break;
+        case 0x30: case 0x31: {                             /* STROW/COL */
+            if (i + 4 > nw)
+                return;
+            uint32_t *r = cmd == 0x30 ? w->row : w->col;
+            if (memcmp(r, c + i, 16)) {
+                memcpy(r, c + i, 16);
+                w->u_mkey = 0;
+            }
+            i += 4;
+            break;
+        }
+        default: break;     /* NOP, STMOD, ITOP, MARK, MSKPATH3, FLUSH* */
+        }
+    }
+}
+
+/* the EE: a run of nbytes at p, the VIF state at its start st */
+static void vifraw_put(const VrState *st, const uint8_t *p, uint32_t nbytes)
+{
+    uint32_t size = 16u + (uint32_t)sizeof(VrState) + ((nbytes + 15u) & ~15u);
+    uint8_t *q = q1_reserve(size);
+    QHdr *h = (QHdr *)(void *)q;
+    h->type = R_VIFRAW;
+    h->size = size;
+    h->a = nbytes;
+    h->b = 0;
+    memcpy(q + 16, st, sizeof *st);
+    qcpy(q + 16 + sizeof *st, p, nbytes);
+    q1_publish(q1.head + size);
+}
+
+/* the EE: an UNPACK that can go in a raw run (unp_quick's conditions):
+ * its data words, after keeping the EE's copy as unp_quick does; ~0u if
+ * it cannot */
+static uint32_t unp_scan(const Vif *v, uint32_t code, const uint8_t *s,
+                         uint32_t avail)
+{
+    uint32_t cmd = (code >> 24) & 0x7f, num = (code >> 16) & 0xff;
+    uint32_t imm = code & 0xffff, wl = (v->cycle >> 8) & 0xff;
+    uint32_t cl = v->cycle & 0xff;
+    wl = wl ? wl : 1;
+    cl = cl ? cl : 1;
+    if (v->mode != 0 || wl > cl)
+        return ~0u;
+    uint32_t n = num ? num : 256;
+    uint32_t words = (n * unp_bits[cmd & 15] + 31) >> 5;
+    if (words > avail)
+        return ~0u;
+    uint32_t qa = imm & 0x3ff;
+    if ((imm >> 15) & 1)
+        qa += v->tops;
+    if ((cmd & 0x1f) == 0x0c) {
+        /* V4-32 unmasked: the data is the vectors */
+        uint32_t pos = 0;
+        for (uint32_t j = 0; j < n; j++, s += 16) {
+            ee_sh_put(qa, s);
+            qa++;
+            if (++pos == wl) {
+                pos = 0;
+                qa += cl - wl;
+            }
+        }
+    } else if (cl == wl) {
+        ee_sh_drop_run(qa, n);
+    } else {
+        uint32_t pos = 0;
+        for (uint32_t j = 0; j < n; j++) {
+            ee_sh_drop(qa);
+            qa++;
+            if (++pos == wl) {
+                pos = 0;
+                qa += cl - wl;
+            }
+        }
+    }
+    return words;
 }
 
 /* ---- the VIF code stream ------------------------------------------------- */
@@ -2261,6 +2434,11 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 {
     int unit = v->unit;
     uint32_t nw = nbytes / 4, i = 0;
+    /* the raw run being gathered (from word sp0; sp_use: it holds
+     * something for the VU thread), and the state at its start */
+    uint32_t sp0 = ~0u;
+    int sp_use = 0;
+    VrState sp_st;
     while (i < nw) {
         if (v->need) {
             uint32_t k = v->need < nw - i ? v->need : nw - i;
@@ -2310,6 +2488,42 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
         i++;
         uint32_t cmd = (code >> 24) & 0x7f, imm = code & 0xffff;
         uint32_t num = (code >> 16) & 0xff;
+        if (v->rec) {
+            /* raw runs: which commands go in one (see VrState) */
+            int raw = 0;
+            uint32_t used = 0;
+            if ((cmd & 0x60) == 0x60) {
+                used = unp_scan(v, code, p + i * 4, nw - i);
+                raw = used != ~0u ? 2 : 0;
+            } else if (cmd <= 0x07 ? cmd != 0x02 && cmd != 0x03 :
+                       cmd == 0x10 || cmd == 0x11 || cmd == 0x13 ||
+                       cmd == 0x20 || cmd == 0x30 || cmd == 0x31) {
+                raw = 1;
+            }
+            if (raw) {
+                if (sp0 == ~0u) {
+                    sp0 = i - 1;
+                    sp_st.cycle = v->cycle;
+                    sp_st.mask = v->mask;
+                    sp_st.tops = v->tops;
+                    sp_st.pad = 0;
+                    memcpy(sp_st.row, v->row, 16);
+                    memcpy(sp_st.col, v->col, 16);
+                }
+                if (raw == 2) {
+                    sp_use = 1;
+                    i += used;
+                    continue;
+                }
+                if (cmd == 0x01 || cmd >= 0x20)
+                    sp_use = 1;
+            } else if (sp0 != ~0u) {
+                if (sp_use)
+                    vifraw_put(&sp_st, p + sp0 * 4, (i - 1 - sp0) * 4);
+                sp0 = ~0u;
+                sp_use = 0;
+            }
+        }
         v->code = code;
         v->got = 0;
         switch (cmd) {
@@ -2367,6 +2581,8 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
             }
         }
     }
+    if (sp0 != ~0u && sp_use)
+        vifraw_put(&sp_st, p + sp0 * 4, (nw - sp0) * 4);
 }
 
 void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee)
