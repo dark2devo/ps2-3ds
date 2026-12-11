@@ -480,6 +480,15 @@ runner never installs a back end (its output is unchanged).
   equal texels wherever they lie -- the game streams its textures
   through the same VRAM every frame, and those re-uploads are found
   again instead of decoded (any PSM; textures up to 4096 blocks, 1 MB).
+  Before that hash and compare, a texture whose rectangle (BP, BW, PSM,
+  0, 0, its size) the last host->local transfer to BP covered exactly,
+  none of its blocks written since, is known by that transfer's bytes:
+  `gs_mem.c` hashes each transfer as it comes (`tk_hash`: two lanes of
+  multiply-add and xor-shift over 16 bytes, ~3 instructions a word) and
+  keeps the last 128 by BP (`gs_trx_key`); an entry decoded from (or
+  found again by) such a transfer carries its key, and an equal key is a
+  hit with no compare (Area 1: all ~450 content hits a second, 29 MB of
+  compares a second gone, the GS thread ~18 % less busy).
   Only the texture's own blocks count: before (whole 8 KB pages) a
   64x64 PSMT8 at a BP that is not page-aligned was keyed by 16 KB, most
   of it other textures uploaded beside it, so it missed every frame

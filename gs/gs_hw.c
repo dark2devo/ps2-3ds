@@ -247,6 +247,8 @@ typedef struct HwTex {
      * contents found again elsewhere or later (a game that streams its
      * textures through one VRAM area every frame) reuse the entry */
     u64 chash;           /* content_hash() of copy */
+    u64 tkey;            /* gs_trx_key of the transfer it was decoded
+                          * from (or found again by), 0 if none */
     u8 *copy;            /* nblocks * BLOCK_BYTES, NULL if none */
     u32 nblocks;
 } HwTex;
@@ -434,7 +436,7 @@ static void *texture(u64 t0)
     int ta1 = (int)((gs.texa >> 32) & 255), why;
     const TexEntry *raw;
     HwTex *e = NULL, *victim;
-    u64 key, chash = 0, tt = tclk ? tclk() : 0;
+    u64 key, chash = 0, tkey = 0, tt = tclk ? tclk() : 0;
     u32 newest, nb = 0, bnewest = 0;
     int bchecked = 0;
     st.tex_lookups++;
@@ -478,6 +480,31 @@ static void *texture(u64 t0)
     }
     lap(GSHW_TT_LOOKUP, &tt);
     nb = tex_blocks(psm, bw, tw, th);
+    {
+        /* a transfer of exactly this rectangle, none of the texture's
+         * blocks written since: its bytes, by their hash */
+        u32 tgen;
+        if (nb && gs_trx_key(bp, bw, psm, (u32)w, (u32)h, &tkey, &tgen)) {
+            if (!bchecked) { bnewest = blocks_newest(bp, psm, bw, tw, th); bchecked = 1; }
+            if (bnewest > tgen) tkey = 0;
+        }
+    }
+    if (tkey) {
+        for (i = 0; i < NHT; i++) {
+            HwTex *c = &ht[i];
+            if (c->h && c->tkey == tkey && c->psm == psm && c->tw == tw && c->th == th &&
+                c->bw == bw && c->pal == key) {
+                c->bp = bp;
+                c->stamp = gs_gen++;
+                c->used = ++ht_tick;
+                st.tex_hits++;
+                st.tex_hit_content++;
+                st.tex_hit_trx++;
+                lap(GSHW_TT_HASH, &tt);
+                return c->h;
+            }
+        }
+    }
     if (nb) {
         /* the same blocks' contents decoded before (here or elsewhere):
          * that entry now stands for this place */
@@ -493,6 +520,7 @@ static void *texture(u64 t0)
                 st.tex_compares++;
                 st.tex_compare_bytes += (u64)nb * BLOCK_BYTES;
                 if (!eq) { st.tex_compare_fails++; continue; }
+                if (tkey) c->tkey = tkey;
                 c->bp = bp;
                 c->stamp = gs_gen++;
                 c->used = ++ht_tick;
@@ -566,6 +594,7 @@ static void *texture(u64 t0)
     if (!e->h) return NULL;
     e->bp = bp; e->bw = bw; e->psm = psm; e->tw = tw; e->th = th;
     e->stamp = gs_gen++; e->pal = key; e->bytes = n * 4; e->used = ++ht_tick;
+    e->tkey = tkey;
     if (nb) {
         e->copy = (u8 *)malloc((size_t)nb * BLOCK_BYTES);
         if (e->copy) {

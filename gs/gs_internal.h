@@ -114,6 +114,9 @@ typedef struct GSTransfer {
     u32 x, y;          /* the next pixel (relative) */
     u8 pend[8];
     int npend;
+    /* host->local: a hash of the bytes as they come (gs_trx_key) */
+    u32 kh[2], kgot, ktotal;
+    int kok;
 } GSTransfer;
 
 typedef struct GSState {
@@ -159,6 +162,10 @@ void gs_trx_write(const u8 *data, size_t n);/* HWREG / IMAGE bytes */
 void gs_clut_load(u64 tex0);                /* on TEX0/TEX2 with CLD */
 /* the newest write generation of the pages a rectangle of a buffer covers */
 u32 gs_rect_newest(u32 bp, u32 bw, int psm, int x0, int x1, int y0, int y1);
+/* The last whole host->local transfer to (bp, bw, psm) at 0, 0 of w x h:
+ * a hash of its bytes (and of the rectangle) and gs_gen after it -- its
+ * blocks hold those bytes while none was written after gen. 0: none. */
+int gs_trx_key(u32 bp, u32 bw, int psm, u32 w, u32 h, u64 *key, u32 *gen);
 
 /* gs_draw.c */
 void gs_vertex_kick(int draw);

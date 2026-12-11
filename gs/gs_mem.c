@@ -474,6 +474,88 @@ size_t gs_read_transfer(gs_u128 *out, size_t n)
     return q;
 }
 
+/* ---- the content of whole transfers (gs_trx_key) ----
+ *
+ * Games stream textures through a VRAM area, each frame or each draw:
+ * the texture caches then find a texture again by its content, which
+ * costs a compare of all its bytes. A host->local transfer is hashed as
+ * its bytes come (tk_hash, a pass over the bytes the upload has just
+ * read, against the compare's two), and the last ones are kept by BP:
+ * while none of a texture's blocks was written after its transfer, the
+ * hash is the texture's content. */
+#define TK_N 128
+static struct {
+    u32 bp, bw, w, h, gen;
+    int psm;
+    u64 key;
+} tk[TK_N];
+static u32 tk_next;
+
+static void tk_begin(GSTransfer *t)
+{
+    u64 total = (u64)t->w * t->h * (u32)trx_bits(t->psm);
+    t->kh[0] = 0x811c9dc5u ^ t->w;
+    t->kh[1] = 0x9e3779b9u ^ t->h;
+    t->kgot = 0;
+    t->ktotal = (u32)(total / 8);
+    /* whole words of whole pixels, from 0, 0 */
+    t->kok = !(total & 31) && t->x0 == 0 && t->y0 == 0 && total / 8 >= 256;
+}
+
+/* two lanes, 16 bytes a step: a multiply-add and an xor-shift each (the
+ * shift carries high bits down, so that changes only in high bits do not
+ * cancel); about 3 instructions a word on the ARM11 */
+static void tk_hash(GSTransfer *t, const u8 *d, size_t n)
+{
+    u32 a = t->kh[0], b = t->kh[1], k, i, v[4];
+    if ((n & 3) || ((uintptr_t)d & 3)) { t->kok = 0; return; }
+    k = t->ktotal - t->kgot < n ? t->ktotal - t->kgot : (u32)n;
+    for (i = 0; i + 16 <= k; i += 16) {
+        memcpy(v, d + i, 16);
+        a = (a ^ v[0]) * 0x9e3779b1u + v[1];
+        a ^= a >> 15;
+        b = (b ^ v[2]) * 0x85ebca77u + v[3];
+        b ^= b >> 13;
+    }
+    for (; i < k; i += 4) {
+        memcpy(v, d + i, 4);
+        a = (a ^ v[0]) * 0x9e3779b1u;
+        a ^= a >> 15;
+    }
+    t->kh[0] = a;
+    t->kh[1] = b;
+    t->kgot += k;
+}
+
+static void tk_end(GSTransfer *t)
+{
+    u32 i, slot = tk_next;
+    if (!t->kok || t->kgot != t->ktotal) return;
+    for (i = 0; i < TK_N; i++)
+        if (tk[i].bp == t->bp && tk[i].key) { slot = i; break; }
+    if (slot == tk_next) tk_next = (tk_next + 1) % TK_N;
+    tk[slot].bp = t->bp;
+    tk[slot].bw = t->bw;
+    tk[slot].psm = t->psm;
+    tk[slot].w = t->w;
+    tk[slot].h = t->h;
+    tk[slot].key = (((u64)t->kh[0] << 32 | t->kh[1]) ^ ((u64)t->psm << 56) ^ ((u64)t->bw << 48)) | 1;
+    tk[slot].gen = gs_gen++;
+}
+
+int gs_trx_key(u32 bp, u32 bw, int psm, u32 w, u32 h, u64 *key, u32 *gen)
+{
+    u32 i;
+    for (i = 0; i < TK_N; i++)
+        if (tk[i].key && tk[i].bp == bp && tk[i].bw == bw && tk[i].psm == psm &&
+            tk[i].w == w && tk[i].h == h) {
+            *key = tk[i].key;
+            *gen = tk[i].gen;
+            return 1;
+        }
+    return 0;
+}
+
 void gs_trx_start(void)
 {
     GSTransfer *t = &gs.trx;
@@ -490,6 +572,7 @@ void gs_trx_start(void)
         t->w = GS_BITS(gs.trxreg, 0, 12);
         t->h = GS_BITS(gs.trxreg, 32, 12);
         t->x = t->y = 0;
+        tk_begin(t);
         if (!t->w || !t->h) t->dir = 3;
         else if (gs_hw_on)
             gs_hw_vram_write(GSHW_WR_HOST_LOCAL, t->bp, t->bw, t->psm, (int)t->x0,
@@ -519,15 +602,23 @@ void gs_trx_start(void)
     }
 }
 
+static void trx_write(GSTransfer *t, const u8 *d, size_t n);
+
 void gs_trx_write(const u8 *d, size_t n)
 {
     GSTransfer *t = &gs.trx;
-    size_t i = 0;
-    int bits;
     if (t->dir != 0) return;
     gs.regs_gen++;
-    bits = trx_bits(t->psm);
     gs.stats.transfers_bytes += n;
+    if (t->kok) tk_hash(t, d, n);
+    trx_write(t, d, n);
+    if (t->dir != 0) tk_end(t);
+}
+
+static void trx_write(GSTransfer *t, const u8 *d, size_t n)
+{
+    size_t i = 0;
+    int bits = trx_bits(t->psm);
     switch (bits) {
     case 32:
         if (t->psm == GS_PSMCT32) {

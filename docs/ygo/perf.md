@@ -1662,3 +1662,44 @@ frames for it):
 | all six kinds | 75.4 | 16.83 | 16.69 |
 
 (menus: run to run, the menu window's vsyncs differ.)
+
+## Azahar, 2026-12-11: what bounds Area 1 after the VU1 chains
+
+With the chains on the GPU (16.7 vsync/s) the three threads, per second
+in Area 1 (`prof=1`): main thread EE+runtime ~89 %, of which the VIF1
+parser ~27 %, waiting at kick ends ~6 %; VU thread ~40 % busy; GS thread
+~84 %: IMAGE uploads 35 %, texture lookups 22 % (18 points of them the
+content compare: ~500 textures a second streamed through one VRAM area
+and found again by comparing their 64 KB with the cached copy).
+
+| change | Area 1 vsync/s | kept |
+|---|---|---|
+| (the VU1 chains, 71e32a7) | 16.69 | |
+| textures known by the hash of the transfer that wrote them (`gs.md`, Textures) | 16.75 | yes |
+| an IMAGE transfer equal to the last one there not written | 16.05 | no |
+| UNPACKs queued as their packed bytes, decoded by the VU thread | 16.0 | no |
+| the EE skips the kick-end wait for VU1 programs that cannot signal | 16.04 | no |
+| the VU thread woken once per 8 KB of q1, not per record | 16.51 | no |
+
+* The texture hash: the replay of the Free Battle dump (`gshw_replay
+  --tex-content --budget 6144`, 5 100 fields) gives the same hash and
+  the same hits and misses, in 12.8 s instead of 19.3; texture lookups
+  22 % -> 3.6 % of the GS thread. A first hash (FNV and a multiply-xor
+  lane a word, 12 instructions) cost the uploads as much as the compares
+  had (upload 35 -> 68 %); the 16-byte one, 3 a word, 35 -> 50 %. Not
+  faster yet: the main thread is the bound (89 % + 6 % waiting).
+* Unwritten equal transfers: the texture area's slots take turns between
+  textures within a frame, so the last transfer to a rectangle is never
+  the one in memory; recording them cost a 22 MB/s copy on the GS thread.
+* UNPACKs as packed bytes: the EE's parser fell from 28 % to 19 %, but its
+  kick-end waits rose from 6 % to 18 % -- the decode moved onto the VU
+  thread's part of each sync's critical path.
+* Kick-end waits: all ~105 a second are for XGKICK_GS (library 0x240,
+  micro 0x230), which kicks the packet the EE unpacked at TOP -- the
+  game's frame fences (SIGNAL, LABEL) as well as drawing. Predicting
+  from the per-program history waits for all of them (the program has
+  signalled); walking an EE-side shadow of the V4-32 unpacks finds the
+  fences really there (the same ~105 waits), and the shadow's upkeep cost
+  the parser 10 points.
+* Wake-ups: the VIF1 parser's ~27 % is not the event signals (batching
+  them changed nothing).

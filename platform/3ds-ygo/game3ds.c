@@ -288,6 +288,7 @@ typedef struct Snap {
     GSHwStats hw;                   /* GPU GS: the front end's counters */
     uint64_t cat[GS_CAT_N], cat_sw; /* prof>=1: the GS stage by part (gs.h) */
     uint64_t vif1;                  /* prof>=1, threads=2: the VIF1 parser */
+    uint64_t trx;                   /* host->local transfer bytes */
     uint64_t io_ticks[2], io_bytes[2];  /* disc, memory card (rt.io_*) */
     uint32_t io_calls[2];
 } Snap;
@@ -579,6 +580,7 @@ static void snap(Snap *s)
     memcpy(s->cat, gs_cat_ticks, sizeof s->cat);
     s->cat_sw = gs_cat_switches;
     s->vif1 = rt.prof_vif1;
+    s->trx = gs_get_stats()->transfers_bytes;
     memcpy(s->io_ticks, rt.io_ticks, sizeof s->io_ticks);
     memcpy(s->io_bytes, rt.io_bytes, sizeof s->io_bytes);
     memcpy(s->io_calls, rt.io_calls, sizeof s->io_calls);
@@ -621,10 +623,10 @@ static void report_tex(const Snap *a, const Snap *b, const char *what,
         tot += y->tex_ticks[k] - x->tex_ticks[k];
 #define D_(f) ((unsigned long long)(y->f - x->f))
     printf("  tex %s: %llu lookups, hits %llu place (%llu by blocks) %llu "
-           "content, misses %llu new %llu stale %llu palette; compares %llu "
+           "content (%llu by transfer), misses %llu new %llu stale %llu palette; compares %llu "
            "(%llu KB, %llu failed); %llu Ktexels converted (%llu raw), %llu "
            "KB created; %.1f%%:", what, D_(tex_lookups), D_(tex_hit_place),
-           D_(tex_hit_block), D_(tex_hit_content), D_(tex_miss_new),
+           D_(tex_hit_block), D_(tex_hit_content), D_(tex_hit_trx), D_(tex_miss_new),
            D_(tex_miss_stale), D_(tex_miss_pal), D_(tex_compares),
            D_(tex_compare_bytes) >> 10, D_(tex_compare_fails),
            D_(tex_texels) >> 10, D_(tex_raw_texels) >> 10,
@@ -750,6 +752,8 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
            (unsigned long long)(b->pica.clip_tris - a->pica.clip_tris),
            (unsigned long long)(b->pica.clip_dropped - a->pica.clip_dropped),
            (unsigned long long)(b->pica.clip_overflow - a->pica.clip_overflow));
+    if (b->trx != a->trx)
+        printf("  gs transfers %s: %llu KB\n", what, (unsigned long long)((b->trx - a->trx) >> 10));
     if (b->pica.hle_batches + b->pica.hle_fallback != a->pica.hle_batches + a->pica.hle_fallback)
         printf("  vu hle %s: %llu batches (%llu vertices, %llu uniform sets), %llu as packets\n", what,
                (unsigned long long)(b->pica.hle_batches - a->pica.hle_batches),

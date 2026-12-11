@@ -234,6 +234,8 @@ typedef struct GSHwStats {
     uint64_t tex_lookups, tex_hit_place, tex_hit_content;
     uint64_t tex_hit_block;    /* of tex_hit_place: its pages were written,
                                 * its own blocks were not */
+    uint64_t tex_hit_trx;      /* of tex_hit_content: by the hash of the
+                                * transfer that wrote it (no compare) */
     uint64_t tex_miss_new, tex_miss_stale, tex_miss_pal;
     uint64_t tex_hashes, tex_hash_bytes, tex_compares, tex_compare_bytes, tex_compare_fails;
     uint64_t tex_texels, tex_raw_texels;
