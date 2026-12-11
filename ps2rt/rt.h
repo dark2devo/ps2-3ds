@@ -139,6 +139,8 @@ typedef struct Rt {
     RtAlarm  alarms[64];
     RtCallback cbs[64];
     int      ncbs;
+    uint64_t soft_next;     /* the earliest alarm or callback due (~0:
+                             * none); rt_soft_changed() after any change */
     uint32_t vsync_flag_ptr, vsync_field_ptr;
     uint32_t osd_config;
     uint32_t sif_regs[32];
@@ -264,6 +266,7 @@ void rt_call_guest(uint32_t func, uint32_t gp, uint32_t a0, uint32_t a1,
 void rt_events(void);                        /* run due events */
 void rt_update_next_event(void);
 int  rt_irq_pending(void);
+void rt_soft_changed(void);     /* alarms or RPC callbacks changed */
 void rt_deliver_irqs(void);
 void rt_exit_current_thread(int delete_it);
 void rt_thread_prepare(RtThread *t, uint32_t arg);

@@ -1839,3 +1839,12 @@ showed as the stubs of ChangeThreadPriority (61 a vsync, 1.8 %) and
 SignalSema (31 a vsync, 1.4 %), ~3 000-4 500 ticks a call. They stop at
 rt.thread_top now (1 + the highest slot ever used; the slots above are
 all free): Area 1 26.50 -> 28.44 vsync/s, menus 89.3 -> 98.8.
+
+The poll at every EI (~530 a vsync), syscall and loop-hook event asked
+soft_due(), which went over the 64 alarm slots each time; the earliest
+alarm or RPC callback due is kept now (rt.soft_next, rt_soft_changed()
+where they change). sceVu0MulMatrix lost its six out-of-line 64-byte
+memcpy calls (~800 -> ~300 ticks a call; ~625 calls a vsync) and its
+over-cautious bounds test (11 % of calls, with a matrix on the stack near
+the top of RAM, had gone to the original). Area 1 28.44 -> 29.34 vsync/s,
+menus 98.8 -> 102.9. The GS thread is now 92 % busy in Area 1.

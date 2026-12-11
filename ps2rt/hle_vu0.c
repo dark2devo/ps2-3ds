@@ -19,16 +19,25 @@
 #include "hle.h"
 #include "ee_ops.h"
 
+/* 16 words at p (4-byte aligned) */
+static inline void ld16(uint32_t *d, const uint8_t *p)
+{
+    const uint32_t *s = (const uint32_t *)(const void *)p;
+    for (int i = 0; i < 16; i++)
+        d[i] = s[i];
+}
+
 void hle_001d9b90(EECtx *ctx)
 {
     uint32_t d = ctx->r[4].w[0], a = ctx->r[5].w[0], b = ctx->r[6].w[0];
-    if ((d | a | b) >= EE_RAM_SIZE - 96u) {
+    if (d >= EE_RAM_SIZE - 96u || a >= EE_RAM_SIZE - 96u ||
+        b >= EE_RAM_SIZE - 96u || ((d | a | b) & 3u)) {
         orig_001d9b90(ctx);
         return;
     }
     ee_vf m1[4], m2[4], out[4], acc;
-    memcpy(m1, ctx->ram + a, 64);
-    memcpy(m2, ctx->ram + b, 64);
+    ld16(m1[0].u, ctx->ram + a);
+    ld16(m2[0].u, ctx->ram + b);
     uint32_t big = 0;
     for (int i = 0; i < 16; i++) {
         uint32_t x = m1[i >> 2].u[i & 3] << 1, y = m2[i >> 2].u[i & 3] << 1;
@@ -39,31 +48,42 @@ void hle_001d9b90(EECtx *ctx)
         orig_001d9b90(ctx);
         return;
     }
-    for (int i = 0; i < 4; i++) {
-        const ee_vf t = m1[i];
-        for (int l = 0; l < 4; l++) {
-            float s = m2[0].f[l] * t.f[0];
-            s = s + m2[1].f[l] * t.f[1];
-            s = s + m2[2].f[l] * t.f[2];
-            acc.f[l] = s;
-            out[i].f[l] = s + m2[3].f[l] * t.f[3];
-        }
+#define ROW(i)                                                              \
+    {                                                                       \
+        const float t0 = m1[i].f[0], t1 = m1[i].f[1], t2 = m1[i].f[2],      \
+                    t3 = m1[i].f[3];                                        \
+        for (int l = 0; l < 4; l++) {                                       \
+            float s = m2[0].f[l] * t0;                                      \
+            s = s + m2[1].f[l] * t1;                                        \
+            s = s + m2[2].f[l] * t2;                                        \
+            acc.f[l] = s;                                                   \
+            out[i].f[l] = s + m2[3].f[l] * t3;                              \
+        }                                                                   \
     }
-    memcpy(&ctx->vf[1], m1, 64);
-    memcpy(&ctx->vf[5], m2, 64);
-    memcpy(&ctx->vf[9], out, 64);
+    ROW(0) ROW(1) ROW(2) ROW(3)
+#undef ROW
+    for (int i = 0; i < 4; i++) {
+        ctx->vf[1 + i] = m1[i];
+        ctx->vf[5 + i] = m2[i];
+        ctx->vf[9 + i] = out[i];
+    }
     ctx->vacc = acc;                /* the last row's three terms */
     ctx->r[3].d[0] = ctx->r[6].d[0];
     if (!((d | a | b) & 15u)) {
-        memcpy(ctx->ram + d, out, 64);
+        uint32_t *o = (uint32_t *)(void *)(ctx->ram + d);
+        for (int i = 0; i < 16; i++)
+            o[i] = out[i >> 2].u[i & 3];
         return;
     }
     /* the unaligned path's registers after its loads */
     ctx->sa = b & 15u;
     ee_rd128(ctx, b + 0x40u, &ctx->r[6]);
-    memcpy(&ctx->r[7], &m2[3], 16);
+    ctx->r[7].d[0] = (uint64_t)m2[3].u[1] << 32 | m2[3].u[0];
+    ctx->r[7].d[1] = (uint64_t)m2[3].u[3] << 32 | m2[3].u[2];
     if (!(d & 15u)) {
-        memcpy(ctx->ram + d, out, 64);
+        uint32_t *o = (uint32_t *)(void *)(ctx->ram + d);
+        for (int i = 0; i < 16; i++)
+            o[i] = out[i >> 2].u[i & 3];
         ctx->r[6].d[0] = 0;
         return;
     }

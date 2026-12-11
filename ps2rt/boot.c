@@ -280,6 +280,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
 {
     char elf[1024];
     memset(&rt, 0, sizeof rt);
+    rt.soft_next = ~0ull;
     rt.trace = cfg->trace;
     rt.disc_dir = cfg->disc_dir;
     rt.dump_dir = cfg->dump_dir;

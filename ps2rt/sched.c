@@ -192,14 +192,8 @@ void rt_update_next_event(void)
     uint64_t h = rt_hw_next_event();
     if (h < n)
         n = h;
-    for (int i = 0; i < 64; i++) {
-        if (rt.alarms[i].used && rt.alarms[i].when < n)
-            n = rt.alarms[i].when;
-    }
-    for (int i = 0; i < rt.ncbs; i++) {
-        if (rt.cbs[i].when < n)
-            n = rt.cbs[i].when;
-    }
+    if (rt.soft_next < n)
+        n = rt.soft_next;
     rt_next_event = n;
 }
 
@@ -219,15 +213,24 @@ void rt_events(void)
     rt_update_next_event();
 }
 
+/* the earliest alarm or callback due, kept in rt.soft_next: soft_due()
+ * runs at every poll (each EI, syscall and loop hook's event), and went
+ * over the 64 alarms each time */
+void rt_soft_changed(void)
+{
+    uint64_t n = ~0ull;
+    for (int i = 0; i < 64; i++)
+        if (rt.alarms[i].used && rt.alarms[i].when < n)
+            n = rt.alarms[i].when;
+    for (int i = 0; i < rt.ncbs; i++)
+        if (rt.cbs[i].when < n)
+            n = rt.cbs[i].when;
+    rt.soft_next = n;
+}
+
 static int soft_due(void)
 {
-    for (int i = 0; i < 64; i++)
-        if (rt.alarms[i].used && rt.alarms[i].when <= rt_cycles)
-            return 1;
-    for (int i = 0; i < rt.ncbs; i++)
-        if (rt.cbs[i].when <= rt_cycles)
-            return 1;
-    return 0;
+    return rt.soft_next <= rt_cycles;
 }
 
 int rt_irq_pending(void)
@@ -314,6 +317,7 @@ void rt_deliver_irqs(void)
                 continue;
             any = 1;
             a->used = 0;
+            rt_soft_changed();
             rt_trace(RT_T_IRQ, "alarm %d -> %08x\n", i, a->func);
             rt_call_guest(a->func, a->gp, (uint32_t)i, a->hsync_time, a->arg,
                           NULL);
@@ -327,6 +331,7 @@ void rt_deliver_irqs(void)
             memmove(&rt.cbs[i], &rt.cbs[i + 1],
                     (size_t)(rt.ncbs - i - 1) * sizeof cb);
             rt.ncbs--;
+            rt_soft_changed();
             any = 1;
             rt_trace(RT_T_IRQ, "callback %08x(%08x)\n", cb.func, cb.arg);
             rt_call_guest(cb.func, cb.gp, cb.arg, 0, 0, NULL);

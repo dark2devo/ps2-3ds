@@ -154,6 +154,7 @@ static int set_alarm(uint32_t time, uint32_t func, uint32_t arg, uint32_t gp)
         a->arg = arg;
         a->gp = gp;
         a->hsync_time = time & 0xffffu;
+        rt_soft_changed();
         rt_update_next_event();
         return i;
     }
@@ -258,6 +259,7 @@ void rt_kernel_syscall(EECtx *ctx, int32_t num)
     case 253: case 255: case -253: case -255:   /* (i)ReleaseAlarm */
         if (a0 < 64 && rt.alarms[a0].used) {
             rt.alarms[a0].used = 0;
+            rt_soft_changed();
             r = 0;
         } else {
             r = KE_ERROR;

@@ -170,6 +170,7 @@ void hle_00285db8(EECtx *ctx)
         cb->func = endf;
         cb->arg = endp;
         cb->gp = ctx->r[28].w[0];
+        rt_soft_changed();
         cb->cd = cd;
         rt_update_next_event();
     }
