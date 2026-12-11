@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "ee_ctx.h"
+#include "ee_prof.h"
 #include "rt_platform.h"
 #include "rt_hook.h"
 
@@ -70,6 +71,9 @@ typedef struct RtThread {
     int      fresh;         /* coroutine must be (re)started at entry */
     EECtx    ctx;
     rt_coro *coro;
+#if EE_PROF
+    ee_prof_stack prof;     /* its guest call stack (ee_prof.h) */
+#endif
 } RtThread;
 
 typedef struct RtSema {
@@ -174,8 +178,8 @@ typedef struct Rt {
     int      prof_detail;
     uint64_t prof_vu, prof_gs, prof_gs_in_vu;
     uint64_t prof_snd;              /* the SPU2 mixer (sound.c) */
-    uint64_t prof_vif1;             /* threaded: the VIF1 parser (EE
-                                     * thread, part of EE+runtime) */
+    uint64_t prof_vif1;             /* VIF1 DMA kicks: the chain and the
+                                     * VIF1 parser (part of EE+runtime) */
     int      prof_in_vu;
 
     /* threaded GS side (Ps2rtConfig.gs_thread, NULL: serial). prof_vu,

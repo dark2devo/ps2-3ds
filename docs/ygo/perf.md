@@ -1761,3 +1761,47 @@ mask before most masked UNPACKs); DMA, interrupts, the sound mix ~3 %.
   differences): Area 1 21.71 -> 21.69. Not kept: the PC sampler's 4 %
   for it does not carry over to the 3DS; the game's own code needs a
   profile taken on the 3DS (Azahar) before more of it is written by hand.
+
+## The EE profile on the 3DS (PROF=1)
+
+The PC sampler ranks the game's functions differently from the 3DS
+(sceVu0MulMatrix: 4 % there, written in C, no gain here). The profile is
+taken in Azahar instead:
+
+    make -C platform/3ds-ygo PROF=1          # into build-ygo/3ds-prof
+    touch ygo3ds/source/*.c
+    make -C ygo3ds YGO_LIB=$PWD/build-ygo/3ds-prof/libygo.a
+    make -C ygo3ds cia MAKEROM=... BANNERTOOL=...
+    tools/ygo_azahar_bench.sh 5100           # writes sdmc:/ygocmc_prof.bin
+    tools/ygo_prof.py ygocmc_prof.bin --edges [--under ADDR]
+
+With EE_PROF every recompiled function pushes its address on a shadow
+call stack (one per EE thread, ps2recomp/include/ee_prof.h; the generated
+f_X wraps the body p_X), and the runtime sets a tag for its own work (DMA
+kick, the VIF1 parser by command kind, sound). A thread above the main
+thread samples both every millisecond from vsync 4450 to 5050
+(platform/3ds-ygo/prof3ds.c): ~27 000 samples, each the whole guest call
+chain, so time adds up per function and per function with all it calls.
+Without PROF the wrappers and tags compile to nothing (PC frames
+identical).
+
+The first profile of Area 1 (main thread):
+
+| what | share |
+|---|---|
+| VIF1 DMA: quick UNPACK 16.3, parser loop 8.8, chain walk 6.3, MSCAL 1.1 | 32.5 % |
+| sound | 4.7 % |
+| game: 002456f0 > 002462e0 > 00246090 (kicks VIF1 DMA; its time is above) | |
+| game: 0022eb50, a recursive walk 0022ea60/0022ed40 under 00213700 | 17.9 % |
+| game: the frame step's 002a9bb0 subtree | 10.1 % |
+| game: 00322090 > 0031fdc0 | 10.8 % |
+| sceVu0MulMatrix (001d9b90) by itself | 6.4 % |
+
+Per vsync in Area 1 (PC counts): 936 VIF1 DMA chunks (503 KB), 6 kicks,
+~3 700 UNPACKs (V3-32 2 427, V4-8 539, masked V3-32 280 and V2-32 279,
+V4-32 149), 357 MSCAL, 603 STMASK, 344 MARK, 764 NOP.
+
+prof=1 timed the VIF1 parser by DMA chunk: two clock reads (~710 ticks)
+936 times a vsync, ~5 % of the main thread, in every bench figure before.
+It is timed by kick now (rt_dma_kick): Area 1 21.71 -> 23.10 vsync/s with
+the same code otherwise (a run without prof=1 was already that fast).

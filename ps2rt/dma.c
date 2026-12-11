@@ -151,6 +151,11 @@ void rt_dma_kick(int ch)
 {
     uint32_t chcr = rt.dma[ch].chcr, n;
     int mode = (int)((chcr >> 2) & 3);
+    EE_PROF_TAG_BEGIN(EE_TAG_DMA);
+    /* prof=1: VIF1's DMA (the chain and the VIF1 parser), less any wait
+     * for room in q1; timed by kick (~6 a vsync), not by DMA tag (~900) */
+    int tm = ch == 1 && rt.prof_detail;
+    uint64_t t0 = tm ? rt.clock() : 0, w0 = rt.prof_wait;
     rt_trace(RT_T_DMA, "DMA ch%d kick CHCR %08x MADR %08x QWC %u TADR %08x "
              "at %08x\n", ch, chcr, rt.dma[ch].madr, rt.dma[ch].qwc,
              rt.dma[ch].tadr, rt.cur ? rt.cur->ctx.pc : 0);
@@ -163,10 +168,13 @@ void rt_dma_kick(int ch)
         n = run_chain(ch);
     else
         n = run_normal(ch);
+    if (tm)
+        rt.prof_vif1 += rt.clock() - t0 - (rt.prof_wait - w0);
     rt.dma[ch].busy = 1;
     rt.dma[ch].done_at = rt_cycles + DMA_MIN_CYCLES + n * DMA_QW_CYCLES;
     rt_gsvu_irq_check();
     rt_update_next_event();
+    EE_PROF_TAG_END();
 }
 
 void rt_dma_fifo_write(int which, const uint8_t *qw)

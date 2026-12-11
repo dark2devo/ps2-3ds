@@ -2271,9 +2271,13 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
             } else if (cmd == 0x50 || cmd == 0x51) {
                 /* whole qwords to PATH2 (DIRECT data is qword aligned);
                  * threaded, VIF1's go through q1 like GIF data */
+                EE_PROF_TAG_BEGIN(EE_TAG_DIRECT);
                 rt_gif(2, d, k / 4);
+                EE_PROF_TAG_END();
             } else if ((cmd & 0x60) == 0x60) {
+                EE_PROF_TAG_BEGIN(EE_TAG_UNP);
                 unpack_data(v, d, k * 4);
+                EE_PROF_TAG_END();
             } else if (cmd == 0x20) {
                 /* the masked tables made again only if it changed (the
                  * game sets the same mask before most masked UNPACKs) */
@@ -2323,13 +2327,13 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
             break;
         case 0x10: case 0x11: case 0x13: break;             /* FLUSH* */
         case 0x14: case 0x15:                               /* MSCAL(F) */
-            vu_run(unit, imm * 8u);
+        case 0x17: {                                        /* MSCNT */
+            EE_PROF_TAG_BEGIN(EE_TAG_MSCAL);
+            vu_run(unit, cmd == 0x17 ? ~0u : imm * 8u);
             rt_cycles += VU_RUN_CYCLES;
+            EE_PROF_TAG_END();
             break;
-        case 0x17:                                          /* MSCNT */
-            vu_run(unit, ~0u);
-            rt_cycles += VU_RUN_CYCLES;
-            break;
+        }
         case 0x20: v->need = 1; break;                      /* STMASK */
         case 0x30: case 0x31: v->need = 4; break;           /* STROW/COL */
         case 0x4a:                                          /* MPG */
@@ -2343,7 +2347,9 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
         default:
             if ((cmd & 0x60) == 0x60) {
                 if (v->rec) {
+                    EE_PROF_TAG_BEGIN(EE_TAG_UNPQ);
                     uint32_t used = unp_quick(v, code, p + i * 4, nw - i);
+                    EE_PROF_TAG_END();
                     if (used != ~0u) {
                         i += used;
                         break;
@@ -2365,18 +2371,13 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 
 void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 {
-    if (unit == 1 && threaded && rt.prof_detail) {
-        /* the parser's time, less any wait for room in q1 */
-        uint64_t t0 = rt.clock(), w0 = rt.prof_wait;
-        vif_exec(&vif[unit], p, nbytes, ee);
-        rt.prof_vif1 += rt.clock() - t0 - (rt.prof_wait - w0);
-    } else {
-        vif_exec(&vif[unit], p, nbytes, ee);
-    }
+    EE_PROF_TAG_BEGIN(unit == 1 ? EE_TAG_VIF1 : ee_prof_tag);
+    vif_exec(&vif[unit], p, nbytes, ee);
     if (unit == 1 && threaded) {
         ur_close();         /* an UNPACK that goes on in the next chunk */
         irq_check_due = 1;
     }
+    EE_PROF_TAG_END();
 }
 
 /* ctc2 vi31 (CMSAR1): the EE starts VU1 directly */

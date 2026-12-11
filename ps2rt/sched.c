@@ -13,6 +13,14 @@
 #include <string.h>
 #include "rt.h"
 
+#if EE_PROF
+/* the shadow call stacks (ee_prof.h): the scheduler's own, while no EE
+ * thread runs (interrupt handlers called from the scheduler loop) */
+static ee_prof_stack ee_prof_sched;
+ee_prof_stack *volatile ee_prof_cur = &ee_prof_sched;
+volatile uint32_t ee_prof_tag;
+#endif
+
 Rt rt;
 uint64_t rt_cycles, rt_next_event;
 
@@ -406,10 +414,19 @@ void rt_sched_run(void)
         if (t->fresh) {
             t->fresh = 0;
             rt_coro_reset(t->coro, thread_main, t);
+#if EE_PROF
+            t->prof.n = 0;
+#endif
         }
         rt.cur = t;
         t->status = TS_RUN;
+#if EE_PROF
+        ee_prof_cur = &t->prof;
+#endif
         rt_coro_switch(rt.sched_coro, t->coro);
+#if EE_PROF
+        ee_prof_cur = &ee_prof_sched;
+#endif
         rt.cur = NULL;
     }
 }

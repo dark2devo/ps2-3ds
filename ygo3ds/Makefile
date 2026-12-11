@@ -73,7 +73,7 @@ LIBS	:= -lctru -lm
 
 # The recompiled game (platform/3ds-ygo -> build-ygo/3ds/libygo.a): linked
 # when it has been built; without it the app is the title-screen viewer.
-YGO_LIB	:= $(abspath $(TOPDIR)/../build-ygo/3ds/libygo.a)
+YGO_LIB	?= $(abspath $(TOPDIR)/../build-ygo/3ds/libygo.a)
 ifneq ($(wildcard $(YGO_LIB)),)
 CFLAGS	+=	-DYGO_HAVE_GAME -I$(TOPDIR)/../platform/3ds-ygo
 LIBS	:= $(YGO_LIB) -lcitro3d -lctru -lm

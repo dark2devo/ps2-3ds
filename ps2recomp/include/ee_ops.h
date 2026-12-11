@@ -21,6 +21,7 @@
 #include <string.h>
 #include <math.h>
 #include "ee_ctx.h"
+#include "ee_prof.h"
 
 #if defined(__GNUC__)
 #define EE_LIKELY(x)   __builtin_expect(!!(x), 1)

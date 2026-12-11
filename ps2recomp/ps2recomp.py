@@ -122,10 +122,16 @@ def generate(prog, an, outdir, per_file=10000, comments=True, src_name="",
             for a in grp:
                 if a in hle:
                     f.write(em.emit(funcs[a], "orig_%08x" % a))
-                    f.write("\nvoid f_%08x(EECtx *ctx) { hle_%08x(ctx); }\n"
-                            % (a, a))
+                    f.write("\nvoid f_%08x(EECtx *ctx) { EE_PROF_IN(0x%08xu);"
+                            " hle_%08x(ctx); EE_PROF_OUT(); }\n" % (a, a, a))
                 else:
-                    f.write(em.emit(funcs[a]))
+                    # EE_PROF (ee_prof.h): f_ wraps the body, p_
+                    f.write("#if EE_PROF\nstatic void p_%08x(EECtx *ctx);\n"
+                            "void f_%08x(EECtx *ctx) { ee_prof_in(0x%08xu);"
+                            " p_%08x(ctx); ee_prof_out(); }\n#else\n"
+                            "#define p_%08x f_%08x\n#endif\n"
+                            % (a, a, a, a, a, a))
+                    f.write(em.emit(funcs[a], "p_%08x" % a))
                 f.write("\n")
     # dispatch
     with open(os.path.join(outdir, "recomp_dispatch.c"), "w") as f:

@@ -32,7 +32,9 @@ VUDIR   := vu-fast
 VUARGS  := --fast
 endif
 VUGEN   := $(ROOT)/build-ygo/$(VUDIR)
-OUT     := $(ROOT)/build-ygo/3ds
+# PROF=1: the EE profile (ee_prof.h, prof3ds.c), built apart in 3ds-prof
+PROF    ?= 0
+OUT     := $(ROOT)/build-ygo/3ds$(if $(filter 1,$(PROF)),-prof)
 LIB     := $(OUT)/libygo.a
 
 PREFIX  := $(DEVKITARM)/bin/arm-none-eabi-
@@ -47,8 +49,8 @@ VUOPT   ?= -O2
 INC     := -I$(ROOT)/ps2recomp/include -I$(ROOT)/ps2rt -I$(ROOT)/ps2recomp/vu \
            -I$(ROOT)/gs -I$(CTRULIB)/include
 CFLAGS  := $(ARCH) $(OPT) -g -std=gnu99 -Wall -Wno-unused-parameter \
-           -Wno-format-truncation -ffunction-sections -D__3DS__ $(INC)
-GENFLAGS := $(ARCH) $(GENOPT) -std=gnu99 -w -fno-strict-aliasing \
+           -Wno-format-truncation -ffunction-sections -D__3DS__ -DEE_PROF=$(PROF) $(INC)
+GENFLAGS := $(ARCH) $(GENOPT) -std=gnu99 -w -fno-strict-aliasing -DEE_PROF=$(PROF) \
            -I$(ROOT)/ps2recomp/include -I$(GEN) -include $(ROOT)/ps2rt/rt_hook.h
 VUFLAGS := $(ARCH) $(VUOPT) -std=gnu99 -w -fno-math-errno -ffp-contract=off \
            -I$(ROOT)/ps2recomp/vu -I$(VUGEN)

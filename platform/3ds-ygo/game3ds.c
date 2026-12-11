@@ -62,6 +62,8 @@
 #include "vu_state.h"
 #include "vu_hle.h"
 
+void ygo_prof_start(void);
+
 #define INPUT_SCRIPT "sdmc:/ygocmc_input.txt"
 
 /* libctru panics with svcBreak (GPUCMD_AddInternal on a full GPU command
@@ -832,7 +834,7 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                            (unsigned)(b->wait_n[k] - a->wait_n[k]));
                 }
                 printf(" queue room %.1f%%; VU thread waits for GS queue room "
-                       "%.1f%%; VIF1 parser (of EE+runtime) %.1f%%; "
+                       "%.1f%%; VIF1 DMA (of EE+runtime) %.1f%%; "
                        "interrupts not as foreseen (so far) %u\n",
                        (wait - ws) * 100 / wall,
                        (double)(b->vu_q2 - a->vu_q2) * 100 / wall,
@@ -1313,6 +1315,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     s_running = 1;
     atexit(at_exit);
     watchdog_start();
+    ygo_prof_start();         /* EE_PROF builds only (prof3ds.c) */
     int rc = ps2rt_run(&cfg);
     watchdog_stop();
     s_running = 0;

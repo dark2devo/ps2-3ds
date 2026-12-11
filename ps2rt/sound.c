@@ -86,7 +86,9 @@ static void advance(void)
         if (n > OUT_CAP - outn)
             n = OUT_CAP - outn;
         uint64_t t0 = rt.clock ? rt.clock() : 0;
+        EE_PROF_TAG_BEGIN(EE_TAG_SOUND);
         spu2_mix(spu, outbuf + 2 * outn, (uint32_t)n);
+        EE_PROF_TAG_END();
         if (rt.clock)
             rt.prof_snd += rt.clock() - t0;
         outn += (uint32_t)n;
