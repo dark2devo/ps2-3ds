@@ -1535,8 +1535,15 @@ than the PC's -25 % suggested (the generated code's per-pair work).
 **TRANS_MP native** (TRANS_MVP_SCALE without the colours; check mode over
 the route 0 differences): menus 63.3 -> 66.2, Select Area 8.26 -> 8.52,
 Area 1 9.62 -> 9.86 vsync/s. FOG_LINEAR's generated code is already lean
-(17 inline helpers, no pipelines); TEXGEN_SPHERICAL (rsqrt Q, erleng P,
-software-pipelined by a vertex) is the next candidate.
+(17 inline helpers, no pipelines). **TEXGEN_SPHERICAL native** (tried
+2026-12-11, not kept): the microcode's operations in program order with
+the same helpers, the pipelines dropped; check mode 33 772 runs, 0
+differences, but in Azahar no change at all (menus 66.17, Select Area
+8.52, Area 1 9.86; VU 73.9 / 51.9 ms a vsync, as before). Its time is
+the float work itself (rsqrt, erleng, a 4x4 transform per vertex, ~20
+calls a vsync), not per-pair bookkeeping, so a literal translation saves
+nothing; what the earlier natives gained came from their per-pair
+overhead (pipelines, clip and flag pushes).
 
 Texture creation (the new-area spikes, e.g. 27 % of the GS thread for a
 second at vsync 4485) is 1.4 % of the GS thread over the run: smaller or
