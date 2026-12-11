@@ -522,6 +522,7 @@ static void q2_wait_space(uint32_t target)
     if (rt.clock) {
         uint64_t d = rt.clock() - t0;
         rt.prof_gs_idle += d;
+        rt.prof_vu_q2 += d;
         /* a wait inside an XGKICK is idle time, not VU1's: kept out of
          * the VU column through prof_gs_in_vu (otherwise unused when
          * threaded) */

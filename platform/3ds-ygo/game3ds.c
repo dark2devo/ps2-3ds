@@ -280,6 +280,7 @@ typedef struct Snap {
     uint64_t wait, idle, ee_idle, gss_idle;
     uint64_t wait_site[4];          /* rt.prof_wait by where (RT_WAIT_*) */
     uint32_t wait_n[4];
+    uint64_t vu_q2;                 /* rt.prof_vu_q2: the VU thread's waits for q2 room */
     uint32_t vsync, steps, flips;
     unsigned presents;
     GSPicaStats pica;
@@ -558,6 +559,7 @@ static void snap(Snap *s)
         s->wait_n[k] = rt.wait_site_n[k];
     }
     s->idle = rt.prof_gs_idle;
+    s->vu_q2 = rt.prof_vu_q2;
     s->ee_idle = rt.prof_ee_idle;
     s->gss_idle = rt.prof_gss_idle;
     s->vsync = rt.vsync_count;
@@ -807,7 +809,11 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                     printf(" %s %.1f%% (%u)", wn[k], d * 100 / wall,
                            (unsigned)(b->wait_n[k] - a->wait_n[k]));
                 }
-                printf(" queue room %.1f%%\n", (wait - ws) * 100 / wall);
+                printf(" queue room %.1f%%; VU thread waits for GS queue room "
+                       "%.1f%%; VIF1 parser (of EE+runtime) %.1f%%\n",
+                       (wait - ws) * 100 / wall,
+                       (double)(b->vu_q2 - a->vu_q2) * 100 / wall,
+                       (double)(b->vif1 - a->vif1) * 100 / wall);
             }
             printf("  gpu %s: %u draw calls\n", what,
                    (unsigned)(b->draws - a->draws));

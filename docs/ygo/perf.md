@@ -1587,3 +1587,37 @@ screens ~4 a field -> ~0, the texture path -55 to -70 % on the replay;
 the 3DS (`vunative_from`), then FOG_LINEAR / TEXGEN_SPHERICAL /
 TRANS_MP the same way; further reductions (effects, fewer lights) need
 the draws identified first.
+
+## Azahar, 2026-12-11: where an Area 1 frame goes
+
+Bench (`tools/ygo_azahar_bench.sh`), ms of Azahar time a vsync (a game
+frame is 2 vsyncs), at 411746a:
+
+| | menus | Select Area | Area 1 |
+|---|---|---|---|
+| vsync/s | 67.9 | 8.61 | 9.98 |
+| main thread, EE+runtime | 10.6 | 50.8 | 51.9 |
+| of which the VIF1 parser | 0.2 | 0.7 | 0.7 |
+| VU1 | 4.4 | 73.8 | 51.7 |
+| GS thread | 3.6 | 86.6 | 83.5 |
+
+- The VU thread never waits for room in the GS queue (`VU thread waits
+  for GS queue room` in the `ee waits` line: 0 %, Area 1 1 %): the GS
+  thread is busy but not what sets the frame rate. The frame is the EE
+  and VU1 in turn (the EE waits at kick ends, ~47 ms a vsync).
+- The EE+runtime time is the game's own code (the parser is <1 ms),
+  spread thin: in a gprof run the hottest function (a 4x4 matrix
+  product) is ~10 % of it, 62 M calls to vsync 5100, a quarter of them
+  indirect. Register caching in the generated C (regcache.py, 411746a)
+  took 2.5 % off it.
+- Vertices: Area 1 runs ~19 000 vertices a vsync through VU1; 39 % of
+  the vertices sent are in strips wholly off the 640x448 screen, 27 % in
+  whole batches (one VIEWPORT_KICK_END_ARRAY call) off it (Select Area
+  10 %). The microcode's clip-code AND (qword 32.y) is never set: its
+  clip test is a guard band, so a cull would test the screen itself.
+- Texture uploads in Area 1: ~970 KB PSMT8 and ~320 KB PSMT4 a vsync,
+  re-sent each frame (upload 20 % of the GS thread, the content compare
+  11 %).
+- Ceiling: with VU1 at zero the frame would still be the EE's ~104 ms
+  (~19 vsync/s); 30 game fps needs the EE ~3x faster as well.
+

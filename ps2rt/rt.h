@@ -191,6 +191,7 @@ typedef struct Rt {
     const struct Ps2rtThreadOps *gs_thread;
     uint64_t prof_wait;
     uint64_t prof_gs_idle, prof_ee_idle;
+    uint64_t prof_vu_q2;    /* of prof_gs_idle: the VU thread waiting for room in q2 */
     uint32_t gs_syncs;
     /* prof_wait by where the EE waited (RT_WAIT_*; the rest of prof_wait
      * is waiting for room in the queue), and the number of waits */
