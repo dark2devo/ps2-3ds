@@ -124,9 +124,18 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   mipmaps each pixel reads its texels from a different part of the
   texture in FCRAM, and the GPU took 43-65 ms a frame there on hardware
   (run 10). The GS itself samples level 0 only, so far-away surfaces are
-  smoother than on the PS2 and there is less shimmer. The `gpu time`
-  line counts the textures made with mipmaps. Untextured draws now run
-  with texture unit 0 off.
+  smoother than on the PS2 and there is less shimmer. Since run 11 only
+  3D draws use the smaller levels: each draw with a mipmapped texture
+  sets the texture's LOD range (citro3d's `maxLevel`) when it goes to
+  the GPU -- all its levels when the triangles' w (1/Q) differs between
+  vertices (a perspective projection), level 0 only when w is the same
+  at every vertex (screen-space drawing: menus, text, cards, the loading
+  screens' art, the dialogue portraits), and the unit is bound again
+  only when that changes. No LOD bias. Run 11 had level 1 for the 2D
+  drawing too (pixelated menu and save-screen text, blurry art). The
+  `gpu time` line counts the textures made with mipmaps and the draws of
+  each kind (`mipmapped textures N (draws 3D N, 2D N)`). Untextured draws
+  now run with texture unit 0 off.
 * **Frames in pieces**: the draws go to the GPU every 12 draws or 6 144
   vertices and before the present (`kicks` in the `gpu time` line), so
   the GPU draws while the GS thread builds the rest of the frame; the
@@ -140,12 +149,20 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   (`svcBreak`, e.g. a full GPU command buffer) first writes its reason,
   caller, the command buffer's fill and the vsync to the log.
 * **Second core** (`threads.md`): `threads=2` in the config file runs
-  VIF1 and VU1 on a thread on core 2 (core 1 with
-  `APT_SetAppCpuTimeLimit(80)` if core 2 is refused); the GIF, the GS front
-  end, citro3d and the present -- the GS stage -- run on a third thread
-  (`gsthread=1`, the default): `gscore=2` (default) puts it on core 2
-  below the VU thread's priority, `gscore=1` on core 1 (the system core,
-  `APT_SetAppCpuTimeLimit(80)`). `gsthread=0` runs the GS stage on the
+  VIF1 and VU1 on a thread on core 2 (core 1 if core 2 is refused); the
+  GIF, the GS front end, citro3d and the present -- the GS stage -- run on
+  a third thread (`gsthread=1`, the default): `gscore=2` (default) puts
+  it on core 2 below the VU thread's priority, `gscore=1` on core 1 (the
+  system core). `vucore=1` puts the VU thread on core 1 instead and the
+  GS thread alone on core 2 (each falls back to the other core if its
+  own is refused). Core 1 is the system core: whenever a thread goes
+  there the app first asks for `core1limit` % of it
+  (`APT_SetAppCpuTimeLimit`; default 89 with `vucore=1`, else 80;
+  5-89), then 80 if that is refused, and logs `core 1:
+  APT_SetAppCpuTimeLimit(N) accepted|refused (0x...), limit now N %`.
+  The config line names the placement: `config: gsthread N, gscore N,
+  vucore N, core1limit N (VU thread on core N first, GS thread on core
+  N first, below the VU thread|alone)`. `gsthread=0` runs the GS stage on the
   main thread while the EE waits for the GS side, as before. With the GS
   thread the speed line reads "main thread: EE+runtime, sound, wait
   (asleep); VU thread (core N): VU, VIF+other, idle; GS thread (core N):
@@ -382,7 +399,18 @@ rest of the GS thread's busy time (q2 records, platform calls), `idle`
 its sleep. The parts are exclusive (one tick read at each switch between
 them, at coarse boundaries: a GIF transfer, a strip run, a state build,
 a back-end call; never per vertex); `switches` says how many there were
-(each costs one `svcGetSystemTick`). `prof=2` keeps the per-callback
+(each costs one `svcGetSystemTick`). Since run 11 the line is followed,
+when there were any, by the parts' single stretches of 10 ms or more
+(`other` left out: the thread sleeps there):
+
+    gst long stretches: state N (max N ms, at WHERE), draw N (max N ms, at WHERE), ...
+
+`WHERE` is the last of a few labels the code sets (`state build`,
+`prep`, `frame begin`, `apply`, `draw`, `kick`, `segment`, `mipmaps`,
+`target create`, `depth create`) as it was when the longest one
+ended. Steady work is many short stretches; a few long ones are a
+blocking call or the thread preempted (run 11's `state` came in steps
+of ~55 ms). `prof=2` keeps the per-callback
 `pica` line.
 
 The tap used to also write the last 16 presented pictures and per-frame
@@ -455,18 +483,22 @@ cost:
 
     log: N SD writes in the last 60 s, avg N ms, max N ms, N of them 100 ms or more; file N KB
 
-Since run 10 the file is also made long ahead of the text: when the log
-opens (before the game boots) 4 MB of newlines are written past the
-text, and 4 MB more whenever the text reaches the end (~40 minutes of
-play each), so no log write makes the file grow into a new cluster
-(`log: file reserved to N KB (from N KB) in N ms`). The writer writes
-every 5 s (or at 64 KB) instead of every second. A clean exit, a fatal
-error and `svcBreak` cut the file at the text's end (`ygo_log_sync`,
-`ygo_log_close`); after a crash or a power-off the log ends in blank
-lines (at most the last 5 s of text are lost). The once-a-minute line
-gives `file N KB (N KB reserved)`. Run 10's one long stall (a 1.8 KB log
-write of 9978 ms while a disc read took 9597 ms) was the card itself
-stalling, not the log's file growing.
+Since run 10 the file is also made long ahead of the text, so no log
+write makes the file grow into a new cluster: when the log opens
+(before the game boots) it is made 1 MB longer than the text, and 1 MB
+more whenever the text reaches the end. Since run 11 that is a size
+change (`ftruncate`, FSFILE_SetSize), not data written (run 11: the
+first 4 MB of newlines took 97-98 s); the time is logged (`log: file
+reserved to N KB (from N KB) in N ms`). Each write ends with an end
+mark, `~~ log: the text ends here (crash or power-off?) ~~`, that the
+next write overwrites. The writer writes every 5 s (or at 64 KB)
+instead of every second. A clean exit, a fatal error and `svcBreak` cut
+the file at the text's end (`ygo_log_sync`, `ygo_log_close`); after a
+crash or a power-off the log ends with the end mark, then whatever the
+reserved clusters held (at most the last 5 s of text are lost). The
+once-a-minute line gives `file N KB (N KB reserved)`. Run 10's one long
+stall (a 1.8 KB log write of 9978 ms while a disc read took 9597 ms) was
+the card itself stalling, not the log's file growing.
 
 **Stall watchdog.** A thread above the main thread on core 0 wakes every
 250 ms. When there has been no vsync for 1.5 s (outside `aptMainLoop`) it

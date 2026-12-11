@@ -1355,9 +1355,123 @@ textures) against run 10's 43-65 ms; the `gspica` start line and
 If the GPU time does not drop with mipmaps, `mip=0` gives the
 comparison.
 
+## Run 11: mipmaps for 3D only, the log reserve, the STATE part
+
+**Hardware, run 11** (`hwlogs/run11A.txt` with `gscore=2`, `run11B.txt`
+with `gscore=1`, not committed; `threads=2`, `prof=1`, ed46d04):
+
+* **GPU**: the mipmaps work. The `gpu time` line's busy time is
+  11.1 / 10.8 ms a frame over the runs (run 10: 43-65 ms in Area 1);
+  gpuwait fell from 20-40 % to ~3 %. 16.4 vsync/s (A) and 17.3 (B) over
+  the whole runs (run 10: 15.5, a different stretch of play).
+* **But 2D looked wrong**: menu and save-screen text pixelated, the
+  loading screen's art and the arena's dialogue text blurry, the "Choose
+  Attack Order" text and cards pixelated. At 320x240 a picture drawn at
+  its GS size is minified ~2x, so the GPU took level 1 for it too.
+* **The log's reserve took 97-98 s at boot** (`log: file reserved to
+  4096 KB (from 0 KB) in 97940 ms`): 4 MB of newlines written to the SD.
+* **`gst` STATE** went from ~1.2 % of the GS thread's time (run 10) to
+  9.1-9.3 % over the runs, 10-30 % in some seconds; `draw` from 1.0 to
+  3.2-3.3 %, 6-24 % in a few seconds. The per-second values add up to
+  the run totals, so it is time really spent while the part was STATE.
+  But STATE + "other" is about run 10's "other" (run 10: 19.7 + 1.2;
+  11A: 10.5 + 9.3; 11B: 11.3 + 9.1): time moved from one to the other
+  rather than appeared. It comes in steps of ~5.3 % (single events of
+  ~50-55 ms; the same step is in run 10, ~10x rarer), in both core
+  placements, and follows the texture lookups (correlation +0.4) and
+  not the kicks. Most likely the GS thread blocked or preempted inside
+  the back end's batch path (`pf_batch`: state build, frame begin,
+  apply, and since b92fbad the arena's segment switch with its
+  `GSPGPU_FlushDataCache`, an IPC request to the GSP service, whose
+  thread runs on core 1). No state is set per draw that did not change:
+  `apply()` compares every group of registers with the last state, the
+  combiner with a key, the texture unit only on a texture or sampler
+  change; the PC replay shows no part left on at the top level (a check
+  after every record over the 1 597-field dump).
+
+**Changes** (commits after ed46d04):
+
+* **Log**: the reserve is a size change (`ftruncate`, FSFILE_SetSize),
+  1 MB at a time, timed in the log as before; each write ends with an
+  end mark (`~~ log: the text ends here (crash or power-off?) ~~`) that
+  the next write overwrites. The 5 s writes, the cut at exit, on a fatal
+  error and in `svcBreak` stay.
+* **Mipmaps for 3D draws only** (`3ds.md`, "Mipmaps"): each draw with a
+  mipmapped texture sets the texture's LOD range when it goes to the
+  GPU: all levels when the triangles' w differs between vertices (a
+  perspective projection), level 0 only when w is constant
+  (screen-space). FST is always 0 and the z test always on in this
+  game, so neither tells 2D from 3D. No LOD bias. On the PC
+  (`gshw_replay --render-mip`, a new Free Battle dump to field 9 600:
+  title, memory card, Load Data, Select Area, Area 1, Select Stage, the
+  loading screens, the arena dialogue, Choose Attack Order, the duel
+  field) the draws taken as 3D are the title's rotating rings, the
+  Select Area island, the arenas and the duel field; the logo, menus,
+  memory-card and Load Data screens, loading art, dialogue portraits
+  and text box, the attack-order cards and text are 2D. Share of the
+  textured area drawn 3D: title 85 %, memory card / Load Data 0 %,
+  Select Area 78 %, Area 1 65-70 %, arena dialogue 84 %, Attack Order
+  ~83 % (the arena behind the cards), duel field 100 %.
+  `gshw_replay --mip-stats N` prints that split, `--stream` replays a
+  dump larger than memory.
+* **STATE / draw**: the vertex arena and the textures leave the data
+  cache by `svcFlushProcessDataCache` directly (in the exheader's list)
+  instead of a GSP request (GSP's call is the fallback); the segment
+  switch's flush counts as `draw`, not `state`. New diagnostic line
+  under the `gst` line: `gst long stretches: state N (max N ms, at
+  WHERE), ...`, the parts' single stretches of 10 ms or more and where
+  the longest ended (`3ds.md`). Next run: if the long `state`
+  stretches end `at prep`/`apply`/`state build` with ~55 ms, the thread
+  is preempted there (then `vucore=1` should remove it); if they go
+  with the flush change, it was the GSP request.
+* **`vucore=1`**: the VU thread on core 1, the GS thread alone on core
+  2. Core 1 is asked for `core1limit` % (default 89 with `vucore=1`,
+  else 80; also used by `gscore=1`), then 80 if refused; the result is
+  logged (`core 1: APT_SetAppCpuTimeLimit(N) accepted|refused`) and the
+  config line names the placement.
+
+**PC**: replay hashes unchanged (`bd667396e0b5ca17` with `--pica 256
+--budget 24576 --clip`, `6e5293cee9b49504` plain, on the 1 597-field
+dump); PC runner frames to vsync 4400 byte-identical before and after.
+
+**The VU programs** (PC, `YGO_VU_PROF=1 --profile 100`, host time in the
+module's code with the GS's XGKICK work left out, the new Free Battle
+input). Select Area (vsync 3900-4000, 1.77 ms/vsync of VU in all):
+
+| module | ms/vsync | % | calls/vsync |
+|---|---|---|---|
+| LIGHT_INFINITE_4_MC_AD | 0.481 | 29.4 | 375 |
+| VIEWPORT_KICK_END_ARRAY | 0.379 | 23.2 | 374 |
+| TRANS_MVP_SCALE | 0.235 | 14.4 | 323 |
+| FOG_LINEAR | 0.085 | 5.2 | 378 |
+| TEXGEN_SPHERICAL | 0.085 | 5.2 | 23 |
+| TRANS_MP | 0.078 | 4.7 | 76 |
+| EXECUTE_CONVERT_COLOR | 0.056 | 3.4 | 397 |
+| the rest | ~0.23 | ~14 | |
+
+Area 1 / Select Stage (vsync 4500-5000, ~1.30 ms/vsync, the same every
+100 vsyncs): LIGHT_INFINITE_4_MC_AD 0.313 (26.6 %),
+VIEWPORT_KICK_END_ARRAY 0.25 (21.3 %), TRANS_MVP_SCALE 0.157 (13.3 %),
+CLIP_SHARED 0.073 (6.2 %, 1 217 calls), FOG_LINEAR 0.053, TRANS_MP
+0.051, TEXGEN_SPHERICAL 0.049, EXECUTE_CONVERT_COLOR 0.037,
+VIEWPORT_KICK_END_CLIP 0.036. The three hand-written modules (the first
+three) are ~2/3 of VU1's time on both; the next candidates are
+FOG_LINEAR, TRANS_MP and TEXGEN_SPHERICAL (~15 % together), then
+CLIP_SHARED in Area 1. Not implemented.
+
+**Next run**: `vucore=1` against the default, both with `prof=1`: the
+`gst long stretches` line, `state` and `draw`; the `core 1:` line; the
+`gpu time` line's `draws 3D N, 2D N`; the boot's `log: file reserved`
+time; and a look at the menus, the loading screens and Choose Attack
+Order.
+
 ## Where I am
 
-**Latest:** run 10 on hardware ("Run 10: the GPU waits, the clock
+**Latest:** run 11 on hardware ("Run 11: mipmaps for 3D only, the log
+reserve, the STATE part"): mipmaps cut the GPU's frame to ~11 ms but
+blurred the 2D drawing, now level 0 only for 2D draws; the log reserve
+is a size change; `vucore=1` added; STATE is diagnosed, not yet
+explained. Before that: run 10 ("Run 10: the GPU waits, the clock
 reads, the log"): frames now go to the GPU in pieces while the GS thread
 builds the rest, the game's textures get mipmaps (the GPU's 43-65 ms a
 frame: ~19 texels a pixel), the profiling clock is read ~7x less often,
