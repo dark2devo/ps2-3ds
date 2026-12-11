@@ -118,6 +118,10 @@ typedef struct Rt {
 
     /* threads */
     RtThread threads[RT_MAX_THREADS];
+    int      thread_top;    /* 1 + the highest slot ever used: the loops
+                             * over threads stop there (pick() and the
+                             * semaphore queues ran over all 256 slots,
+                             * ~1 500 ticks each, at every reschedule) */
     RtThread *cur;          /* running thread (NULL in the scheduler) */
     rt_coro *sched_coro;
     uint64_t seq;

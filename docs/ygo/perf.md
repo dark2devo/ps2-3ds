@@ -1831,3 +1831,11 @@ registers, none to the scratchpad. A mirror access went through
 ee_mem_*_slow, rt_ptr and a memcpy of variable size; mirror_ptr
 (ps2rt/hooks.c) now takes it first with a copy of fixed size: Area 1
 26.05 -> 26.50 vsync/s.
+
+The kernel's thread loops (pick(), the semaphore wait queues, rotating a
+ready queue) ran over all 256 thread slots, ~1 500 ticks each; pick()
+runs at every reschedule and in the scheduler loop. In the profile this
+showed as the stubs of ChangeThreadPriority (61 a vsync, 1.8 %) and
+SignalSema (31 a vsync, 1.4 %), ~3 000-4 500 ticks a call. They stop at
+rt.thread_top now (1 + the highest slot ever used; the slots above are
+all free): Area 1 26.50 -> 28.44 vsync/s, menus 89.3 -> 98.8.

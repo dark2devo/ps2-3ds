@@ -35,6 +35,8 @@ static int create_thread(uint32_t p)
         memset(t, 0, sizeof *t);
         t->coro = coro;
         t->status = TS_DORMANT;
+        if (rt.thread_top < i + 1)
+            rt.thread_top = i + 1;
         t->entry = rt_rd32(p + 4);
         t->stack = rt_rd32(p + 8);
         t->stack_size = rt_rd32(p + 12);
@@ -68,7 +70,7 @@ static RtThread *sema_first_waiter(int id)
 {
     /* the EE kernel queues waiters FIFO (attr 0) */
     RtThread *best = NULL;
-    for (int i = 1; i < RT_MAX_THREADS; i++) {
+    for (int i = 1; i < rt.thread_top; i++) {
         RtThread *t = &rt.threads[i];
         if ((t->status == TS_WAIT || t->status == TS_WAITSUSPEND) &&
             t->wait_type == TW_SEMA && t->wait_id == id &&
@@ -336,7 +338,7 @@ void rt_kernel_syscall(EECtx *ctx, int32_t num)
             return;
         }
         RtThread *first = NULL;
-        for (int i = 1; i < RT_MAX_THREADS; i++) {
+        for (int i = 1; i < rt.thread_top; i++) {
             RtThread *x = &rt.threads[i];
             if (x->status == TS_READY && x->prio == prio &&
                 (!first || (int64_t)x->seq < (int64_t)first->seq))

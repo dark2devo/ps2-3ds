@@ -55,7 +55,7 @@ static void ctx_init(EECtx *c)
 static RtThread *pick(void)
 {
     RtThread *best = NULL;
-    for (int i = 1; i < RT_MAX_THREADS; i++) {
+    for (int i = 1; i < rt.thread_top; i++) {
         RtThread *t = &rt.threads[i];
         if (t->status != TS_READY && t->status != TS_RUN)
             continue;
@@ -147,6 +147,8 @@ void rt_thread_init_main(void)
 {
     RtThread *t = &rt.threads[1];
     memset(t, 0, sizeof *t);
+    if (rt.thread_top < 2)
+        rt.thread_top = 2;
     ctx_init(&t->ctx);
     t->status = TS_READY;
     t->prio = t->init_prio = 0;
@@ -378,7 +380,7 @@ static void backtrace(const EECtx *c, uint32_t top)
 
 static void dump_threads(void)
 {
-    for (int i = 1; i < RT_MAX_THREADS; i++) {
+    for (int i = 1; i < rt.thread_top; i++) {
         RtThread *t = &rt.threads[i];
         if (t->status == TS_FREE)
             continue;
