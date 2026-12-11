@@ -15,7 +15,7 @@ serial mode. Code: `ps2rt/gsvu.c` (the queues and the waits),
 
 | host | serial (default) | threaded |
 |---|---|---|
-| 3DS | `threads=1` or nothing in `sdmc:/ygocmc_config.txt` | `threads=2` (GPU GS only; `gs=sw` stays serial); with it `gsthread=0` (GS stage on the main thread) or `gsthread=1` (default, its own thread), `gscore=2` (default) or `gscore=1` |
+| 3DS | `threads=1` or nothing in `sdmc:/ygocmc_config.txt` | `threads=2` (GPU GS only; `gs=sw` stays serial); with it `gsthread=0` (GS stage on the main thread) or `gsthread=1` (default, its own thread), `gscore=1` (default) or `gscore=2` |
 | PC runner | `--threads 1` or nothing | `--threads 2`, with `--gs-thread 0` or `1` (default) |
 
 `Ps2rtConfig.gs_thread` carries the platform's thread start/join and
@@ -46,11 +46,15 @@ whole GS stage -- citro3d included -- moves instead:
   the VU thread (q1's tail), and a full wait also for q2 to be empty
   (the GS thread signals `ev_done` when it empties q2 while the EE
   waits). Spin 256 times, then block, as before.
-* **Where**: 3DS `gscore=2` (default) on core 2 at a priority one below
-  the VU thread's, so VU1 -- which the EE waits for at every GS
-  interrupt check -- takes the core whenever it has work and the GS
-  stage gets the rest; `gscore=1` on core 1, the system core, with
-  `APT_SetAppCpuTimeLimit(80)`. Either falls back to the other core.
+* **Where**: 3DS `gscore=1` (default since 2026-12-11) on core 1, the
+  system core, with `APT_SetAppCpuTimeLimit(80)`; `gscore=2` on core 2
+  at a priority one below the VU thread's, so VU1 -- which the EE waits
+  for at every GS interrupt check -- takes the core whenever it has work
+  and the GS stage gets the rest. Either falls back to the other core.
+  On a New 3DS (run 11) the two were about as fast; in Azahar `gscore=2`
+  starves VU1 (it waits for room in q2 while the GS thread gets only
+  core 2's leftovers) and Select Area runs at half speed (`perf.md`,
+  "Azahar: the GS thread off core 2").
 * **APT**: citro3d now runs on the GS thread, and the application must
   not touch the GPU while it is suspended. An APT hook (registered after
   `C3D_Init`, so it runs before citro3d's) does a full sync on suspend,

@@ -34,11 +34,12 @@
  * not available), fed by ps2rt's queue (ps2rt/gsvu.c, docs/ygo/threads.md);
  * what they send the GS -- the GIF, the GS front end, every citro3d call
  * and the present -- goes through a second queue to the GS stage, a third
- * thread ("gscore=2", the default: core 2 below the VU thread's priority;
- * "gscore=1": core 1, the system core, at up to 80 % of its time,
- * "core1limit=N" for another share, up to 89). "vucore=1" puts the VU
- * thread on core 1 instead (89 % of it asked for, 80 % if refused) and
- * leaves core 2 to the GS thread.
+ * thread ("gscore=1", the default: core 1, the system core, at up to 80 %
+ * of its time, "core1limit=N" for another share, up to 89; "gscore=2":
+ * core 2 below the VU thread's priority, which in Azahar halves the 3D
+ * screens' speed). "vucore=1" puts the VU thread on core 1 instead (89 %
+ * of it asked for, 80 % if refused) and, unless "gscore" says otherwise,
+ * the GS thread alone on core 2.
  * "gsthread=0" runs the GS stage on the main thread while the EE waits,
  * as before. "threads=1" (or the software GS) keeps everything on the
  * main thread, in order.
@@ -205,12 +206,13 @@ static void ev_wait(void *e)
 }
 
 /* the GS stage's thread ("gsthread=1", the default with threads=2): on
- * core s_gss_want (2: below the VU thread's priority, so VU1 -- which the
- * EE waits for -- keeps the core whenever it has work; alone there with
- * vucore=1; 1: the system core, core1_limit()), the other one if
- * refused */
+ * core s_gss_want (1, the default: the system core, core1_limit(); 2:
+ * below the VU thread's priority, so VU1 -- which the EE waits for --
+ * keeps the core whenever it has work; alone there with vucore=1), the
+ * other one if refused. 0 until the config is read: then the core the VU
+ * thread does not ask for first */
 static Thread s_gss_th;
-static int s_gss_core = -1, s_gss_want = 2;
+static int s_gss_core = -1, s_gss_want;
 static void (*s_gss_fn)(void *arg);
 static void *s_gss_arg;
 
@@ -276,6 +278,8 @@ static void apt_hook(APT_HookType hook, void *param)
 typedef struct Snap {
     uint64_t tick, vu, gs, gs_in_vu, readback, present, snd, gpu_wait, draws;
     uint64_t wait, idle, ee_idle, gss_idle;
+    uint64_t wait_site[4];          /* rt.prof_wait by where (RT_WAIT_*) */
+    uint32_t wait_n[4];
     uint32_t vsync, steps, flips;
     unsigned presents;
     GSPicaStats pica;
@@ -549,6 +553,10 @@ static void snap(Snap *s)
     s->present = s_t_present;
     s->snd = rt.prof_snd + s_t_sink;
     s->wait = rt.prof_wait;
+    for (int k = 0; k < 4; k++) {
+        s->wait_site[k] = rt.prof_wait_site[k];
+        s->wait_n[k] = rt.wait_site_n[k];
+    }
     s->idle = rt.prof_gs_idle;
     s->ee_idle = rt.prof_ee_idle;
     s->gss_idle = rt.prof_gss_idle;
@@ -786,6 +794,21 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                    (busy - vu) * 100 / wall, (wall - busy) * 100 / wall,
                    s_gss_core, gs * 100 / wall, pr * 100 / wall,
                    (gbusy - gs - pr) * 100 / wall, (wall - gbusy) * 100 / wall);
+            {
+                /* the main thread's waits by where (the rest: room in
+                 * the queue), % of wall time and how many */
+                static const char *const wn[4] = { "kick end", "CSR/SIGLBLID read",
+                                                   "VU1 memory", "everything" };
+                double ws = 0;
+                printf("  ee waits %s:", what);
+                for (int k = 0; k < 4; k++) {
+                    double d = (double)(b->wait_site[k] - a->wait_site[k]);
+                    ws += d;
+                    printf(" %s %.1f%% (%u)", wn[k], d * 100 / wall,
+                           (unsigned)(b->wait_n[k] - a->wait_n[k]));
+                }
+                printf(" queue room %.1f%%\n", (wait - ws) * 100 / wall);
+            }
             printf("  gpu %s: %u draw calls\n", what,
                    (unsigned)(b->draws - a->draws));
             report_gpu(a, b, what, wall);
@@ -1145,6 +1168,9 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         texmax = res_full ? 0 : 256;
     else if (texmax > 0 && texmax < 8)
         texmax = 8;
+    /* the GS thread: core 1 unless VU1 asks for it first */
+    if (!s_gss_want)
+        s_gss_want = s_vu_want == 1 ? 2 : 1;
     /* core 1's share: 89 % asked for when VU1 runs there, else 80 % (as
      * before) unless "core1limit=N" says otherwise */
     if (s_core1_want <= 0)

@@ -151,10 +151,10 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
 * **Second core** (`threads.md`): `threads=2` in the config file runs
   VIF1 and VU1 on a thread on core 2 (core 1 if core 2 is refused); the
   GIF, the GS front end, citro3d and the present -- the GS stage -- run on
-  a third thread (`gsthread=1`, the default): `gscore=2` (default) puts
-  it on core 2 below the VU thread's priority, `gscore=1` on core 1 (the
-  system core). `vucore=1` puts the VU thread on core 1 instead and the
-  GS thread alone on core 2 (each falls back to the other core if its
+  a third thread (`gsthread=1`, the default): `gscore=1` (default since
+  2026-12-11) puts it on core 1 (the system core), `gscore=2` on core 2
+  below the VU thread's priority. `vucore=1` puts the VU thread on core 1
+  instead and the GS thread (unless `gscore` is given) alone on core 2 (each falls back to the other core if its
   own is refused). Core 1 is the system core: whenever a thread goes
   there the app first asks for `core1limit` % of it
   (`APT_SetAppCpuTimeLimit`; default 89 with `vucore=1`, else 80;

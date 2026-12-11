@@ -184,10 +184,18 @@ typedef struct Rt {
      * prof_gs_idle the VU thread's time waiting (for work or for room),
      * prof_ee_idle the part of prof_wait the EE thread slept (the rest it
      * ran the GS stage), gs_syncs the waits for everything queued */
+#define RT_WAIT_KICK  0   /* the end of a kick that may raise SIGNAL/FINISH */
+#define RT_WAIT_CSR   1   /* the EE reads CSR or SIGLBLID */
+#define RT_WAIT_VUMEM 2   /* the EE touches VU1's memories */
+#define RT_WAIT_FULL  3   /* everything queued, the GS stage too */
     const struct Ps2rtThreadOps *gs_thread;
     uint64_t prof_wait;
     uint64_t prof_gs_idle, prof_ee_idle;
     uint32_t gs_syncs;
+    /* prof_wait by where the EE waited (RT_WAIT_*; the rest of prof_wait
+     * is waiting for room in the queue), and the number of waits */
+    uint64_t prof_wait_site[4];
+    uint32_t wait_site_n[4];
     /* the GS stage on a thread of its own (gs_stage_thread): 1, and that
      * thread's time waiting for work; prof_gs is then its GS work */
     int      gs_stage_thread;

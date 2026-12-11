@@ -895,10 +895,13 @@ static void gs_stage_main(void *arg)
 /* the EE waits until the VU thread has consumed everything queued (full:
  * and the GS stage has run all of it), then takes the SIGNAL/FINISH
  * interrupts the register shadow recorded */
-static void side_sync(int full)
+static void side_sync(int full, int site)
 {
+    uint64_t w0 = rt.prof_wait;
     rt.gs_syncs++;
     ee_wait(q1.head, full);
+    rt.prof_wait_site[site] += rt.prof_wait - w0;
+    rt.wait_site_n[site]++;
     uint32_t bits = __atomic_exchange_n(&pend_irq, 0, __ATOMIC_SEQ_CST);
     if (bits) {
         rt_trace(RT_T_GS, "GS irq %x\n", bits);
@@ -916,14 +919,14 @@ static void side_sync(int full)
 void rt_gsvu_sync(void)
 {
     if (threaded)
-        side_sync(1);
+        side_sync(1, RT_WAIT_FULL);
 }
 
 /* VU1's memories: the VU thread done is enough */
 void rt_gsvu_vu_sync(void)
 {
     if (threaded)
-        side_sync(0);
+        side_sync(0, RT_WAIT_VUMEM);
 }
 
 void ps2rt_gs_sync(void)
@@ -973,7 +976,7 @@ static void irq_check(void)
     if ((sh_priv[GS_IMR >> 4] & 0x300u) == 0x300u)
         return;
     if (sig || vu)
-        side_sync(0);
+        side_sync(0, RT_WAIT_KICK);
 }
 
 /* VIF1/GIF data queued since the last rt_gsvu_irq_check */
@@ -1039,7 +1042,7 @@ uint64_t rt_gs_priv_read(uint32_t off)
     switch (off) {
     case GS_CSR: case GS_SIGLBLID:
         /* the shadow, once the VU thread has caught up */
-        side_sync(0);
+        side_sync(0, RT_WAIT_CSR);
         return off == GS_CSR ? vs_csr : vs_siglblid;
     /* the registers gs_read_priv returns that only the EE writes */
     case GS_PMODE: case GS_SMODE1: case GS_SMODE2: case GS_DISPFB1:

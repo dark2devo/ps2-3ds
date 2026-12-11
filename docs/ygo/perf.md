@@ -1465,6 +1465,40 @@ CLIP_SHARED in Area 1. Not implemented.
 time; and a look at the menus, the loading screens and Choose Attack
 Order.
 
+## Azahar: the GS thread off core 2
+
+Measured with `tools/ygo_azahar_bench.sh` (Azahar 2127.0.1, New 3DS, 100 %
+clock, threads=2, `prof=1`, the Free Battle input script to vsync 5100;
+emulated time, so the PC's speed does not enter). `prof=1` now also
+prints `ee waits last s:`, the main thread's wait time by where it
+waited (kick end, CSR/SIGLBLID read, VU1 memory, everything; the rest is
+room in the queue).
+
+With the default of 3feded2 (`gscore=2`) the main thread waited 75 % of
+Select Area, all of it at kick ends (~4 a vsync; CSR reads 0.1 %), while
+VU1 was busy only ~40 %: it waited for room in q2, which the GS thread
+(core 2, one priority below it) drained with core 2's leftovers. Core 2
+was the limit; core 0 idled. vsync/s:
+
+| config | menus | Select Area | Area 1 |
+|---|---|---|---|
+| `gscore=2` (3feded2's default) | 54.6 | 4.33 | 6.74 |
+| `gsthread=0` (GS stage on the main thread) | 57.9 | 7.35 | 7.69 |
+| `gscore=1` | **63.2** | **8.32** | **9.62** |
+| `vucore=1` | 62.3 | 8.21 | 9.54 |
+
+On the New 3DS (run 11) `gscore=1` and `gscore=2` were about as fast, so
+`gscore=1` is now the default (with `vucore=1` and no `gscore` the GS
+thread goes to core 2). With it, Select Area in Azahar: main thread EE
+45 %, waiting 53 % (kick ends); VU thread VU1 62 %, idle 26 %; GS thread
+(core 1) 72-90 % busy (vertex 25, gif 17, tex 6-30, upload 6 %). The GS
+thread is close to the limit, so overlapping the EE with VU1 at the kick
+ends would now gain ~10 % at most before the GS thread caps it.
+
+Not kept: a cache in front of `ee_lookup_func`'s binary search (as Dead
+Cells' indirect-call cache): Select Area 4.33 -> 4.31, Area 1 6.74 ->
+6.72, EE time 32.4 -> 31.7 %.
+
 ## Where I am
 
 **Latest:** run 11 on hardware ("Run 11: mipmaps for 3D only, the log
