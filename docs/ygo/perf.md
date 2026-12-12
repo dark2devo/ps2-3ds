@@ -1957,3 +1957,16 @@ vertex, ~32 MB a second in Area 1) on the VU thread, which goes from 0 %
 to ~9 % idle; Area 1 42.27 -> 42.35 (the main thread is the limit). The
 4300 screenshot now comes out in one of two forms from run to run (2
 levels at most, 24 pixels: the sound thread's timing).
+
+Float results no longer clamped (EE_FPU_CLAMP default 0; not exact, by
+choice): each FPU and VU0 macro result was checked for an infinity or NaN
+(the EE has none), a VFP-to-core transfer per result. No result
+overflowed in the bench run (PC frames identical with the check off).
+Area 1 42.35 -> 42.73 vsync/s, menus 128 -> 132.6; screenshots
+identical. -DEE_FPU_CLAMP=1 brings the check back.
+
+**Tried, not kept: the EE's VU1 shadow as a lazy log.** The profile put
+the UNPACK scan at 5.4 % of the main thread, most of it keeping the
+shadow; logging each UNPACK and looking the kicked packet up only when
+foreseen (~135 a second) gained nothing (42.35 -> 42.12, noise): the
+profile overstates native C here, as before.

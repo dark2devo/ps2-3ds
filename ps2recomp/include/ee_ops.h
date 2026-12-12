@@ -7,7 +7,9 @@
  *
  * Floats: the EE FPU and VU have no infinities, NaNs or denormals and round
  * toward zero. The helpers here compute in host IEEE single precision and
- * then, with EE_FPU_CLAMP (default 1), replace an infinity or NaN result by
+ * then, with EE_FPU_CLAMP (default 0: not exact, by choice -- the check
+ * costs a VFP-to-core transfer per result, and no result overflowed in the
+ * Free Battle bench run), replace an infinity or NaN result by
  * +/-FLT_MAX with its sign; division (div.s, vdiv, rsqrt) by zero or by a
  * denormal gives +/-FLT_MAX by the XOR of the signs; square roots take the
  * root of the magnitude. Rounding is the host's mode: a runtime that wants
@@ -34,7 +36,7 @@
 #endif
 
 #ifndef EE_FPU_CLAMP
-#define EE_FPU_CLAMP 1
+#define EE_FPU_CLAMP 0
 #endif
 
 /* Hook at every backward branch (a loop's back edge): a runtime that needs
