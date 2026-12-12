@@ -258,8 +258,43 @@ static void th_join_gs(void)
     s_gss_th = NULL;
 }
 
+/* the sound mixer's thread ("sndthread=0" turns it off): on the VU
+ * thread's core above its priority, so a field's mixing (~5 % of a core)
+ * is never late behind VU1 work; that core has had ~10 % idle since the
+ * texture data went by reference */
+static int s_snd_thread = 1;
+static Thread s_snd_th;
+static void (*s_snd_fn)(void *arg);
+
+static void snd_entry(void *unused)
+{
+    (void)unused;
+    set_fpscr();
+    s_snd_fn(NULL);
+}
+
+static int th_start_snd(void (*fn)(void *arg), void *arg)
+{
+    s32 prio = 0x30;
+    (void)arg;
+    if (!s_snd_thread || s_gs_core < 0)
+        return -1;
+    s_snd_fn = fn;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    s_snd_th = threadCreate(snd_entry, NULL, 64 * 1024, prio - 1, s_gs_core,
+                            true);
+    if (!s_snd_th) {
+        printf("sound thread: core %d refused\n", s_gs_core);
+        return -1;
+    }
+    printf("sound thread: core %d, priority 0x%x\n", s_gs_core,
+           (unsigned)(prio - 1));
+    return 0;
+}
+
 static const Ps2rtThreadOps s_threads = {
-    th_start, th_join, ev_new, ev_signal, ev_wait, th_start_gs, th_join_gs
+    th_start, th_join, ev_new, ev_signal, ev_wait, th_start_gs, th_join_gs,
+    th_start_snd
 };
 
 /* With the GS stage on its own thread, citro3d is used from that thread:
@@ -1148,7 +1183,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "vunative_from=V" switches them on at vsync V; "vuhle=0" runs the
      * VU1 render chains the GPU can draw itself (ps2recomp/vu/vu_hle.c,
      * with the GPU GS only) on VU1 as before; with threads=2,
-     * "gsthread=0|1", "gscore=1|2" (the GS thread's core), "vucore=1|2"
+     * "gsthread=0|1", "sndthread=0|1", "gscore=1|2" (the GS thread's core), "vucore=1|2"
      * (the VU thread's core) and "core1limit=N" (the share of core 1 asked
      * for, 5-89; default 89 with vucore=1, else 80); "texpack=0": no
      * prepared textures (gs/gs_texpack.c; else TEXPACK_FILE if there),
@@ -1167,6 +1202,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_threads = atoi(line + 8) == 2 ? 2 : 1;
             else if (!strncmp(line, "gsthread=", 9))
                 want_gss = atoi(line + 9) != 0;
+            else if (!strncmp(line, "sndthread=", 10))
+                s_snd_thread = atoi(line + 10) != 0;
             else if (!strncmp(line, "gscore=", 7))
                 s_gss_want = atoi(line + 7) == 1 ? 1 : 2;
             else if (!strncmp(line, "vucore=", 7))

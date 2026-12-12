@@ -1925,3 +1925,12 @@ shows a field early; a change under 256 bytes between samples keeps the
 old hash. Area 1 37.06 -> 40.43 vsync/s; PC frames and screenshots
 identical (one of three runs of the reference step alone showed a 7x3
 patch off by < 24 levels at 5000, likely such an early field).
+
+Sound on a thread of its own (ps2rt/sound.c, Ps2rtThreadOps.start_snd;
+the 3DS only, "sndthread=0" turns it off; the PC stays in step and
+deterministic). Not exact by choice: the vblank sets how far to mix and
+wakes the thread (core 2, above the VU thread's priority), which mixes in
+256-frame blocks under a lock the sound RPCs take; a request takes effect
+at the next block instead of at its EE cycle. Area 1 40.43 -> 41.29
+vsync/s, menus 128.5 -> 133.6; the Select Area screenshot is off by at
+most 2 levels in 24 pixels, the others identical.

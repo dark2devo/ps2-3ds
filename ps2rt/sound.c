@@ -16,6 +16,13 @@
  * RPC and at every vblank, and the vblank hands the field's frames to the
  * platform sink (sound_out.h). Deterministic.
  *
+ * Or, with a sound thread (Ps2rtThreadOps.start_snd; the 3DS), not
+ * exact by choice: each vblank sets how far to render and wakes the
+ * thread, which mixes in blocks under a lock that the RPCs take to change
+ * the SPU2's state. A request then takes effect at the next block's start
+ * instead of at its EE cycle (within a field), and the mixing (~5 % of a
+ * core in Area 1) leaves the EE's thread.
+ *
  * WinkySoundDriver reply (64 bytes): word 0 the command's result, word 1
  * the IOP address of "WinkySoundDriver", word 2 the version 0x400, word 3
  * 0, bytes 16..63 the first 48 bytes of the request.
@@ -24,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "ps2rt.h"
 #include "spu2.h"
 #include "sound_out.h"
 
@@ -75,10 +83,59 @@ static void flush_out(void)
     outn = 0;
 }
 
+/* the sound thread: target (frames) set by the vblank; lock held by the
+ * mixer for a block and by an RPC for its changes */
+static void *snd_ev;
+static int snd_async;
+static uint64_t snd_target;
+static int snd_lock_word;
+#define SND_BLOCK 256u
+
+static void snd_lock(void)
+{
+    if (!snd_async)
+        return;
+    while (__atomic_exchange_n(&snd_lock_word, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&snd_lock_word, __ATOMIC_RELAXED))
+            ;
+}
+
+static void snd_unlock(void)
+{
+    if (snd_async)
+        __atomic_store_n(&snd_lock_word, 0, __ATOMIC_RELEASE);
+}
+
+static void snd_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        rt.gs_thread->event_wait(snd_ev);
+        uint64_t target = __atomic_load_n(&snd_target, __ATOMIC_ACQUIRE);
+        while (mixed < target) {
+            uint64_t n = target - mixed;
+            if (n > SND_BLOCK)
+                n = SND_BLOCK;
+            if (n > OUT_CAP - outn)
+                n = OUT_CAP - outn;
+            snd_lock();
+            EE_PROF_TAG_BEGIN(EE_TAG_SOUND);
+            spu2_mix(spu, outbuf + 2 * outn, (uint32_t)n);
+            EE_PROF_TAG_END();
+            snd_unlock();
+            outn += (uint32_t)n;
+            mixed += n;
+            if (outn == OUT_CAP)
+                flush_out();
+        }
+        flush_out();
+    }
+}
+
 /* render the SPU2 up to the current virtual time */
 static void advance(void)
 {
-    if (!spu)
+    if (!spu || snd_async)
         return;
     uint64_t target = rt_cycles * (uint64_t)SPU2_RATE / RT_EE_HZ;
     while (mixed < target) {
@@ -100,6 +157,15 @@ static void advance(void)
 
 void rt_sound_vblank(void)
 {
+    if (snd_async) {
+        if (spu) {
+            __atomic_store_n(&snd_target,
+                             rt_cycles * (uint64_t)SPU2_RATE / RT_EE_HZ,
+                             __ATOMIC_RELEASE);
+            rt.gs_thread->event_signal(snd_ev);
+        }
+        return;
+    }
     advance();
     flush_out();
 }
@@ -112,6 +178,7 @@ void rt_sound_init(void)
         rt_log("sound: out of memory\n");
         return;
     }
+    snd_lock();
     spu2_reset(spu);
     memset(ports, 0, sizeof ports);
     memset(streams, 0, sizeof streams);
@@ -119,10 +186,21 @@ void rt_sound_init(void)
         ports[i].vol = 127;
     mixed = rt_cycles * (uint64_t)SPU2_RATE / RT_EE_HZ;
     outn = 0;
+    snd_target = mixed;
+    snd_unlock();
+    if (!snd_ev && rt.gs_thread && rt.gs_thread->start_snd) {
+        snd_ev = rt.gs_thread->event_new();
+        if (snd_ev && rt.gs_thread->start_snd(snd_thread, NULL) == 0) {
+            snd_async = 1;
+            rt_log("sound: mixed on a thread of its own\n");
+        }
+    }
 }
 
 void rt_sound_close(void)
 {
+    if (snd_async)
+        return;                     /* the thread hands out what it mixed */
     advance();
     flush_out();
 }
@@ -596,12 +674,24 @@ static uint32_t sdremote(uint32_t cmd, const uint8_t *send, uint32_t ssize)
     return 0;
 }
 
+static int sound_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
+                     uint8_t *recv, uint32_t rsize);
+
 int rt_sound_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
                  uint8_t *recv, uint32_t rsize)
 {
     if (!spu)
         rt_sound_init();
     advance();
+    snd_lock();
+    int r = sound_rpc(sid, fno, send, ssize, recv, rsize);
+    snd_unlock();
+    return r;
+}
+
+static int sound_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
+                     uint8_t *recv, uint32_t rsize)
+{
     if (sid == 0x80000701) {
         uint32_t r = sdremote(fno, send, ssize);
         rt_trace(RT_T_RPC, "  sdremote %x %08x %08x -> %x\n", fno,

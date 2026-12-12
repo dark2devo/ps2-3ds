@@ -23,6 +23,10 @@ typedef struct Ps2rtThreadOps {
      * on the calling thread inside its waits */
     int   (*start_gs)(void (*fn)(void *arg), void *arg);
     void  (*join_gs)(void);
+    /* optional: a host thread for the sound mixer (sound.c), never
+     * joined; NULL: the SPU2 is mixed on the EE's thread, in step with
+     * the EE's time (deterministic) */
+    int   (*start_snd)(void (*fn)(void *arg), void *arg);
 } Ps2rtThreadOps;
 
 typedef struct Ps2rtConfig {

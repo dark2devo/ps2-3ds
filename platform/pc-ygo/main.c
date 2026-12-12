@@ -205,7 +205,8 @@ static void ev_wait(void *p)
 }
 
 static const Ps2rtThreadOps pc_threads = {
-    th_start, th_join, ev_new, ev_signal, ev_wait, th_start_gs, th_join_gs
+    th_start, th_join, ev_new, ev_signal, ev_wait, th_start_gs, th_join_gs,
+    NULL                    /* sound: mixed in step with the EE (exact) */
 };
 
 /* ---- --profile ----------------------------------------------------------- */
