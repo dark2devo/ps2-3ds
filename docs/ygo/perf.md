@@ -1990,3 +1990,15 @@ parse (its command words checked, keyed by length and first words; 93 %
 of chunks taken from it, PC frames identical) left Area 1 where it was
 (42.73 -> 42.54) and VIF1's share of the main thread 25.3 -> 24.6 %:
 the parse is not where VIF1's time goes.
+
+00212ec0 (bounding box against the view volume, ~2.3 % of the main
+thread by the profile) in C (hle_vu0.c): exact, every register and VU0
+register the original leaves (PS2RT_HLE_CHECK=212ec0 runs both and
+compares the whole context: 0 differences over the Free Battle run; PC
+frames identical). Only 1191 ARM instructions against the generated
+code's 1492, so ~0.5 % of the main thread: Area 1 42.81 -> 42.44, inside
+the bench's noise (~0.4). The generated code of such functions is
+already within ~20 % of hand-written C; translating the render subtree
+function by function (each 1-3 % of the main thread) cannot reach the
+~40 % the main thread would need for 30 fps. sceVu0MulMatrix's range
+check is skipped without the float clamps (the same floats either way).
