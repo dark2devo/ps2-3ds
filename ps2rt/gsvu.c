@@ -246,7 +246,7 @@ void vu_xgkick(VUState *vu, uint16_t addr)
 #define Q2_BATCH (8u << 10)         /* q2 data published at least this often */
 
 enum { R_PAD, R_UNP, R_MPGMAP, R_MPGCOPY, R_GIF, R_PRIV, R_VSYNC, R_VU1,
-       R_CALL, R_QUIT, R_KICK, R_HLE, R_UNPQ, R_VIFRAW, R_TKHINT };
+       R_CALL, R_QUIT, R_KICK, R_HLE, R_UNPQ, R_VIFRAW, R_TKHINT, R_GIFREF };
 
 typedef struct QHdr {
     uint32_t type, size;            /* size: the whole record */
@@ -399,6 +399,9 @@ static int q2_run(void)
                       (unsigned)n, (unsigned)h->b);
         break;
     }
+    case R_GIFREF:
+        memcpy(&d, d, sizeof d);
+        /* fall through */
     case R_GIF:
         if (tkh_n) {
             for (uint32_t i = 0; i < tkh_n; i++)
@@ -963,7 +966,49 @@ static int gif_data_sig(int path, const uint8_t *p, uint32_t nqw)
 #define TKH_MIN 16u                 /* qwords: 256 bytes, as tk_begin */
 static uint32_t tkh_turn;           /* two runs of three: the rest the GS
                                      * stage hashes itself (thread balance) */
-static void gif_data_apply(int path, const uint8_t *p, uint32_t nqw)
+/*
+ * Hashes of texture data sent by reference, by EE address (not exact, by
+ * choice): a run at the same address and of the same length whose sample
+ * (16 bytes of every 256) is unchanged takes the hash it had. Replacing a
+ * texture changes the sample; a change of under 256 bytes between samples
+ * would keep the old one in the pack's eyes (seen in no run so far).
+ */
+#define GIF_REF_MIN 256u            /* qwords: 4 KB (texture data by reference,
+                                     * below at rt_gif) */
+#define TKC_N 4096u
+static struct { uint32_t a, n, s[2], h[2]; } tkc[TKC_N];
+
+static void gif_run_hash(const uint8_t *p, uint32_t nqw, uint32_t src,
+                         uint32_t h[2])
+{
+    if (src == ~0u || nqw < GIF_REF_MIN) {
+        gs_trx_hash(p, nqw * 16u, h);
+        return;
+    }
+    uint32_t a = 0x811c9dc5u, b = 0x9e3779b9u, v[4];
+    for (uint32_t i = 0; i < nqw; i += 16) {
+        memcpy(v, p + i * 16u, 16);
+        a = (a ^ v[0]) * 0x9e3779b1u + v[1];
+        b = (b ^ v[2]) * 0x85ebca77u + v[3];
+    }
+    uint32_t k = (src >> 4) & (TKC_N - 1u);
+    if (tkc[k].a == src && tkc[k].n == nqw && tkc[k].s[0] == a &&
+        tkc[k].s[1] == b) {
+        h[0] = tkc[k].h[0];
+        h[1] = tkc[k].h[1];
+        return;
+    }
+    gs_trx_hash(p, nqw * 16u, h);
+    tkc[k].a = src;
+    tkc[k].n = nqw;
+    tkc[k].s[0] = a;
+    tkc[k].s[1] = b;
+    tkc[k].h[0] = h[0];
+    tkc[k].h[1] = h[1];
+}
+
+static void gif_data_apply(int path, const uint8_t *p, uint32_t nqw,
+                           uint32_t src)
 {
     GifWalk *w = path == 2 ? &v2s : &v3s;
     uint32_t i = 0, run[GS_TRX_HINTS][4], nrun = 0;
@@ -972,10 +1017,11 @@ static void gif_data_apply(int path, const uint8_t *p, uint32_t nqw)
         int img = w->active && w->flg == 2;
         uint32_t c = gif_walk_step(w, p, ~0u, i, nqw - i, &sig, 1);
         if (img && c >= TKH_MIN && nrun < GS_TRX_HINTS &&
-            (tkh_turn++ % 3u) != 0) {
+            (src != ~0u || (tkh_turn++ % 3u) != 0)) {
             run[nrun][0] = i;
             run[nrun][1] = c;
-            gs_trx_hash(p + i * 16, c * 16u, &run[nrun][2]);
+            gif_run_hash(p + i * 16, c, src == ~0u ? ~0u : src + i * 16u,
+                         &run[nrun][2]);
             nrun++;
         }
         i += c;
@@ -1101,8 +1147,14 @@ static void gs_thread_main(void *arg)
             goto pass;
         }
         case R_GIF:
-            gif_data_apply((int)h->a, d, h->b);
+            gif_data_apply((int)h->a, d, h->b, ~0u);
             goto pass;
+        case R_GIFREF: {
+            const uint8_t *r;
+            memcpy(&r, d, sizeof r);
+            gif_data_apply((int)h->a, r, h->b, (uint32_t)(r - rt.ram));
+            goto pass;
+        }
         case R_VSYNC:
             vs_csr ^= GS_CSR_FIELD;
             vs_csr |= GS_CSR_VSINT;     /* its interrupt: the EE's side */
@@ -1281,17 +1333,41 @@ void rt_gsvu_irq_check(void)
 
 /* ---- the GS side's entry points (from the EE) ------------------------- */
 
+/*
+ * Texture data by reference (not exact, by choice): a DMA chunk of PATH3
+ * that is all IMAGE data, in EE RAM and at least GIF_REF_MIN qwords goes
+ * to the VU thread and the GS stage as a pointer to the EE's RAM, not a
+ * copy (~1.1 MB a field in Area 1, copied twice: ~6 % of the EE thread and
+ * as much of the VU thread). The data is the game's resident textures,
+ * which nothing writes while they are drawn; a write to them before the
+ * GS stage reads them (a level loading over textures still queued) would
+ * show the new bytes a field early. Packets (GIFtags, A+D) are copied.
+ * Decided before the walk: the tag it continues is IMAGE and covers it.
+ */
+static int gif_ref_ok(int path, const uint8_t *p, uint32_t nqw)
+{
+    const GifWalk *w = path == 2 ? &p2s : &p3s;
+    return path == 3 && nqw >= GIF_REF_MIN && w->active && w->flg == 2 &&
+           w->nloop >= nqw && p >= rt.ram && p + nqw * 16u <= rt.ram + EE_RAM_SIZE;
+}
+
 void rt_gif(int path, const uint8_t *p, uint32_t nqw)
 {
     if (!threaded) {
         gif_exec(path, p, nqw);
         return;
     }
+    int ref = gif_ref_ok(path, p, nqw);
     int g = gif_data_sig(path, p, nqw);
     if (g & 1)
         irq_due_sig = 1;
     if (g)
         ee_csr_ok = 0;
+    if (ref) {
+        q1_put(R_GIFREF, (uint32_t)path, nqw, &p, sizeof p);
+        irq_check_due = 1;
+        return;
+    }
     while (nqw) {
         uint32_t k = nqw < GIF_CHUNK / 16 ? nqw : GIF_CHUNK / 16;
         q1_put(R_GIF, (uint32_t)path, k, p, k * 16);

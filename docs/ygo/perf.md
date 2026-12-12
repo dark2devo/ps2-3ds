@@ -1912,3 +1912,16 @@ thread (which hashed every IMAGE run for the GS stage) became the limit,
 and hashing none there makes the GS thread the limit. The VU thread now
 hashes two runs of three and the GS stage the third. Area 1 34.84 (all on
 VU) / 35.56 (half) / 37.06 (two thirds) vsync/s; screenshots identical.
+
+Texture data by reference, its hashes cached by address (ps2rt/gsvu.c;
+not exact, by choice). Write tracking was measured first and dropped: a
+page mark on every EE store cost 3.5 % of the EE thread (Area 1 37.06 ->
+36.27), more than it could save. Instead a PATH3 DMA chunk that is all
+IMAGE data from EE RAM (>= 4 KB) goes on as a pointer, not copied twice
+(EE -> VU queue -> GS queue), and its hash is reused when the address,
+the length and a sample of the bytes (16 of every 256) are unchanged.
+What could go wrong: a texture rewritten before the GS stage reads it
+shows a field early; a change under 256 bytes between samples keeps the
+old hash. Area 1 37.06 -> 40.43 vsync/s; PC frames and screenshots
+identical (one of three runs of the reference step alone showed a 7x3
+patch off by < 24 levels at 5000, likely such an early field).
