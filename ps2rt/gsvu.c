@@ -961,6 +961,8 @@ static int gif_data_sig(int path, const uint8_t *p, uint32_t nqw)
  * helps only a transfer it holds exactly (gs_trx_hint checks).
  */
 #define TKH_MIN 16u                 /* qwords: 256 bytes, as tk_begin */
+static uint32_t tkh_turn;           /* two runs of three: the rest the GS
+                                     * stage hashes itself (thread balance) */
 static void gif_data_apply(int path, const uint8_t *p, uint32_t nqw)
 {
     GifWalk *w = path == 2 ? &v2s : &v3s;
@@ -969,7 +971,8 @@ static void gif_data_apply(int path, const uint8_t *p, uint32_t nqw)
     while (i < nqw) {
         int img = w->active && w->flg == 2;
         uint32_t c = gif_walk_step(w, p, ~0u, i, nqw - i, &sig, 1);
-        if (img && c >= TKH_MIN && nrun < GS_TRX_HINTS) {
+        if (img && c >= TKH_MIN && nrun < GS_TRX_HINTS &&
+            (tkh_turn++ % 3u) != 0) {
             run[nrun][0] = i;
             run[nrun][1] = c;
             gs_trx_hash(p + i * 16, c * 16u, &run[nrun][2]);

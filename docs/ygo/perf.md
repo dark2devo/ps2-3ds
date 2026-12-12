@@ -1906,3 +1906,9 @@ the return the C already does). 6 900 of 12 000 functions. The bench
 run's PC frames and the 3DS screenshots are still identical. Area 1
 31.51 -> 34.84 vsync/s, menus 115.5 -> 128.1; the VU thread is now the
 limit (0 % idle, the main thread waits for it 12 % of the time).
+
+Texture hashing split between the threads: with the EE faster the VU
+thread (which hashed every IMAGE run for the GS stage) became the limit,
+and hashing none there makes the GS thread the limit. The VU thread now
+hashes two runs of three and the GS stage the third. Area 1 34.84 (all on
+VU) / 35.56 (half) / 37.06 (two thirds) vsync/s; screenshots identical.
