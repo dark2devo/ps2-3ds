@@ -818,6 +818,35 @@ static void ee_sh_drop_run(uint32_t qa, uint32_t n)
     }
 }
 
+/* n qwords from p to qa on, one run (wrapping at 1024): copied in one go
+ * and marked valid a word of bits at a time (V4-32 UNPACKs with
+ * WL = CL: most of the vertex data) */
+static void ee_sh_put_run(uint32_t qa, const uint8_t *p, uint32_t n)
+{
+    if (n > 1024u) {
+        p += (n - 1024u) * 16u;
+        qa += n - 1024u;
+        n = 1024u;
+    }
+    while (n) {
+        qa &= 0x3ffu;
+        uint32_t k = 1024u - qa < n ? 1024u - qa : n;
+        qcpy(ee_sh + qa * 16u, p, k * 16u);
+        uint32_t q = qa, m = k;
+        while (m) {
+            uint32_t b = q & 31u, j = 32u - b;
+            if (j > m)
+                j = m;
+            ee_shv[q >> 5] |= j == 32u ? ~0u : ((1u << j) - 1u) << b;
+            q += j;
+            m -= j;
+        }
+        p += k * 16u;
+        qa += k;
+        n -= k;
+    }
+}
+
 /* the packet at top: 1 and the SIGNAL/FINISH interrupts it raises in
  * *fire (IMR as now), its SIGNAL/FINISH/LABEL writes in kw (up to 16, *nk),
  * or 0 if any of it is not known */
@@ -2473,7 +2502,9 @@ static uint32_t unp_scan(const Vif *v, uint32_t code, const uint8_t *s,
     uint32_t qa = imm & 0x3ff;
     if ((imm >> 15) & 1)
         qa += v->tops;
-    if ((cmd & 0x1f) == 0x0c) {
+    if ((cmd & 0x1f) == 0x0c && cl == wl) {
+        ee_sh_put_run(qa, s, n);
+    } else if ((cmd & 0x1f) == 0x0c) {
         /* V4-32 unmasked: the data is the vectors */
         uint32_t pos = 0;
         for (uint32_t j = 0; j < n; j++, s += 16) {

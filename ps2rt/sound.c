@@ -119,9 +119,8 @@ static void snd_thread(void *arg)
             if (n > OUT_CAP - outn)
                 n = OUT_CAP - outn;
             snd_lock();
-            EE_PROF_TAG_BEGIN(EE_TAG_SOUND);
+            /* no EE_PROF tag here: the tag is the main thread's */
             spu2_mix(spu, outbuf + 2 * outn, (uint32_t)n);
-            EE_PROF_TAG_END();
             snd_unlock();
             outn += (uint32_t)n;
             mixed += n;
