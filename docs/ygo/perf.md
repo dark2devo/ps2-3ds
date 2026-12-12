@@ -1866,3 +1866,18 @@ Checked on every mix of the bench run against the frame-by-frame loop
 (5 120 calls, 3.58 M frames: samples, voices, end flags and stream state
 equal). Sound 6.1 -> 3.5 % of the main thread; Area 1 29.91 -> 30.60
 vsync/s, menus 101.6 -> 111.6.
+
+The 3DS profile's shadow stack kept 64 entries and dropped the deeper
+ones: the scene graph's recursion goes past 64, and those samples were
+charged to whatever sat at depth 64 (0022ea60, the traversal's dispatch,
+showed 5.4 % self; it is 1.2 %). The stack is now 256 deep and a sample
+of a deeper chain keeps its 16 outermost and 47 innermost entries with a
+gap word between (tools/ygo_prof.py skips edges across it). The share of
+heavy native C (the MulMatrix HLE: 5.8 %) still reads high next to what
+removing it gains: measure by the bench.
+
+Register caching (regcache.py) now also caches s0..s7 across their SQ /
+LQ saves and restores (low half in the local, high half in ctx): 12 940
+sites. sceVu0MulMatrix's fast path works in vf1..vf8 and locals,
+unrolled, ~400 instructions from ~800. Area 1 30.60 -> 30.85 vsync/s for
+both.

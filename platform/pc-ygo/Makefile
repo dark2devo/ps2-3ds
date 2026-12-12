@@ -42,7 +42,8 @@ RT_SRC  := $(wildcard $(ROOT)/ps2rt/*.c) $(wildcard $(ROOT)/platform/pc-ygo/*.c)
            $(ROOT)/ps2recomp/vu/vu_runtime.c $(ROOT)/ps2recomp/vu/vu_native.c $(ROOT)/ps2recomp/vu/vu_hle.c \
            $(addprefix $(ROOT)/gs/,gs_mem.c gs_gif.c gs_draw.c gs_display.c gs_hw.c gs_texpack.c)
 RT_OBJ  := $(patsubst $(ROOT)/%.c,$(OUT)/%.o,$(RT_SRC))
-RT_HDR  := $(wildcard $(ROOT)/ps2rt/*.h $(ROOT)/gs/*.h $(ROOT)/ps2recomp/vu/*.h)
+RT_HDR  := $(wildcard $(ROOT)/ps2rt/*.h $(ROOT)/gs/*.h $(ROOT)/ps2recomp/vu/*.h \
+           $(ROOT)/ps2recomp/include/*.h)
 
 GEN_STAMP := $(GEN)/sources.txt
 GEN_SRC  = $(addprefix $(GEN)/,$(shell cat $(GEN_STAMP) 2>/dev/null))

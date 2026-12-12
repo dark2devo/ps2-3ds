@@ -12,6 +12,8 @@ import argparse
 import collections
 import struct
 
+GAP = 0xffffffff     # deep chains keep 16 outermost + 47 innermost entries
+
 TAGS = ["", "VIF1 parser", "sound", "wait", "GIF PATH3 DMA", "DMA kick",
         "VIF1 UNPACK quick", "VIF1 UNPACK", "VIF1 DIRECT", "VIF1 MSCAL",
         "VU thread wake", "VIF1 raw run put", "irq check"]
@@ -52,9 +54,9 @@ def main():
             self_["%08x" % chain[-1]] += 1
         else:
             self_["(no EE function)"] += 1
-        for f in set(chain):
+        for f in set(chain) - {GAP}:
             total["%08x" % f] += 1
-        for e in set(zip(chain, chain[1:])):
+        for e in set(zip(chain, chain[1:])) - {e for e in zip(chain, chain[1:]) if GAP in e}:
             edges["%08x -> %08x" % e] += 1
     print("%d samples" % n)
     print("by tag: " + ", ".join("%s %.1f%%" % (k or "EE code", v * 100 / n)

@@ -37,11 +37,19 @@ static void sampler(void *arg)
             break;
         ee_prof_stack *s = ee_prof_cur;
         uint32_t n = s->n, k = n < EE_PROF_DEPTH ? n : EE_PROF_DEPTH;
-        if (nw + 1 + k > PROF_WORDS)
+        /* a deep chain (the scene graph's recursion): its 16 outermost and
+         * 47 innermost entries, a gap word (~0) between */
+        uint32_t head = k > 64 ? 16 : k, tail = k > 64 ? 47 : 0;
+        if (nw + 2 + head + tail > PROF_WORDS)
             break;
-        buf[nw++] = ee_prof_tag << 16 | k;
-        for (uint32_t i = 0; i < k; i++)
+        buf[nw++] = ee_prof_tag << 16 | (head + (tail ? 1 + tail : 0));
+        for (uint32_t i = 0; i < head; i++)
             buf[nw++] = s->a[i];
+        if (tail) {
+            buf[nw++] = ~0u;
+            for (uint32_t i = k - tail; i < k; i++)
+                buf[nw++] = s->a[i];
+        }
         ns++;
     }
     FILE *f = fopen("sdmc:/ygocmc_prof.bin", "wb");

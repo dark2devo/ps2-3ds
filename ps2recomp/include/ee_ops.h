@@ -86,6 +86,34 @@ EE_INLINE void ee_wr128(EECtx *c, uint32_t a, const ee_u128 *v) {
     ee_mem_write128_slow(c, a, v);
 }
 
+/* SQ / LQ of a register whose low half the function keeps in a local
+ * (regcache.py): the same bytes as ee_wr128 / ee_rd128 */
+EE_INLINE void ee_wr128_lh(EECtx *c, uint32_t a, uint64_t lo, uint64_t hi) {
+    a &= ~15u;
+    if (EE_LIKELY(a < EE_RAM_SIZE)) {
+        memcpy(c->ram + a, &lo, 8);
+        memcpy(c->ram + a + 8, &hi, 8);
+        return;
+    }
+    ee_u128 v;
+    v.d[0] = lo;
+    v.d[1] = hi;
+    ee_mem_write128_slow(c, a, &v);
+}
+EE_INLINE uint64_t ee_rd128_lh(EECtx *c, uint32_t a, uint64_t *hi) {
+    a &= ~15u;
+    uint64_t lo;
+    if (EE_LIKELY(a < EE_RAM_SIZE)) {
+        memcpy(&lo, c->ram + a, 8);
+        memcpy(hi, c->ram + a + 8, 8);
+        return lo;
+    }
+    ee_u128 v;
+    ee_mem_read128_slow(c, a, &v);
+    *hi = v.d[1];
+    return v.d[0];
+}
+
 /* Unaligned pairs, little endian. lwl sign-extends; lwr sign-extends only a
  * whole word (shift 0) and otherwise keeps bits 63..32, as the R5900 does. */
 EE_INLINE uint64_t ee_lwl(EECtx *c, uint32_t a, uint64_t rt) {

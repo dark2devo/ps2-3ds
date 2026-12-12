@@ -64,7 +64,7 @@ RT_SRC  := $(wildcard $(ROOT)/ps2rt/*.c) $(wildcard $(ROOT)/platform/3ds-ygo/*.c
 RT_OBJ  := $(patsubst $(ROOT)/%.c,$(OUT)/%.o,$(RT_SRC)) \
            $(OUT)/platform/3ds-ygo/coro_arm.o $(OUT)/platform/3ds-ygo/gs_pica.shbin.o
 RT_HDR  := $(wildcard $(ROOT)/ps2rt/*.h $(ROOT)/gs/*.h $(ROOT)/ps2recomp/vu/*.h \
-           $(ROOT)/platform/3ds-ygo/*.h)
+           $(ROOT)/platform/3ds-ygo/*.h $(ROOT)/ps2recomp/include/*.h)
 
 GEN_STAMP := $(GEN)/sources.txt
 GEN_SRC  = $(addprefix $(GEN)/,$(shell cat $(GEN_STAMP) 2>/dev/null))

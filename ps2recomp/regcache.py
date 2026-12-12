@@ -9,7 +9,11 @@ a stack slot no store can touch).
 
 Which registers: those the function only touches as R(n).d/.sd/.w/.sw[0]
 (a 128-bit use, R(n) = .., &R(n), .w[1].., leaves n in ctx), and only
-where the uses outweigh the copies at calls (below).
+where the uses outweigh the copies at calls (below). An SQ / LQ of the
+whole register (the callee-saved saves and restores of every function's
+prologue and epilogue) does not count: it stores / loads the low half
+from / to the local and the high half from / to ctx (ee_wr128_lh /
+ee_rd128_lh), so s0..s7 can be cached too.
 
 Where ctx->r must be right:
   - at every call (f_X(ctx), ee_call_indirect, syscalls, break, EI/DI,
@@ -39,12 +43,17 @@ CAST = {".d[0]": "r%d", ".sd[0]": "((int64_t)r%d)",
 
 STMT = re.compile("\x01([^\x01\x02]*)\x02")
 WR128 = re.compile(r"^ee_wr128\(ctx, [^;]*, &R\((\d+)\)\);$")
+# SQ / LQ of a whole register (the callee-saved saves and restores): with
+# the register cached they move its low half from / to the local and the
+# high half from / to ctx (ee_wr128_lh / ee_rd128_lh), with no copies
+SQLQ = re.compile(r"ee_(wr|rd)128\(ctx, ([^;&]*?), &R\((\d+)\)\);")
 
 
 def wide(stmt):
     """The registers one instruction's C uses whole (not as R(n).x[0]):
-    {n: (read, written)}."""
+    {n: (read, written)}; SQ / LQ of a whole register are not counted."""
     out = {}
+    stmt = SQLQ.sub("", stmt)
     for m in ACC.finditer(stmt):
         if m.group(2):
             continue
@@ -83,6 +92,8 @@ def regcache(text, entry_marker="EE_FUNC_ENTRY("):
         n = int(m.group(1))
         uses[n] = uses.get(n, 0) + 1
     written = set(int(m.group(1)) for m in WRITE.finditer(text))
+    written |= set(int(m.group(3)) for m in SQLQ.finditer(text)
+                   if m.group(1) == "rd")
     ncalls = len(re.findall(CALL, text))
     nret = len(re.findall(r"\breturn;", text))
     cache = []
@@ -132,8 +143,19 @@ def regcache(text, entry_marker="EE_FUNC_ENTRY("):
         return hold_text(m.group(0))
     body = re.sub(r"R\(\d+\)\.d\[0\] = r\d+;|r\d+ = R\(\d+\)\.d\[0\];", hold, body)
 
+    def sqlq(m):
+        n = int(m.group(3))
+        if n not in cset:
+            return m.group(0)
+        a = ACC.sub(acc, m.group(2))
+        if m.group(1) == "wr":
+            return hold_text("ee_wr128_lh(ctx, %s, r%d, R(%d).d[1]);"
+                             % (a, n, n))
+        return hold_text("r%d = ee_rd128_lh(ctx, %s, &R(%d).d[1]);"
+                         % (n, a, n))
+
     def stmt(m):
-        st = m.group(1)
+        st = SQLQ.sub(sqlq, m.group(1))
         pre, post = "", ""
         for n, (r, w) in sorted(wide(st).items()):
             if n not in cset:

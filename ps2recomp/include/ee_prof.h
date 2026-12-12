@@ -19,7 +19,7 @@
 #define EE_PROF 0
 #endif
 
-#define EE_PROF_DEPTH 64
+#define EE_PROF_DEPTH 256
 
 enum { EE_TAG_NONE, EE_TAG_VIF1, EE_TAG_SOUND, EE_TAG_WAIT,
        EE_TAG_GSCALL,   /* GIF DMA (PATH3) into q1 */
