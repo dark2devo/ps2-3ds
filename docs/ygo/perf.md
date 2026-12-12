@@ -1894,3 +1894,15 @@ uses. Checked: the bench run's 1390 PC frames and the 3DS screenshots are
 identical; a function-range switch (PS2RECOMP_RC32_RANGE=lo:hi, hex)
 bisects a divergence to one function. Area 1 30.85 -> 31.51 vsync/s,
 menus 113.7 -> 115.5.
+
+Callee-saved registers in C locals (ps2recomp/framesave.py; off with
+PS2RECOMP_NO_FRAMESAVE=1). The first performance pass that leaves exact
+emulation, by choice: a function that saves s0..s7 / fp / ra to its frame
+in its prologue and loads them back from there keeps them in function
+locals instead; the frame's save slots are not written and ctx->r keeps
+the caller's values, so calls neither store nor reload them. It relies on
+the calling convention (callees keep s0..s7 and fp; ra matters only to
+the return the C already does). 6 900 of 12 000 functions. The bench
+run's PC frames and the 3DS screenshots are still identical. Area 1
+31.51 -> 34.84 vsync/s, menus 115.5 -> 128.1; the VU thread is now the
+limit (0 % idle, the main thread waits for it 12 % of the time).

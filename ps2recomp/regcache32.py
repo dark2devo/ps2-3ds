@@ -242,8 +242,9 @@ def _sext(n):
 
 
 class Pass(object):
-    def __init__(self, regs):
+    def __init__(self, regs, homed=frozenset()):
         self.regs = regs                    # the cached registers
+        self.homed = homed                  # in function locals (framesave)
         self.label_in = {}                  # label -> state map
         self.changed = False
         self.out = None                     # list of lines when emitting
@@ -348,7 +349,7 @@ class Pass(object):
         writes = self._writes(s)
         call = CALL.search(s)
         if call:
-            pre += self.flush(st)
+            pre += self.flush(st, self.regs - self.homed)
         else:
             pre += self.flush(st, wide | writes)
         code = self.reads(self._hide_lvalues(s), st)
@@ -359,7 +360,8 @@ class Pass(object):
                 st[n] = C_
         if call:
             for n in sorted(regs):
-                if n not in SAVED and n not in writes:
+                if n not in SAVED and n not in writes and \
+                        n not in self.homed:
                     post.append("r%d = R(%d).w[0];" % (n, n))
                     st[n] = C_
         return pre, code, post
@@ -427,7 +429,7 @@ class Pass(object):
                 "    { %s goto L_%s; }" % (" ".join(code), nd[1]))
             return None
         if k == "return":
-            code = self.flush(st)
+            code = self.flush(st, self.regs - self.homed)
             self.emit("    { %s return; }" % " ".join(code) if code
                       else "    return;")
             return None
@@ -522,7 +524,7 @@ def _simples(nd):
                 yield from _simples(x)
 
 
-def regcache32(text, entry_marker="EE_FUNC_ENTRY("):
+def regcache32(text, entry_marker="EE_FUNC_ENTRY(", homed=frozenset()):
     """text: one function's C as FuncEmitter.emit gives it (the \\x01 \\x02
     marks are ignored); None when the parser does not take it"""
     text = text.replace("\x01", "").replace("\x02", "")
@@ -542,7 +544,8 @@ def regcache32(text, entry_marker="EE_FUNC_ENTRY("):
     regs = set(int(m.group(1)) for m in ACC.finditer(body)) - {0}
     if not regs:
         return text
-    ps = Pass(regs)
+    homed = set(homed) & regs
+    ps = Pass(regs, homed)
     start = {n: C_ for n in regs}
     try:
         for _ in range(64):
@@ -558,4 +561,10 @@ def regcache32(text, entry_marker="EE_FUNC_ENTRY("):
         return None
     decl = "    uint32_t %s;\n" % ", ".join(
         "r%d = R(%d).w[0]" % (n, n) for n in sorted(regs))
-    return head + sep + entry + decl + "\n".join(ps.out) + "\n}\n"
+    out = decl + "\n".join(ps.out) + "\n}\n"
+    if homed:
+        out = re.sub(r"R\((\d+)\)", lambda m: "h_%s" % m.group(1)
+                     if int(m.group(1)) in homed else m.group(0), out)
+        out = "    ee_u128 %s;\n" % ", ".join(
+            "h_%d = ctx->r[%d]" % (n, n) for n in sorted(homed)) + out
+    return head + sep + entry + out

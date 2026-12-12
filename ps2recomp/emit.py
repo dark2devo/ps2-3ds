@@ -25,6 +25,7 @@ import os
 import codegen
 from regcache import regcache
 from regcache32 import regcache32
+from framesave import framesave
 
 
 class FuncEmitter(object):
@@ -173,6 +174,13 @@ class FuncEmitter(object):
         lo, hi = (int(x, 16) for x in os.environ.get(
             "PS2RECOMP_RC32_RANGE", "0:ffffffff").split(":"))
         if not os.environ.get("PS2RECOMP_NO_RC32") and lo <= f.addr < hi:
+            homed = set()
+            if not os.environ.get("PS2RECOMP_NO_FRAMESAVE"):
+                text2, homed = framesave(text)
+                if homed:
+                    r = regcache32(text2, homed=homed)
+                    if r is not None:
+                        return r
             r = regcache32(text)
             if r is not None:
                 return r
