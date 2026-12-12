@@ -234,12 +234,14 @@ static void cp4(uint32_t d[4], const uint32_t *m, uint32_t qw)
 }
 
 /* the batch at TOP into cap_buf; 0: declined */
+void *(*vu_hle_buf)(uint32_t max);
+
 static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
 {
     const uint32_t *m = vu->mem.w;
     const uint16_t vi3 = vu->vi[3];
-    VuHleBatch *b = (VuHleBatch *)(void *)cap_buf;
-    uint32_t *tags = (uint32_t *)(void *)(b + 1);
+    VuHleBatch *b;
+    uint32_t *tags;
     VuHleVtx *vt;
     uint16_t n = (uint16_t)m[QWI(vi3)], ns = (uint16_t)m[QWI(vi3) + 1];
     uint16_t pos0 = (uint16_t)m[QWI(vi3 + 1u)], nrm0 = (uint16_t)m[QWI(vi3 + 1u) + 1];
@@ -249,6 +251,10 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     int16_t sn = (int16_t)n;
     if (sn < 1 || sn > 1000 || ns < 1 || ns > VU_HLE_MAXS)
         return NULL;
+    b = vu_hle_buf ? (VuHleBatch *)vu_hle_buf((uint32_t)sizeof(VuHleBatch) + 16u * ns +
+                                              (uint32_t)sizeof(VuHleVtx) * (uint32_t)sn + 16u)
+                   : (VuHleBatch *)(void *)cap_buf;
+    tags = (uint32_t *)(void *)(b + 1);
     for (t = 0; t < ns; t++) {
         uint32_t nl = (uint16_t)m[QWI(pos0 - 16u + t)];
         if (nl < 1 || nl > 1000)

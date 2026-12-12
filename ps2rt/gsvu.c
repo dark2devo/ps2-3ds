@@ -198,13 +198,7 @@ static void hle_exec(const VuHleBatch *b)
 
 static void hle_queue(const VuHleBatch *b);
 
-static void hle_emit(const VuHleBatch *b)
-{
-    if (threaded)
-        hle_queue(b);
-    else
-        hle_exec(b);
-}
+static void hle_emit(const VuHleBatch *b);
 
 void vu_xgkick(VUState *vu, uint16_t addr)
 {
@@ -1104,6 +1098,34 @@ static void hle_queue(const VuHleBatch *b)
     h->a = h->b = 0;
     qcpy(p + 16, b, b->size);
     q2_commit(size);
+}
+
+/* a batch captured straight into q2 (hle_buf: the space reserved, not
+ * yet committed; a declined capture leaves it for the next) */
+static uint8_t *hle_slot;
+
+static void *hle_buf(uint32_t max)
+{
+    if (!threaded)
+        return NULL;
+    hle_slot = q2_reserve(16u + ((max + 15u) & ~15u));
+    return hle_slot + 16;
+}
+
+static void hle_emit(const VuHleBatch *b)
+{
+    if (threaded && hle_slot && (const uint8_t *)b == hle_slot + 16) {
+        QHdr *h = (QHdr *)(void *)hle_slot;
+        h->type = R_HLE;
+        h->size = 16u + b->size;
+        h->a = h->b = 0;
+        hle_slot = NULL;
+        q2_commit(h->size);
+    } else if (threaded) {
+        hle_queue(b);
+    } else {
+        hle_exec(b);
+    }
 }
 
 /* ---- the VU thread ---- */
@@ -2864,6 +2886,7 @@ void rt_gsvu_init(void)
     gs_init();
     gs_set_irq_callback(gs_irq, NULL);
     vu_hle_emit = hle_emit;
+    vu_hle_buf = hle_buf;
     if (rt.dump_dir) {
         char path[1024];
         snprintf(path, sizeof path, "%s/gs.gsdump", rt.dump_dir);

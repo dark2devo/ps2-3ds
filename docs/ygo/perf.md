@@ -1950,3 +1950,10 @@ The VU1 batches' vertices (52 bytes each, ~516 000 a second in Area 1)
 into the PICA arena with qcpy instead of memcpy: Area 1 41.36 -> 42.27
 vsync/s. All three threads are now saturated (main 99.7 %, VU 100 %, GS
 100 %); the GPU is busy ~14 % of the time.
+
+VU1 batches captured straight into the GS queue (vu_hle_buf): one copy
+less of each batch (its ~480 bytes of matrices and lights and 52 bytes a
+vertex, ~32 MB a second in Area 1) on the VU thread, which goes from 0 %
+to ~9 % idle; Area 1 42.27 -> 42.35 (the main thread is the limit). The
+4300 screenshot now comes out in one of two forms from run to run (2
+levels at most, 24 pixels: the sound thread's timing).

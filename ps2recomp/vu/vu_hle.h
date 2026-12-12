@@ -107,6 +107,10 @@ extern int vu_hle_clipcheck;
 extern VuHleStats vu_hle_stats;
 /* where a captured batch goes (mode 1); NULL: nowhere */
 extern void (*vu_hle_emit)(const VuHleBatch *b);
+/* optional: where to capture a batch of at most max bytes (16-byte
+ * aligned), so vu_hle_emit gets it in place instead of a copy (the VU
+ * thread's queue to the GS stage); NULL: a buffer of vu_hle.c's own */
+extern void *(*vu_hle_buf)(uint32_t max);
 
 /* vu_exec, entering a block at its start at library offset lib_off:
  * nonzero if the chain was taken over (vu->tpc is where to go on) */
