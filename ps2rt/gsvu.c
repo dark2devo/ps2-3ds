@@ -2675,7 +2675,9 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
             int raw = 0;
             uint32_t used = 0;
             if ((cmd & 0x60) == 0x60) {
+                EE_PROF_TAG_BEGIN(EE_TAG_SCAN);
                 used = unp_scan(v, code, p + i * 4, nw - i);
+                EE_PROF_TAG_END();
                 raw = used != ~0u ? 2 : 0;
             } else if (cmd <= 0x07 ? cmd != 0x02 && cmd != 0x03 :
                        cmd == 0x10 || cmd == 0x11 || cmd == 0x13 ||
@@ -2708,6 +2710,7 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
         }
         v->code = code;
         v->got = 0;
+        EE_PROF_TAG_BEGIN(EE_TAG_VSTATE);
         switch (cmd) {
         case 0x00: break;                                   /* NOP */
         case 0x01: v->cycle = imm; break;                   /* STCYCL */
@@ -2762,6 +2765,7 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
                           "VIF%d code %08x\n", unit, code);
             }
         }
+        EE_PROF_TAG_END();
     }
     if (sp0 != ~0u && sp_use)
         vifraw_put(&sp_st, p + sp0 * 4, (nw - sp0) * 4);

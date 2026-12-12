@@ -31,6 +31,8 @@ enum { EE_TAG_NONE, EE_TAG_VIF1, EE_TAG_SOUND, EE_TAG_WAIT,
        EE_TAG_WAKE,     /* waking the VU thread (an event signal) */
        EE_TAG_RAWPUT,   /* VIF1 parser: a raw run into q1 */
        EE_TAG_IRQCHK,   /* the GS side's interrupts checked (a DMA kick's end) */
+       EE_TAG_SCAN,     /* VIF1 parser: an UNPACK into a raw run (unp_scan) */
+       EE_TAG_VSTATE,   /* VIF1 parser: the other commands' state */
        EE_TAG_N };
 
 #if EE_PROF

@@ -16,7 +16,8 @@ GAP = 0xffffffff     # deep chains keep 16 outermost + 47 innermost entries
 
 TAGS = ["", "VIF1 parser", "sound", "wait", "GIF PATH3 DMA", "DMA kick",
         "VIF1 UNPACK quick", "VIF1 UNPACK", "VIF1 DIRECT", "VIF1 MSCAL",
-        "VU thread wake", "VIF1 raw run put", "irq check"]
+        "VU thread wake", "VIF1 raw run put", "irq check", "VIF1 UNPACK scan",
+        "VIF1 state"]
 
 
 def read(path):
