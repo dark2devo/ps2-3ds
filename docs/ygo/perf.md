@@ -1945,3 +1945,8 @@ primitives clipped), then a stall. Holding the VU thread to one field
 behind fixed it but serialized the threads (Area 1 26.7, every thread
 ~40 % idle); three fields behind brought the garbage back. The packets
 must be copied.
+
+The VU1 batches' vertices (52 bytes each, ~516 000 a second in Area 1)
+into the PICA arena with qcpy instead of memcpy: Area 1 41.36 -> 42.27
+vsync/s. All three threads are now saturated (main 99.7 %, VU 100 %, GS
+100 %); the GPU is busy ~14 % of the time.
