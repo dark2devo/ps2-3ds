@@ -1934,3 +1934,14 @@ wakes the thread (core 2, above the VU thread's priority), which mixes in
 at the next block instead of at its EE cycle. Area 1 40.43 -> 41.29
 vsync/s, menus 128.5 -> 133.6; the Select Area screenshot is off by at
 most 2 levels in 24 pixels, the others identical.
+
+**Tried, not kept: VIF1 raw runs by reference.** As the textures: a raw
+run from EE RAM queued as a pointer instead of copied (4.3 % of the EE
+thread in the last profile). On the PC no run changed while queued (1.64
+million checked), but on the 3DS the VU thread runs several fields behind
+the EE, records of a few bytes let q1 hold many more fields, and the game
+rebuilds its packets every field or two: garbage geometry (2 million
+primitives clipped), then a stall. Holding the VU thread to one field
+behind fixed it but serialized the threads (Area 1 26.7, every thread
+~40 % idle); three fields behind brought the garbage back. The packets
+must be copied.
