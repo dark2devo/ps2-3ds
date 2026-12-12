@@ -1881,3 +1881,16 @@ LQ saves and restores (low half in the local, high half in ctx): 12 940
 sites. sceVu0MulMatrix's fast path works in vf1..vf8 and locals,
 unrolled, ~400 instructions from ~800. Area 1 30.60 -> 30.85 vsync/s for
 both.
+
+GPRs as 32-bit locals (ps2recomp/regcache32.py, now the default; the old
+64-bit regcache.py stays as the fallback for a function the parser does not
+take: none today). A dataflow over each function's C knows, per point,
+whether a register is a sign-extended word held in its local alone (S),
+also in ctx (B), or exactly in ctx with the local its low word (C), and
+stores S registers only where a call, a return, a 64-bit use or a join
+with a C path needs ctx. Metrowerks' 128-bit register moves (paddub rd,
+rs, zero: 52 000 sites) are register copies here, not whole-register
+uses. Checked: the bench run's 1390 PC frames and the 3DS screenshots are
+identical; a function-range switch (PS2RECOMP_RC32_RANGE=lo:hi, hex)
+bisects a divergence to one function. Area 1 30.85 -> 31.51 vsync/s,
+menus 113.7 -> 115.5.

@@ -24,6 +24,7 @@ from decoder import (decode, branch_target, jump_target, disasm, K_NORMAL,
 import os
 import codegen
 from regcache import regcache
+from regcache32 import regcache32
 
 
 class FuncEmitter(object):
@@ -167,7 +168,15 @@ class FuncEmitter(object):
             out.extend(l for l in lines if l.strip())
         out.append("}\n")
         text = "\n".join(out)
-        return regcache(text) if self.regs else text
+        if not self.regs:
+            return text
+        lo, hi = (int(x, 16) for x in os.environ.get(
+            "PS2RECOMP_RC32_RANGE", "0:ffffffff").split(":"))
+        if not os.environ.get("PS2RECOMP_NO_RC32") and lo <= f.addr < hi:
+            r = regcache32(text)
+            if r is not None:
+                return r
+        return regcache(text)
 
     # ---- pieces -----------------------------------------------------------
 
