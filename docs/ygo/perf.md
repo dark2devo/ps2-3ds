@@ -1970,3 +1970,23 @@ the UNPACK scan at 5.4 % of the main thread, most of it keeping the
 shadow; logging each UNPACK and looking the kicked packet up only when
 foreseen (~135 a second) gained nothing (42.35 -> 42.12, noise): the
 profile overstates native C here, as before.
+
+Texture pack blocks in GS block order: each of the pack's textures, its
+blocks sorted by GS block, covers one run of blocks (all 176), so the
+pack is reordered at load (tp_sort) and a hit is one copy instead of a
+256-byte copy per block (runs were 1.6 blocks long in the pack's order).
+Exact. GS thread upload 16.0 -> 14.5 %; Area 1 42.73 -> 42.81 (noise:
+the main thread is the limit). A platform hook (gs_tp_copy_hook) can
+take the copy.
+
+**Not done: the copy by the GPU's DMA (GX_TextureCopy, GS memory in
+linear memory).** GSP runs GX commands one after another, so a copy
+waits behind the draw command list running (~230 kicks a second), and
+its completion is the PPF event citro3d's display transfers use too.
+Waiting for it on the GS thread would cost more than the copy.
+
+**Tried, not kept: VIF1 chunks parsed once.** A cache of each chunk's
+parse (its command words checked, keyed by length and first words; 93 %
+of chunks taken from it, PC frames identical) left Area 1 where it was
+(42.73 -> 42.54) and VIF1's share of the main thread 25.3 -> 24.6 %:
+the parse is not where VIF1's time goes.

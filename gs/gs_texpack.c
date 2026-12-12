@@ -33,10 +33,22 @@
 typedef struct TpEntry {
     u32 key_lo, key_hi;
     u16 psm, bw, w, h;
-    u32 nblk, offs, data, pad;
+    u32 nblk, offs, data, run;      /* run: set at load, 1 if the blocks
+                                     * are one run (sorted, see tp_sort) */
 } TpEntry;
 
 static u8 *tp_buf;                  /* the pack, whole */
+
+/* a hit's one run of blocks: copied here, or by the platform's hook (the
+ * 3DS: the GPU's DMA, gs_tp_copy_hook) */
+void (*gs_tp_copy_hook)(u8 *dst, const u8 *src, u32 n);
+static void gs_tp_copy(u8 *dst, const u8 *src, u32 n)
+{
+    if (gs_tp_copy_hook)
+        gs_tp_copy_hook(dst, src, n);
+    else
+        qcpy(dst, src, n);
+}
 static size_t tp_size;
 static const TpEntry *tp_ent;
 static u32 tp_n;
@@ -51,6 +63,50 @@ static u32 cap_n, cap_cap;
 static u16 *cap_cnt;                /* bits written per block */
 
 int gs_texpack_on;
+
+/* an entry's blocks put in the order of their GS blocks, data with them:
+ * the same bytes to the same blocks, but the pack's textures each cover
+ * one run of blocks, so a hit is one copy. 0 if they are not one run. */
+static int tp_sort(TpEntry *e)
+{
+    u16 *bo = (u16 *)(void *)(tp_buf + e->offs);
+    u8 *d = tp_buf + e->data, *tmp;
+    u32 n = e->nblk, i, lo = 0xffff, hi = 0;
+    u32 *at;
+    if (!n)
+        return 0;
+    for (i = 0; i < n; i++) {
+        lo = bo[i] < lo ? bo[i] : lo;
+        hi = bo[i] > hi ? bo[i] : hi;
+    }
+    if (hi - lo + 1u != n)
+        return 0;
+    at = (u32 *)malloc(n * sizeof *at);
+    if (!at)
+        return 0;
+    for (i = 0; i < n; i++)
+        at[i] = ~0u;
+    for (i = 0; i < n; i++) {
+        if (at[bo[i] - lo] != ~0u) {        /* a block twice */
+            free(at);
+            return 0;
+        }
+        at[bo[i] - lo] = i;
+    }
+    tmp = (u8 *)malloc((size_t)n * 256u);
+    if (!tmp) {
+        free(at);
+        return 0;
+    }
+    for (i = 0; i < n; i++)
+        memcpy(tmp + i * 256u, d + at[i] * 256u, 256);
+    memcpy(d, tmp, (size_t)n * 256u);
+    for (i = 0; i < n; i++)
+        bo[i] = (u16)(lo + i);
+    free(tmp);
+    free(at);
+    return 1;
+}
 
 static u32 tp_slot(u64 key)
 {
@@ -107,6 +163,7 @@ int gs_texpack_load(const char *path, int check)
         if ((u64)e->offs + e->nblk * 2u > tp_size ||
             (u64)e->data + (u64)e->nblk * 256u > tp_size || (e->data & 3))
             continue;
+        ((TpEntry *)(void *)e)->run = (u32)tp_sort((TpEntry *)(void *)e);
         for (s = tp_slot(key) & tp_mask; tp_tab[s]; s = (s + 1) & tp_mask)
             ;
         tp_tab[s] = i + 1;
@@ -152,10 +209,17 @@ int gs_texpack_blit(const GSTransfer *t, u64 key)
         gs_tp_stats.hits++;
         return 0;
     }
-    for (i = 0; i < e->nblk; i++) {
-        u32 b = (bp + bo[i]) & (GS_BLOCKS - 1);
-        qcpy(gs_mem.b + b * 256u, d + i * 256u, 256);
-        gs_blk_touch(b);
+    if (e->run && ((bp + bo[0]) & (GS_BLOCKS - 1)) + e->nblk <= GS_BLOCKS) {
+        u32 b0 = (bp + bo[0]) & (GS_BLOCKS - 1);
+        gs_tp_copy(gs_mem.b + b0 * 256u, d, e->nblk * 256u);
+        for (i = 0; i < e->nblk; i++)
+            gs_blk_touch(b0 + i);
+    } else {
+        for (i = 0; i < e->nblk; i++) {
+            u32 b = (bp + bo[i]) & (GS_BLOCKS - 1);
+            qcpy(gs_mem.b + b * 256u, d + i * 256u, 256);
+            gs_blk_touch(b);
+        }
     }
     gs_tp_stats.hits++;
     gs_tp_stats.hit_bytes += (u64)e->nblk * 256u;
