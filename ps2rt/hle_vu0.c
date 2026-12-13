@@ -319,3 +319,205 @@ void hle_00212ec0(EECtx *ctx)
     }
     bbox_212ec0(ctx);
 }
+
+/* 001d9a20, sceVu0UnitMatrix(m = a0): the identity; v1 = 1.0f's bits */
+static void hle_cmp(EECtx *ctx, void (*orig)(EECtx *), void (*fast)(EECtx *),
+                    uint32_t addr, uint32_t len, const char *name);
+static int hle_want(const char *name);
+static void unit_1d9a20(EECtx *ctx);
+void hle_001d9a20(EECtx *ctx)
+{
+    static int chk = -1;
+    if (EE_UNLIKELY(chk < 0))
+        chk = hle_want("1d9a20");
+    if (EE_UNLIKELY(chk)) {
+        hle_cmp(ctx, orig_001d9a20, unit_1d9a20, ctx->r[4].w[0], 64, "001d9a20");
+        return;
+    }
+    unit_1d9a20(ctx);
+}
+static void unit_1d9a20(EECtx *ctx)
+{
+    uint32_t a = ctx->r[4].w[0];
+    if (a >= EE_RAM_SIZE - 64u || (a & 3u)) {
+        orig_001d9a20(ctx);
+        return;
+    }
+    static const uint32_t id[16] = {
+        0x3f800000u, 0, 0, 0, 0, 0x3f800000u, 0, 0,
+        0, 0, 0x3f800000u, 0, 0, 0, 0, 0x3f800000u };
+    memcpy(ctx->ram + a, id, 64);
+    ctx->r[3].d[0] = 0x3f800000u;
+}
+
+/* 001dbe00: unit quaternion (x, y, z, w) at a0 to a rotation matrix at
+ * a1, the original's float operations in its order, its FPRs f0..f12
+ * and v1 left as it leaves them */
+static void quat_1dbe00(EECtx *ctx);
+void hle_001dbe00(EECtx *ctx)
+{
+    static int chk = -1;
+    if (EE_UNLIKELY(chk < 0))
+        chk = hle_want("1dbe00");
+    if (EE_UNLIKELY(chk)) {
+        hle_cmp(ctx, orig_001dbe00, quat_1dbe00, ctx->r[5].w[0], 64, "001dbe00");
+        return;
+    }
+    quat_1dbe00(ctx);
+}
+static void quat_1dbe00(EECtx *ctx)
+{
+    uint32_t q = ctx->r[4].w[0], o = ctx->r[5].w[0];
+    if (q >= EE_RAM_SIZE - 16u || o >= EE_RAM_SIZE - 64u || ((q | o) & 3u)) {
+        orig_001dbe00(ctx);
+        return;
+    }
+    float f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, in[4];
+    memcpy(in, ctx->ram + q, 16);
+    f4 = in[0]; f3 = in[1]; f1 = in[2]; f5 = in[3];
+    f0 = 2.0f;
+    f6 = f0 * f4;
+    f12 = f0 * f3;
+    f0 = f0 * f1;
+    f11 = f6 * f5;
+    f8 = f6 * f4;
+    f10 = f12 * f5;
+    f9 = f0 * f5;
+    f7 = f12 * f4;
+    f6 = f0 * f4;
+    f1 = f0 * f1;
+    f4 = f12 * f3;
+    f5 = f0 * f3;
+    f0 = f4 + f1;
+    f2 = 1.0f;
+    f1 = f8 + f1;
+    f0 = f2 - f0;
+    float m[16];
+    m[0] = f0;
+    f0 = f8 + f4;
+    f1 = f2 - f1;
+    f0 = f2 - f0;
+    f2 = f7 - f9;
+    m[1] = f2;
+    f4 = f6 + f10;
+    f3 = f7 + f9;
+    m[2] = f4;
+    m[4] = f3;
+    m[5] = f1;
+    f3 = f5 - f11;
+    f2 = f6 - f10;
+    m[6] = f3;
+    f1 = f5 + f11;
+    m[8] = f2;
+    m[9] = f1;
+    m[10] = f0;
+    m[3] = m[7] = m[11] = m[12] = m[13] = m[14] = 0.0f;
+    m[15] = 1.0f;
+    memcpy(ctx->ram + o, m, 64);
+    ctx->f[0].f = f0; ctx->f[1].f = f1; ctx->f[2].f = f2; ctx->f[3].f = f3;
+    ctx->f[4].f = f4; ctx->f[5].f = f5; ctx->f[6].f = f6; ctx->f[7].f = f7;
+    ctx->f[8].f = f8; ctx->f[9].f = f9; ctx->f[10].f = f10;
+    ctx->f[11].f = f11; ctx->f[12].f = f12;
+    ctx->r[3].d[0] = 0x3f800000u;
+}
+
+/* 001db8c0: n = a3 vectors at a1 through the matrix at a0 into a2,
+ * out = m0*v.x + m1*v.y + m2*v.z + m3*v.w (VMULA/VMADDA/VMADDA/VMADD),
+ * one after another as the original (in place works the same). The
+ * aligned case (matrix and both arrays 16-byte aligned, all in RAM);
+ * else the original. Its registers and VU0 state left as it leaves
+ * them. */
+static void xform_1db8c0(EECtx *ctx)
+{
+    uint32_t a = ctx->r[4].w[0], src = ctx->r[5].w[0], dst = ctx->r[6].w[0];
+    uint32_t n = ctx->r[7].w[0];
+    ctx->r[10].d[0] = ctx->r[6].d[0];
+    ctx->r[9].d[0] = ctx->r[7].d[0];
+    memcpy(&ctx->vf[1], ctx->ram + a, 64);
+    float m[16];
+    memcpy(m, ctx->ram + a, 64);
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        float v[4], acc[4], o[4];
+        memcpy(v, ctx->ram + src + i * 16u, 16);
+        for (int l = 0; l < 4; l++) {
+            float s = m[l] * v[0];
+            s = s + m[4 + l] * v[1];
+            s = s + m[8 + l] * v[2];
+            acc[l] = s;
+            o[l] = s + m[12 + l] * v[3];
+        }
+        memcpy(ctx->ram + dst + i * 16u, o, 16);
+        if (i + 1 == n) {
+            memcpy(ctx->vf[17].f, v, 16);
+            memcpy(ctx->vf[9].f, o, 16);
+            memcpy(ctx->vacc.f, acc, 16);
+        }
+    }
+    ctx->r[8].d[0] = 0;
+    ctx->r[3].d[0] = 0;
+    ctx->r[6].d[0] = (uint64_t)(int64_t)(int32_t)n;
+    ctx->r[4].d[0] = (uint64_t)(int64_t)(int32_t)(n << 4);
+}
+
+/* PS2RT_HLE_CHECK=<name>: the original and the C on the same state, the
+ * context and the len bytes written at addr compared; the original's
+ * result kept */
+static void hle_cmp(EECtx *ctx, void (*orig)(EECtx *), void (*fast)(EECtx *),
+                    uint32_t addr, uint32_t len, const char *name)
+{
+    static EECtx a, b;
+    static unsigned long n, bad;
+    static uint8_t m0[65536], m1[65536];
+    if (len > sizeof m0 || addr >= EE_RAM_SIZE || len > EE_RAM_SIZE - addr) {
+        orig(ctx);
+        return;
+    }
+    memcpy(m0, ctx->ram + addr, len);
+    a = *ctx;
+    orig(&a);
+    memcpy(m1, ctx->ram + addr, len);
+    memcpy(ctx->ram + addr, m0, len);
+    b = *ctx;
+    fast(&b);
+    n++;
+    int dc = memcmp(&a, &b, sizeof a) != 0, dm = memcmp(m1, ctx->ram + addr, len) != 0;
+    if ((dc || dm) && bad++ < 20) {
+        size_t i = 0;
+        const uint8_t *pa = (const uint8_t *)&a, *pb = (const uint8_t *)&b;
+        while (dc && i < sizeof a && pa[i] == pb[i])
+            i++;
+        fprintf(stderr, "hle %s: differs (call %lu): context %d (byte %zu), memory %d\n",
+                name, n, dc, i, dm);
+    }
+    if ((n & 0xFFFF) == 0)
+        fprintf(stderr, "hle %s: %lu checked, %lu differ\n", name, n, bad);
+    memcpy(ctx->ram + addr, m1, len);
+    *ctx = a;
+}
+
+static int hle_want(const char *name)
+{
+    const char *e = getenv("PS2RT_HLE_CHECK");
+    return e && strstr(e, name) != NULL;
+}
+
+void hle_001db8c0(EECtx *ctx)
+{
+    static int chk = -1;
+    uint32_t a = ctx->r[4].w[0], src = ctx->r[5].w[0], dst = ctx->r[6].w[0];
+    uint32_t n = ctx->r[7].w[0];
+    if (((a | src | dst) & 15u) || a >= EE_RAM_SIZE - 64u || n > 0x100000u ||
+        src >= EE_RAM_SIZE || dst >= EE_RAM_SIZE ||
+        n * 16u > EE_RAM_SIZE - src || n * 16u > EE_RAM_SIZE - dst) {
+        orig_001db8c0(ctx);
+        return;
+    }
+    if (EE_UNLIKELY(chk < 0))
+        chk = hle_want("1db8c0");
+    if (EE_UNLIKELY(chk)) {
+        hle_cmp(ctx, orig_001db8c0, xform_1db8c0, dst, n * 16u, "001db8c0");
+        return;
+    }
+    xform_1db8c0(ctx);
+}

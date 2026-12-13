@@ -20,3 +20,6 @@
 003bb040  # the PSS movie player loop: movies are skipped (no IPU model)
 001d9b90  # sceVu0MulMatrix: without the clamps when they cannot apply (hle_vu0.c)
 00212ec0  # bounding box against the view volume (hle_vu0.c)
+001d9a20  # sceVu0UnitMatrix (hle_vu0.c)
+001dbe00  # quaternion to rotation matrix (hle_vu0.c)
+001db8c0  # vectors through a matrix (hle_vu0.c)

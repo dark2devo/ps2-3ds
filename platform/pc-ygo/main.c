@@ -1,3 +1,4 @@
+#define _GNU_SOURCE 1
 /*
  * main.c -- ygo_pc: the headless PC runner of the recompiled Yu-Gi-Oh! CMC.
  *
@@ -41,6 +42,66 @@
 #include "vu_state.h"
 #include "vu_hle.h"
 #include "../../gs/tools/png_write.h"
+#include <signal.h>
+#include <ucontext.h>
+
+/* PS2RT_SAMPLE=from,to,file: the main thread's instruction address
+ * sampled every 100 us of its CPU time while vsync is in [from, to),
+ * written as raw 64-bit addresses (no per-call instrumentation) */
+static uint64_t *smp_buf;
+static size_t smp_n, smp_cap;
+static uint32_t smp_from, smp_to;
+static void smp_handler(int sig, siginfo_t *si, void *uc)
+{
+    (void)sig; (void)si;
+    if (rt.vsync_count < smp_from || rt.vsync_count >= smp_to || smp_n >= smp_cap)
+        return;
+    smp_buf[smp_n++] = (uint64_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+}
+static const char *smp_file;
+static void smp_write(void)
+{
+    FILE *f = fopen(smp_file, "wb");
+    if (f) {
+        extern int main(int, char **);
+        uint64_t m = (uint64_t)(uintptr_t)&main;
+        fwrite(&m, 8, 1, f);            /* the load base: main's address */
+        fwrite(smp_buf, 8, smp_n, f);
+        fclose(f);
+    }
+    fprintf(stderr, "sampler: %zu samples to %s\n", smp_n, smp_file);
+}
+static void smp_start(void)
+{
+    const char *e = getenv("PS2RT_SAMPLE");
+    static char path[512];
+    unsigned a, b;
+    if (!e || sscanf(e, "%u,%u,%511s", &a, &b, path) != 3)
+        return;
+    smp_from = a;
+    smp_to = b;
+    smp_file = path;
+    smp_cap = 1u << 24;
+    smp_buf = (uint64_t *)malloc(smp_cap * 8);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = smp_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGRTMIN, &sa, NULL);
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = SIGRTMIN;
+    sev._sigev_un._tid = (int)gettid();
+    timer_t t;
+    if (timer_create(CLOCK_THREAD_CPUTIME_ID, &sev, &t) != 0) {
+        perror("timer_create");
+        return;
+    }
+    struct itimerspec its = { { 0, 5000 }, { 0, 5000 } };
+    timer_settime(t, 0, &its, NULL);
+    atexit(smp_write);
+}
 
 /* --frameskip: the 3DS's pictures (platform/3ds-ygo/game3ds.c, on_frame):
  * once per game frame, or every 60 fields when nothing flips; 1 if this
@@ -380,6 +441,7 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
+    smp_start();
     const char *texpack = NULL, *tex_capture = NULL;
     int texpack_check = 0;
     Ps2rtConfig cfg;
