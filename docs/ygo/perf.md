@@ -2015,3 +2015,13 @@ once, the HLE functions) were measured while the GS thread was the
 bound and should be measured again. Azahar reads the limit back as 0 %
 after accepting 89: real hardware may gain less. core1limit=80 for the
 old share.
+
+**The bound moves between the threads.** At 89 %: the walking part of
+Area 1 (4450-5100) is main-thread bound (the spin test); the standing
+view after it (to 7000) has the main thread waiting ~34 % for queue
+room, with the VU thread (VU 77 %) and the GS thread at 0 % idle. The
+same build benches 44.0-44.9 in 4450-5100 (spread ~1 vsync/s). With the
+main thread the bound: the VIF1 parse cache again gave nothing (44.81),
+and the four HLE functions of a902b85/163d4b7 gave nothing measurable
+in the long window (33.38 with, 33.36 without; that window is VU/GS
+bound). Reaching 30 fps needs ~33 % off all three threads.
