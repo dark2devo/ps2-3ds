@@ -2002,3 +2002,16 @@ already within ~20 % of hand-written C; translating the render subtree
 function by function (each 1-3 % of the main thread) cannot reach the
 ~40 % the main thread would need for 30 fps. sceVu0MulMatrix's range
 check is skipped without the float clamps (the same floats either way).
+
+**Core 1 at 89 % (default since 2026-12-13): Area 1 42.8 -> 44.9
+vsync/s.** A fixed spin added to the main thread each vsync (~1.8 % of
+it in Area 1, ~5.6 % in the menus) cost nothing at 80 %: the main
+thread's 99.7 % "busy" includes the game waiting in its own loops, and
+the bound was the GS thread at 100 % of its 80 % of core 1. At 89 % the
+GS thread has ~18 % idle in Area 1 and the same spin costs Area 1
+2.7 %: the main thread is the bound again. Earlier "no gain" results
+for main-thread work (the VU1 shadow as a lazy log, VIF1 chunks parsed
+once, the HLE functions) were measured while the GS thread was the
+bound and should be measured again. Azahar reads the limit back as 0 %
+after accepting 89: real hardware may gain less. core1limit=80 for the
+old share.

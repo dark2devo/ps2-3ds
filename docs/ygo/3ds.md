@@ -157,8 +157,8 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   instead and the GS thread (unless `gscore` is given) alone on core 2 (each falls back to the other core if its
   own is refused). Core 1 is the system core: whenever a thread goes
   there the app first asks for `core1limit` % of it
-  (`APT_SetAppCpuTimeLimit`; default 89 with `vucore=1`, else 80;
-  5-89), then 80 if that is refused, and logs `core 1:
+  (`APT_SetAppCpuTimeLimit`; default 89 since 2026-12-13, before
+  that 80 unless `vucore=1`; 5-89), then 80 if that is refused, and logs `core 1:
   APT_SetAppCpuTimeLimit(N) accepted|refused (0x...), limit now N %`.
   The config line names the placement: `config: gsthread N, gscore N,
   vucore N, core1limit N (VU thread on core N first, GS thread on core
