@@ -2938,3 +2938,27 @@ void rt_gsvu_close(void)
         rt_log("VU programs run: %u (%u stopped early)\n",
                vu_runs[0] + vu_runs[1], vu_fail[0] + vu_fail[1]);
 }
+
+/* for a stall report: the queues' positions and the events' names */
+void rt_gsvu_diag(char *buf, size_t n)
+{
+    snprintf(buf, n, "q1 head %08x tail %08x (%u used of %u), q2 head %08x "
+             "(VU side %08x) tail %08x (%u used of %u)",
+             (unsigned)__atomic_load_n(&q1.head, __ATOMIC_RELAXED),
+             (unsigned)__atomic_load_n(&q1.tail, __ATOMIC_RELAXED),
+             (unsigned)(q1.head - q1.tail), (unsigned)q1.size,
+             (unsigned)__atomic_load_n(&q2.head, __ATOMIC_RELAXED),
+             (unsigned)q2_head,
+             (unsigned)__atomic_load_n(&q2.tail, __ATOMIC_RELAXED),
+             (unsigned)(q2.head - q2.tail), (unsigned)q2.size);
+}
+
+const char *rt_gsvu_ev_name(const void *e)
+{
+    if (!e) return "-";
+    if (e == ev_work) return "ev_work (VU thread: for q1 work)";
+    if (e == ev_done) return "ev_done (EE: for the VU thread)";
+    if (e == ev_space) return "ev_space (VU thread: for room in q2)";
+    if (e == ev_gs) return "ev_gs (GS thread: for q2 work)";
+    return NULL;
+}

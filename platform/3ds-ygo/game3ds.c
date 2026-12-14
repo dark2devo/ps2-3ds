@@ -123,6 +123,13 @@ static void *s_gs_arg;
 
 static void set_fpscr(void);
 
+/* for stall reports: which event each thread waits for (0 main, 1 VU
+ * thread, 2 GS thread, 3 sound thread), and how many waits it has done */
+static __thread int t_slot;
+static void *volatile s_ev_at[4];
+static volatile u32 s_ev_n[4];
+
+
 /* core 1 (the system core) for an application thread: its share of the
  * core is APT_SetAppCpuTimeLimit's percentage. s_core1_want (config
  * "core1limit=N"; 0: 89) is asked for first, 80
@@ -153,6 +160,7 @@ static void core1_limit(void)
 static void gs_entry(void *unused)
 {
     (void)unused;
+    t_slot = 1;
     set_fpscr();                        /* FPSCR is per thread */
     s_gs_fn(s_gs_arg);
 }
@@ -206,7 +214,11 @@ static void ev_signal(void *e)
 
 static void ev_wait(void *e)
 {
+    int k = t_slot;
+    s_ev_at[k] = e;
     LightEvent_Wait((LightEvent *)e);
+    s_ev_at[k] = NULL;
+    s_ev_n[k]++;
 }
 
 /* the GS stage's thread ("gsthread=1", the default with threads=2): on
@@ -223,6 +235,7 @@ static void *s_gss_arg;
 static void gss_entry(void *unused)
 {
     (void)unused;
+    t_slot = 2;
     set_fpscr();                        /* as the main thread's GS work */
     s_gss_fn(s_gss_arg);
 }
@@ -269,6 +282,7 @@ static void (*s_snd_fn)(void *arg);
 static void snd_entry(void *unused)
 {
     (void)unused;
+    t_slot = 3;
     set_fpscr();
     s_snd_fn(NULL);
 }
@@ -1009,6 +1023,31 @@ static void watchdog(void *arg)
         n_stall++;
         n_run++;
         last = now;
+        {   /* where the other threads are */
+            static const char *const tn[4] = { "main", "VU", "GS", "sound" };
+            static u32 n_prev[4], gsw_prev;
+            const void *sev = NULL;
+            char b[256];
+            rt_sound_diag(b, sizeof b, &sev);
+            printf("stall: %s\n", b);
+            for (int k = 0; k < 4; k++) {
+                const void *w = s_ev_at[k];
+                const char *nm = w == sev && w ? "snd_ev (sound thread: for the vblank)"
+                                              : rt_gsvu_ev_name(w);
+                printf("stall: %s thread: %s%s%s, %u waits since the last report\n",
+                       tn[k], w ? "waiting for " : "not in an event wait",
+                       w ? (nm ? nm : "an unknown event") : "", "",
+                       (unsigned)(s_ev_n[k] - n_prev[k]));
+                n_prev[k] = s_ev_n[k];
+            }
+            u64 gsw = gs_cat_switches;
+            printf("stall: GS thread part %d (where %s), %llu part switches since\n",
+                   gs_cat_now(), gs_cat_where ? gs_cat_where : "-",
+                   (unsigned long long)(gsw - gsw_prev));
+            gsw_prev = (u32)gsw;
+            rt_gsvu_diag(b, sizeof b);
+            printf("stall: %s\n", b);
+        }
         ps2rt_sample_begin();
         sampling = 1;
     }

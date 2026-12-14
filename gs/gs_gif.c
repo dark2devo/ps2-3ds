@@ -55,6 +55,7 @@ uint32_t gs_cat_long_n[GS_CAT_N];
 uint64_t gs_cat_long_max[GS_CAT_N];
 const char *gs_cat_long_where[GS_CAT_N];
 const char *gs_cat_where;
+int gs_cat_now(void) { return cat_cur; }
 int gs_cat_switch(int k)
 {
     int prev = cat_cur;

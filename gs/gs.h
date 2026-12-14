@@ -179,6 +179,7 @@ extern uint64_t gs_cat_ticks[GS_CAT_N];
 extern uint64_t gs_cat_switches;
 extern uint64_t (*gs_prof_clock)(void);
 int gs_cat_switch(int k);
+int gs_cat_now(void);               /* the part on (a stall report) */
 /* Long stays: with gs_cat_long_ticks set, a part's single stretches of
  * that length or more are counted (gs_cat_long_n) and the longest kept
  * (gs_cat_long_max), with gs_cat_where -- a label the code sets at the

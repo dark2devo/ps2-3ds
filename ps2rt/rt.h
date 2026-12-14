@@ -359,4 +359,9 @@ int  rt_cd_read(uint32_t lsn, uint32_t sectors, uint8_t *dst);
 /* host path of a disc file ("cdrom0:\X\Y.Z;1" or "\X\Y.Z;1"), case-insensitive */
 int  rt_cd_host_path(const char *name, char *out, size_t cap);
 
+/* stall reports (platform watchdog) */
+void rt_gsvu_diag(char *buf, size_t n);
+const char *rt_gsvu_ev_name(const void *e);
+void rt_sound_diag(char *buf, size_t n, const void **ev);
+
 #endif /* PS2RT_RT_H */

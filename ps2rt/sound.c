@@ -27,6 +27,7 @@
  * the IOP address of "WinkySoundDriver", word 2 the version 0x400, word 3
  * 0, bytes 16..63 the first 48 bytes of the request.
  */
+#include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -106,10 +107,22 @@ static void snd_unlock(void)
         __atomic_store_n(&snd_lock_word, 0, __ATOMIC_RELEASE);
 }
 
+static volatile int snd_at;          /* 0 waiting, 1 mixing, 2 handing out */
+
+void rt_sound_diag(char *buf, size_t n, const void **ev)
+{
+    snprintf(buf, n, "sound: %s, lock %d, thread %s, mixed %llu of %llu",
+             snd_async ? "thread" : "inline", snd_lock_word,
+             snd_at == 0 ? "waiting" : snd_at == 1 ? "mixing" : "handing out",
+             (unsigned long long)mixed, (unsigned long long)snd_target);
+    *ev = snd_ev;
+}
+
 static void snd_thread(void *arg)
 {
     (void)arg;
     for (;;) {
+        snd_at = 0;
         rt.gs_thread->event_wait(snd_ev);
         uint64_t target = __atomic_load_n(&snd_target, __ATOMIC_ACQUIRE);
         while (mixed < target) {
@@ -118,15 +131,18 @@ static void snd_thread(void *arg)
                 n = SND_BLOCK;
             if (n > OUT_CAP - outn)
                 n = OUT_CAP - outn;
+            snd_at = 1;
             snd_lock();
             /* no EE_PROF tag here: the tag is the main thread's */
             spu2_mix(spu, outbuf + 2 * outn, (uint32_t)n);
             snd_unlock();
             outn += (uint32_t)n;
             mixed += n;
+            snd_at = 2;
             if (outn == OUT_CAP)
                 flush_out();
         }
+        snd_at = 2;
         flush_out();
     }
 }

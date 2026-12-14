@@ -302,7 +302,7 @@ void hle_00212ec0(EECtx *ctx)
         if (memcmp(&a, &b, sizeof a)) {
             if (bad++ < 20) {
                 fprintf(stderr, "hle 00212ec0: differs (call %lu, v0 %u/%u)\n",
-                        n, a.r[2].w[0], b.r[2].w[0]);
+                        n, (unsigned)a.r[2].w[0], (unsigned)b.r[2].w[0]);
                 const uint8_t *pa = (const uint8_t *)&a, *pb = (const uint8_t *)&b;
                 for (size_t i = 0; i < sizeof a; i++)
                     if (pa[i] != pb[i]) {
