@@ -1382,7 +1382,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     if (hle_band != 1)
         printf("config: hleband %d (VU HLE batches drawn within %d times the target)\n", hle_band, hle_band);
     if (hle_test)
-        printf("config: hletest %d (VU HLE test: 1 no HLE draws, 2 no texgen, 3 triangles leaving the target not clipped, 4 batches leaving it as packets)\n", hle_test);
+        printf("config: hletest %d (VU HLE test: 1 no HLE draws, 2 no texgen, 3 no clipping, 4 batches leaving the target as packets, 5 minimal shader, 6 position-only vertices)\n", hle_test);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
     /* the VU1 chains the GPU draws itself (it clips: no clip check) */
     if (s_hw && want_hle) {

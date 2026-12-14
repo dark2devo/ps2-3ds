@@ -105,6 +105,8 @@ static C3D_AttrInfo s_attr;
 #define HLE_NU 26                          /* vec4 uniforms, from "cm" on */
 extern int (*gs_hw_hle_hook)(const VuHleBatch *b);   /* ps2rt/gsvu.c */
 static shaderProgram_s s_hprog;
+static shaderProgram_s s_mprog;         /* hletest=5: DVLE 2 */
+static int s_mprog_ok;
 static C3D_AttrInfo s_hattr;
 static C3D_BufInfo s_hbuf;
 static VuHleVtx *s_harena;
@@ -836,9 +838,18 @@ static void hle_on(void)
     if (s_hle_on)
         return;
     flush();
-    C3D_BindProgram(&s_hprog);
+    C3D_BindProgram(s_hle_test == 5 && s_mprog_ok ? &s_mprog : &s_hprog);
     C3D_SetAttrInfo(&s_hattr);
     C3D_SetBufInfo(&s_hbuf);
+    if (s_hle_test == 6) {
+        /* the fixed inputs: normal (0, 0, 1), mid grey, S T R 0 */
+        C3D_FVec *f = C3D_FixedAttribGetWritePtr(1);
+        f->x = 0.0f; f->y = 0.0f; f->z = 1.0f; f->w = 0.0f;
+        f = C3D_FixedAttribGetWritePtr(2);
+        f->x = f->y = f->z = f->w = 128.0f;
+        f = C3D_FixedAttribGetWritePtr(3);
+        f->x = f->y = f->z = 0.0f; f->w = 1.0f;
+    }
     s_hle_on = 1;
     /* the other program's constants may sit in the same registers */
     s_hle_uok = 0;
@@ -1618,11 +1629,25 @@ int gs_pica_init(int res_full, int texmax)
         shaderProgramInit(&s_hprog);
         shaderProgramSetVsh(&s_hprog, &s_dvlb->DVLE[1]);
         s_hloc = shaderInstanceGetUniformLocation(s_hprog.vertexShader, "cm");
+        if (s_dvlb->numDVLE >= 3) {
+            shaderProgramInit(&s_mprog);
+            shaderProgramSetVsh(&s_mprog, &s_dvlb->DVLE[2]);
+            s_mprog_ok = shaderInstanceGetUniformLocation(s_mprog.vertexShader, "cm") ==
+                         shaderInstanceGetUniformLocation(s_hprog.vertexShader, "cm");
+        }
         AttrInfo_Init(&s_hattr);
         AttrInfo_AddLoader(&s_hattr, 0, GPU_FLOAT, 3);           /* position */
-        AttrInfo_AddLoader(&s_hattr, 1, GPU_FLOAT, 3);           /* normal */
-        AttrInfo_AddLoader(&s_hattr, 2, GPU_UNSIGNED_BYTE, 4);   /* colour */
-        AttrInfo_AddLoader(&s_hattr, 3, GPU_FLOAT, 3);           /* S, T, R */
+        if (s_hle_test == 6) {
+            /* hletest=6: the position alone from the arena, the rest
+             * fixed (hle_test_fixed) */
+            AttrInfo_AddFixed(&s_hattr, 1);
+            AttrInfo_AddFixed(&s_hattr, 2);
+            AttrInfo_AddFixed(&s_hattr, 3);
+        } else {
+            AttrInfo_AddLoader(&s_hattr, 1, GPU_FLOAT, 3);           /* normal */
+            AttrInfo_AddLoader(&s_hattr, 2, GPU_UNSIGNED_BYTE, 4);   /* colour */
+            AttrInfo_AddLoader(&s_hattr, 3, GPU_FLOAT, 3);           /* S, T, R */
+        }
         s_hgen = shaderInstanceGetUniformLocation(s_hprog.vertexShader, "texgen");
         /* hle_uniforms writes the vectors in a row from "cm" */
         if (shaderInstanceGetUniformLocation(s_hprog.vertexShader, "tg") != s_hloc + HLE_NU - 3)
@@ -1630,7 +1655,11 @@ int gs_pica_init(int res_full, int texmax)
         s_harena = s_hloc >= 0 && s_hgen >= 0 ? (VuHleVtx *)linearAlloc(HARENA_BYTES) : NULL;
         if (s_harena) {
             BufInfo_Init(&s_hbuf);
-            BufInfo_Add(&s_hbuf, s_harena, sizeof(VuHleVtx), 4, 0x3210);
+            if (s_hle_test == 6)
+                /* the position, then 28 bytes of padding (0xf: 16, 0xe: 12) */
+                BufInfo_Add(&s_hbuf, s_harena, sizeof(VuHleVtx), 3, 0xef0);
+            else
+                BufInfo_Add(&s_hbuf, s_harena, sizeof(VuHleVtx), 4, 0x3210);
             gs_hw_hle_hook = be_hle;
         }
     }

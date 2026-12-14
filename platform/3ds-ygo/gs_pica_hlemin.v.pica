@@ -1,0 +1,38 @@
+; gs_pica_hlemin.v.pica -- a hardware test of the VU HLE path (hletest=5):
+; gs_pica_hle.v.pica's inputs and uniforms (declared in the same order, so
+; in the same registers), only the position transform and the colour as it
+; comes; no lighting, texgen or fog arithmetic.
+.fvec cm[4]
+.fvec ldir[3]
+.fvec lcol[4]
+.fvec amb
+.fvec emis
+.fvec csc
+.fvec fogp
+.fvec tm[2]
+.fvec em[3]
+.fvec nm[3]
+.fvec tg[3]
+.bool texgen
+.constf mk(1.0, 0.00392156862745098, 0.0, 0.5)
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.alias inpos v0
+.alias innrm v1
+.alias inclr v2
+.alias intc v3
+.entry mmain
+.proc mmain
+    mov r0.xyz, inpos
+    mov r0.w, mk.x
+    dp4 outpos.x, cm[0], r0
+    dp4 outpos.y, cm[1], r0
+    dp4 outpos.z, cm[2], r0
+    dp4 outpos.w, cm[3], r0
+    mul outclr, mk.yyyy, inclr
+    mov outtc0, intc
+    mov outtc1, mk.wwww
+    end
+.end
