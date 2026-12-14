@@ -257,6 +257,7 @@ typedef struct HwTex {
 static HwTex ht[NHT];
 static u64 ht_tick;
 static u32 ht_bytes;
+uint32_t (*gs_hw_tex_bytes)(int w, int h);
 static u32 *scratch;
 static size_t scratch_n;
 
@@ -431,7 +432,7 @@ static void lap(int k, uint64_t *t)
 static void *texture(u64 t0)
 {
     int psm = GS_BITS(t0, 20, 6), tw = GS_BITS(t0, 26, 4), th = GS_BITS(t0, 30, 4);
-    u32 bp = GS_BITS(t0, 0, 14), bw = GS_BITS(t0, 14, 6), n, k;
+    u32 bp = GS_BITS(t0, 0, 14), bw = GS_BITS(t0, 14, 6), n, k, kept;
     int w, h, i, ta0 = (int)(gs.texa & 255), aem = (int)(gs.texa >> 15) & 1;
     int ta1 = (int)((gs.texa >> 32) & 255), why;
     const TexEntry *raw;
@@ -546,6 +547,7 @@ static void *texture(u64 t0)
     /* decode to RGBA8 */
     n = (u32)w * (u32)h;
     st.tex_texels += n;
+    kept = gs_hw_tex_bytes ? gs_hw_tex_bytes(w, h) : n * 4;
     if (scratch_n < n) {
         free(scratch);
         scratch = (u32 *)malloc((size_t)n * 4);
@@ -582,7 +584,7 @@ static void *texture(u64 t0)
             }
             if (!victim || ht[i].used < victim->used) victim = &ht[i];
         }
-        if (e && ht_bytes + n * 4 <= tex_budget &&
+        if (e && ht_bytes + kept <= tex_budget &&
             ht_copy_bytes + nb * BLOCK_BYTES <= COPY_BUDGET) break;
         if (!victim) break;
         tex_drop(victim);
@@ -590,10 +592,19 @@ static void *texture(u64 t0)
     if (!e) { lap(GSHW_TT_CREATE, &tt); return NULL; }
     batch_close();
     e->h = be->tex_create(scratch, w, h);
+    /* out of the back end's memory: the least recently used go first */
+    for (i = 0; !e->h && i < 16; i++) {
+        HwTex *v = NULL;
+        for (int j = 0; j < NHT; j++)
+            if (ht[j].h && &ht[j] != e && (!v || ht[j].used < v->used)) v = &ht[j];
+        if (!v) break;
+        tex_drop(v);
+        e->h = be->tex_create(scratch, w, h);
+    }
     lap(GSHW_TT_CREATE, &tt);
     if (!e->h) return NULL;
     e->bp = bp; e->bw = bw; e->psm = psm; e->tw = tw; e->th = th;
-    e->stamp = gs_gen++; e->pal = key; e->bytes = n * 4; e->used = ++ht_tick;
+    e->stamp = gs_gen++; e->pal = key; e->bytes = kept; e->used = ++ht_tick;
     e->tkey = tkey;
     if (nb) {
         e->copy = (u8 *)malloc((size_t)nb * BLOCK_BYTES);

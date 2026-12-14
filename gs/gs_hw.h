@@ -255,6 +255,9 @@ void gs_hw_set_clock(uint64_t (*clock)(void));
 
 /* The texture cache's budget in bytes of RGBA8 (default 8 MB). */
 void gs_hw_set_tex_budget(uint32_t bytes);
+/* the bytes the back end keeps for a w x h texture (the budget counts
+ * these; NULL: w * h * 4) */
+extern uint32_t (*gs_hw_tex_bytes)(int w, int h);
 
 /* The width of lines and the size of points, in GS pixels (default 1): a
  * back end that draws the frame scaled down raises it so that they stay at

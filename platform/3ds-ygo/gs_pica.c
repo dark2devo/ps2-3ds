@@ -1311,6 +1311,19 @@ static void *tex_create(const uint32_t *rgba, int w, int h, int cap, int mip)
     return x;
 }
 
+/* the linear memory a w x h texture takes here (gs_hw's budget):
+ * capped at texmax, with mipmap levels (a third more) when it may get
+ * them */
+static uint32_t be_tex_bytes(int w, int h)
+{
+    int pw, ph;
+    gs_pica_tex_size(w, h, s_texmax, &pw, &ph);
+    uint32_t b = (uint32_t)pw * (uint32_t)ph * 4u;
+    if (s_mip && pw >= MIP_MIN && ph >= MIP_MIN)
+        b += b / 3u;
+    return b;
+}
+
 static void *be_tex_create(const uint32_t *rgba, int w, int h)
 {
     return tex_create(rgba, w, h, s_texmax, 1);
@@ -1699,7 +1712,12 @@ int gs_pica_init(int res_full, int texmax)
     /* the Free Battle loading screen streams ~20 MB (decoded) of textures
      * through VRAM each frame: 24 MB keeps them all (gs_hw.c finds them
      * again by content) */
-    gs_hw_set_tex_budget(24u << 20);
+    /* the budget in the linear memory the textures take (be_tex_bytes;
+     * it counted the GS's RGBA8 size before, up to 4x the stored size at
+     * texmax 256: the card selection re-created ~60 textures a frame,
+     * run 19); tex_create failing drops more */
+    gs_hw_set_tex_budget(20u << 20);
+    gs_hw_tex_bytes = be_tex_bytes;
     gs_hw_set_backend(&s_be);
     printf("gspica: GS on the GPU (res %s: targets %dx%d, texmax %d, mipmaps %s, arena %d KB, "
            "texture budget 24 MB), linear %u KB free, VRAM %u KB free\n",
