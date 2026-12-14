@@ -45,6 +45,8 @@ void gs_pica_stats_reset_max(void);
 /* mipmaps for the game's textures of 32x32 and up (default on; before
  * gs_pica_init) */
 void gs_pica_set_mip(int on);
+/* hardware tests of the VU HLE path: 1 its draws left out, 2 texgen off */
+void gs_pica_set_hle_test(int t);
 void gs_pica_set_prof(int on);
 void gs_pica_stats(GSPicaStats *s);
 void gs_pica_exit(void);

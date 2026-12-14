@@ -525,6 +525,19 @@ static void q1_publish(uint32_t head)
     }
 }
 
+/* a full queue: the producer waits until a quarter of it is free (at
+ * most everything published, head), not just room for one record -- on
+ * the 3DS each wake-up is a kernel call and a switch, and with the queue
+ * full the consumer otherwise wakes the producer once a record (run 15:
+ * the GS thread ~70 % outside its parts) */
+static uint32_t room_target(const Queue *q, uint32_t need, uint32_t head)
+{
+    if (reached(q, need))
+        return need;
+    uint32_t t = need + q->size / 4u;
+    return (int32_t)(t - head) > 0 ? head : t;
+}
+
 /* room for a record of up to size bytes in q1: where to write it (it is
  * published with q1_publish(q1.head + its size)) */
 static uint8_t *q1_reserve(uint32_t size)
@@ -538,7 +551,7 @@ static uint8_t *q1_reserve(uint32_t size)
         h->size = pad;
         q1_publish(q1.head + pad);
     }
-    ee_wait(q1.head + size - q1.size, 0);
+    ee_wait(room_target(&q1, q1.head + size - q1.size, q1.head), 0);
     return q1.buf + (q1.head & (q1.size - 1));
 }
 
@@ -610,7 +623,8 @@ static uint8_t *q2_reserve(uint32_t size)
         h->size = pad;
         q2_head += pad;
     }
-    q2_wait_space(q2_head + size - q2.size);
+    q2_wait_space(gs_own ? room_target(&q2, q2_head + size - q2.size, q2_head)
+                         : q2_head + size - q2.size);
     return q2.buf + (q2_head & (q2.size - 1));
 }
 

@@ -57,6 +57,7 @@ extern const u32 gs_pica_shbin_size;
 static int s_rt_w = 512, s_rt_h = 256, s_res_full;
 static int s_texmax;                   /* textures above this are downsampled */
 static int s_mip = 1;                  /* mipmaps for the game's textures */
+static int s_hle_test;                  /* gs_pica_set_hle_test */
 #define MIP_MIN 32                     /* textures this size and up get them */
 #define MIP_RESERVE (6u << 20)         /* linear memory kept free of them */
 #define ARENA_BYTES (1536 * 1024)          /* one segment: under 65536 vertices */
@@ -327,7 +328,8 @@ static void flush(void)
             }
             s_mip_draws[lv != 0]++;
         }
-        C3D_DrawElements(GPU_TRIANGLES, s_iused - s_ifirst, C3D_UNSIGNED_SHORT, s_idx + s_ifirst);
+        if (!(s_hle_on && s_hle_test == 1))
+            C3D_DrawElements(GPU_TRIANGLES, s_iused - s_ifirst, C3D_UNSIGNED_SHORT, s_idx + s_ifirst);
         s_draws++;
         s_kick_draws++;
         /* the next batch's indices 16-byte aligned */
@@ -940,7 +942,7 @@ static void hle_uniforms(const VuHleBatch *b, const GSHwState *s, const GSHwHleI
     for (int i = 0; i < HLE_NU; i++)
         *C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, s_hloc + i, 1) =
             FVec4_New(u[i][0], u[i][1], u[i][2], u[i][3]);
-    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_hgen, gen);
+    C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_hgen, gen && s_hle_test != 2);
     memcpy(s_hle_u, u, sizeof u);
     s_hle_gen = gen;
     s_hle_uok = 1;
@@ -1376,6 +1378,11 @@ void gs_pica_set_prof(int on)
 static void hw_log(const char *line)
 {
     printf("%s\n", line);
+}
+
+void gs_pica_set_hle_test(int t)
+{
+    s_hle_test = t;
 }
 
 void gs_pica_set_mip(int on)

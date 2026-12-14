@@ -895,6 +895,14 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                        (double)(b->vu_q2 - a->vu_q2) * 100 / wall,
                        (double)(b->vif1 - a->vif1) * 100 / wall,
                        (unsigned)rt.vu_sig_late);
+                if (what[0] == 'l') {   /* the once-a-second line */
+                    static u32 evp[4];
+                    printf("  event waits last s: main %u, VU %u, GS %u, sound %u\n",
+                           (unsigned)(s_ev_n[0] - evp[0]), (unsigned)(s_ev_n[1] - evp[1]),
+                           (unsigned)(s_ev_n[2] - evp[2]), (unsigned)(s_ev_n[3] - evp[3]));
+                    for (int k = 0; k < 4; k++)
+                        evp[k] = s_ev_n[k];
+                }
             }
             printf("  gpu %s: %u draw calls\n", what,
                    (unsigned)(b->draws - a->draws));
@@ -1229,7 +1237,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "texpack=check": write by pixels too and compare; */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
     int want_texpack = 1;
-    int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1;
+    int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1, hle_test = 0;
     FILE *cf = fopen(CONFIG_FILE, "r");
     int have_cfg = cf != NULL;
     if (cf) {
@@ -1263,6 +1271,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 texmax = atoi(line + 7);
             else if (!strncmp(line, "mip=", 4))
                 want_mip = atoi(line + 4) != 0;
+            else if (!strncmp(line, "hletest=", 8))
+                hle_test = atoi(line + 8);
             else if (!strncmp(line, "vunative=", 9))
                 vu_native_mode = atoi(line + 9) ? 1 : 0;
             else if (!strncmp(line, "vuhle=", 6))
@@ -1335,6 +1345,9 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     if (hidKeysHeld() & KEY_R)
         want_hw = 0;
     gs_pica_set_mip(want_mip);
+    gs_pica_set_hle_test(hle_test);
+    if (hle_test)
+        printf("config: hletest %d (VU HLE test: 1 no HLE draws, 2 no texgen)\n", hle_test);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
     /* the VU1 chains the GPU draws itself (it clips: no clip check) */
     if (s_hw && want_hle) {
