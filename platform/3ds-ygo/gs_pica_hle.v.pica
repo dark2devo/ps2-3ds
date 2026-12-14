@@ -18,7 +18,8 @@
 ;             else tm * (S, T, R, 1) (tm the identity: S, T as unpacked)
 ;   fog       F = clamp(w*fogp.x + fogp.y, 0, 255), texcoord1 = F/256 + 1/512
 ;
-; mad takes at most one uniform, as its second or third source.
+; mad takes at most one uniform, as its second or third source. Every
+; component of every output is written (real hardware hangs otherwise).
 .fvec cm[4]
 .fvec ldir[3]
 .fvec lcol[4]
@@ -64,7 +65,9 @@
     mov r4.w, inclr.w
     min r4, hk.zzzz, r4
     mul outclr, csc, r4
-    ; S, T
+    ; S, T (texcoord0's z, w written too: the PICA hangs on an output
+    ; component the shader never writes -- run 18, hletest=5 against 6)
+    mov outtc0.zw, hk.xxxy
     mov r6.w, hk.y
     ifu texgen
         dp4 r6.x, em[0], r0
