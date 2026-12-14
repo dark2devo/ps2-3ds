@@ -378,6 +378,8 @@ static int q2_ready(void)
 /* the GS stage: hashes the VU thread made for the next R_GIF's IMAGE runs */
 static uint32_t tkh[GS_TRX_HINTS][4], tkh_n;
 
+static uint64_t rec_end;    /* the last record's end (prof), 0 after a sleep */
+
 static int q2_run(void)
 {
     uint32_t tail = q2.tail;
@@ -390,6 +392,10 @@ static int q2_run(void)
     if (gs_own && gs_prof_clock) {
         pt0 = gs_prof_clock();
         po0 = gs_cat_other_at(pt0);
+        if (rec_end && rt.prof_gap_ticks && pt0 - rec_end >= rt.prof_gap_ticks) {
+            rt.prof_gap += pt0 - rec_end;
+            rt.prof_gap_n++;
+        }
     }
     switch (h->type) {
     case R_KICK: {
@@ -438,6 +444,7 @@ static int q2_run(void)
         rt.prof_rec[pty] += t - pt0;
         rt.prof_rec_other[pty] += gs_cat_other_at(t) - po0;
         rt.prof_rec_n[pty]++;
+        rec_end = t;
     }
     tail += h->size;
     __atomic_store_n(&q2.tail, tail, __ATOMIC_SEQ_CST);
@@ -1275,6 +1282,7 @@ static void gs_stage_main(void *arg)
             __atomic_store_n(&gss_sleeping, 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&q2.head, __ATOMIC_SEQ_CST) == tail) {
                 uint64_t t0 = rt.clock ? rt.clock() : 0;
+                rec_end = 0;
                 rt.gs_thread->event_wait(ev_gs);
                 if (rt.clock)
                     rt.prof_gss_idle += rt.clock() - t0;

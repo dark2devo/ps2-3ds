@@ -217,6 +217,11 @@ typedef struct Rt {
      * of that outside the GS parts (gs.h, OTHER), and the records */
     uint64_t prof_rec[16], prof_rec_other[16];
     uint32_t prof_rec_n[16];
+    /* gaps between one record's end and the next one's start (the GS
+     * thread asleep between them not counted) of 100 us and more: their
+     * time and number; prof_gap_us the threshold, set by the platform */
+    uint64_t prof_gap, prof_gap_ticks;
+    uint32_t prof_gap_n;
 
     /* disc and memory-card I/O (rt_io_begin/rt_io_end), with a clock and
      * clock_hz: host time, bytes and calls per kind (RT_IO_*), and one

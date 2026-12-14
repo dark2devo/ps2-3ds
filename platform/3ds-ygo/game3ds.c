@@ -341,6 +341,8 @@ typedef struct Snap {
     uint64_t cat[GS_CAT_N], cat_sw; /* prof>=1: the GS stage by part (gs.h) */
     uint64_t rec[16], rec_other[16];  /* and by q2 record (rt.prof_rec) */
     uint32_t rec_n[16];
+    uint64_t gap;
+    uint32_t gap_n;
     uint64_t vif1;                  /* prof>=1, threads=2: the VIF1 parser */
     uint64_t trx;                   /* host->local transfer bytes */
     uint64_t tp_hits, tp_bytes, tp_misses, tp_fails;   /* gs_tp_stats */
@@ -638,6 +640,8 @@ static void snap(Snap *s)
     memcpy(s->rec, rt.prof_rec, sizeof s->rec);
     memcpy(s->rec_other, rt.prof_rec_other, sizeof s->rec_other);
     memcpy(s->rec_n, rt.prof_rec_n, sizeof s->rec_n);
+    s->gap = rt.prof_gap;
+    s->gap_n = rt.prof_gap_n;
     s->vif1 = rt.prof_vif1;
     s->trx = gs_get_stats()->transfers_bytes;
     s->tp_hits = gs_tp_stats.hits;
@@ -778,8 +782,9 @@ static void report_gst(const Snap *a, const Snap *b, const char *what,
             printf(" %s %.1f (other %.1f, %u)", rn[k], t * 100 / wall, o * 100 / wall, (unsigned)n);
         }
         double between = d[GS_CAT_OTHER] - (double)oth;
-        printf("; in records %.1f, other between records %.1f (%%)\n", (double)in_rec * 100 / wall,
-               between * 100 / wall);
+        printf("; in records %.1f, other between records %.1f (%%), of that %u gaps of 100 us+ %.1f %%\n",
+               (double)in_rec * 100 / wall, between * 100 / wall, (unsigned)(b->gap_n - a->gap_n),
+               (double)(b->gap - a->gap) * 100 / wall);
     }
     /* the once-a-second line: the parts' single stretches of 10 ms or
      * more (gs_cat_long_*; OTHER, where the thread sleeps, left out),
@@ -1415,6 +1420,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 best = dt;
         }
         s_tick_cost = (double)best / 256.0;
+        rt.prof_gap_ticks = (uint64_t)TICKS_PER_SEC / 10000u;   /* 100 us */
         printf("gst: a clock read (svcGetSystemTick) takes %.0f ns\n",
                s_tick_cost * 1e9 / (double)TICKS_PER_SEC);
     }
