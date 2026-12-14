@@ -56,6 +56,11 @@ uint64_t gs_cat_long_max[GS_CAT_N];
 const char *gs_cat_long_where[GS_CAT_N];
 const char *gs_cat_where;
 int gs_cat_now(void) { return cat_cur; }
+/* OTHER's ticks at time t, its current stretch included */
+uint64_t gs_cat_other_at(uint64_t t)
+{
+    return gs_cat_ticks[GS_CAT_OTHER] + (cat_cur == GS_CAT_OTHER ? t - cat_t : 0);
+}
 int gs_cat_switch(int k)
 {
     int prev = cat_cur;

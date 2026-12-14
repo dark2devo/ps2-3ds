@@ -213,6 +213,10 @@ typedef struct Rt {
      * thread's time waiting for work; prof_gs is then its GS work */
     int      gs_stage_thread;
     uint64_t prof_gss_idle;
+    /* prof (GS stage thread): its time by q2 record type (gsvu.c R_*),
+     * of that outside the GS parts (gs.h, OTHER), and the records */
+    uint64_t prof_rec[16], prof_rec_other[16];
+    uint32_t prof_rec_n[16];
 
     /* disc and memory-card I/O (rt_io_begin/rt_io_end), with a clock and
      * clock_hz: host time, bytes and calls per kind (RT_IO_*), and one

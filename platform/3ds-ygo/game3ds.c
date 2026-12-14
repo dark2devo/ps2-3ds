@@ -339,6 +339,8 @@ typedef struct Snap {
     GSPicaStats pica;
     GSHwStats hw;                   /* GPU GS: the front end's counters */
     uint64_t cat[GS_CAT_N], cat_sw; /* prof>=1: the GS stage by part (gs.h) */
+    uint64_t rec[16], rec_other[16];  /* and by q2 record (rt.prof_rec) */
+    uint32_t rec_n[16];
     uint64_t vif1;                  /* prof>=1, threads=2: the VIF1 parser */
     uint64_t trx;                   /* host->local transfer bytes */
     uint64_t tp_hits, tp_bytes, tp_misses, tp_fails;   /* gs_tp_stats */
@@ -633,6 +635,9 @@ static void snap(Snap *s)
     }
     memcpy(s->cat, gs_cat_ticks, sizeof s->cat);
     s->cat_sw = gs_cat_switches;
+    memcpy(s->rec, rt.prof_rec, sizeof s->rec);
+    memcpy(s->rec_other, rt.prof_rec_other, sizeof s->rec_other);
+    memcpy(s->rec_n, rt.prof_rec_n, sizeof s->rec_n);
     s->vif1 = rt.prof_vif1;
     s->trx = gs_get_stats()->transfers_bytes;
     s->tp_hits = gs_tp_stats.hits;
@@ -754,6 +759,28 @@ static void report_gst(const Snap *a, const Snap *b, const char *what,
         printf(" other %.1f idle %.1f", d[GS_CAT_OTHER] * 100 / wall, idle * 100 / wall);
     printf(" (%%; %llu switches, clock ~%.1f)\n", (unsigned long long)(b->cat_sw - a->cat_sw),
            (double)(b->cat_sw - a->cat_sw) * s_tick_cost * 100 / wall);
+    if (rt.gs_stage_thread) {
+        /* the GS thread by q2 record (gsvu.c's R_*): its time, of that
+         * outside the parts above, and the records; the rest of OTHER is
+         * between records */
+        static const char *const rn[16] = { "pad", "unpack", "mpgmap", "mpgcopy", "gif",
+            "priv", "vsync", "vu1", "call", "quit", "kick", "hle", "unpq", "vifraw",
+            "tkhint", "gifref" };
+        uint64_t in_rec = 0, oth = 0;
+        printf("  gsrec %s:", what);
+        for (int k = 0; k < 16; k++) {
+            uint32_t n = b->rec_n[k] - a->rec_n[k];
+            if (!n)
+                continue;
+            double t = (double)(b->rec[k] - a->rec[k]), o = (double)(b->rec_other[k] - a->rec_other[k]);
+            in_rec += b->rec[k] - a->rec[k];
+            oth += b->rec_other[k] - a->rec_other[k];
+            printf(" %s %.1f (other %.1f, %u)", rn[k], t * 100 / wall, o * 100 / wall, (unsigned)n);
+        }
+        double between = d[GS_CAT_OTHER] - (double)oth;
+        printf("; in records %.1f, other between records %.1f (%%)\n", (double)in_rec * 100 / wall,
+               between * 100 / wall);
+    }
     /* the once-a-second line: the parts' single stretches of 10 ms or
      * more (gs_cat_long_*; OTHER, where the thread sleeps, left out),
      * then counted afresh (read and cleared while the GS thread runs: a
@@ -823,11 +850,14 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
                (unsigned long long)(b->tp_misses - a->tp_misses),
                b->tp_fails != a->tp_fails ? ", CHECK FAILED" : "");
     if (b->pica.hle_batches + b->pica.hle_fallback != a->pica.hle_batches + a->pica.hle_fallback)
-        printf("  vu hle %s: %llu batches (%llu vertices, %llu uniform sets), %llu as packets\n", what,
+        printf("  vu hle %s: %llu batches (%llu vertices, %llu uniform sets), %llu as packets; %llu leaving the target (%llu triangles clipped, %llu dropped)\n", what,
                (unsigned long long)(b->pica.hle_batches - a->pica.hle_batches),
                (unsigned long long)(b->pica.hle_verts - a->pica.hle_verts),
                (unsigned long long)(b->pica.hle_unif - a->pica.hle_unif),
-               (unsigned long long)(b->pica.hle_fallback - a->pica.hle_fallback));
+               (unsigned long long)(b->pica.hle_fallback - a->pica.hle_fallback),
+               (unsigned long long)(b->pica.hle_outside - a->pica.hle_outside),
+               (unsigned long long)(b->pica.hle_tclip - a->pica.hle_tclip),
+               (unsigned long long)(b->pica.hle_tdrop - a->pica.hle_tdrop));
 }
 
 static void report(const Snap *a, const Snap *b, const char *what, int row)
@@ -1237,7 +1267,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "texpack=check": write by pixels too and compare; */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
     int want_texpack = 1;
-    int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1, hle_test = 0;
+    int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1, hle_test = 0, hle_band = 1;
     FILE *cf = fopen(CONFIG_FILE, "r");
     int have_cfg = cf != NULL;
     if (cf) {
@@ -1273,6 +1303,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_mip = atoi(line + 4) != 0;
             else if (!strncmp(line, "hletest=", 8))
                 hle_test = atoi(line + 8);
+            else if (!strncmp(line, "hleband=", 8))
+                hle_band = atoi(line + 8);
             else if (!strncmp(line, "vunative=", 9))
                 vu_native_mode = atoi(line + 9) ? 1 : 0;
             else if (!strncmp(line, "vuhle=", 6))
@@ -1346,8 +1378,11 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         want_hw = 0;
     gs_pica_set_mip(want_mip);
     gs_pica_set_hle_test(hle_test);
+    gs_pica_set_hle_band(hle_band);
+    if (hle_band != 1)
+        printf("config: hleband %d (VU HLE batches drawn within %d times the target)\n", hle_band, hle_band);
     if (hle_test)
-        printf("config: hletest %d (VU HLE test: 1 no HLE draws, 2 no texgen)\n", hle_test);
+        printf("config: hletest %d (VU HLE test: 1 no HLE draws, 2 no texgen, 3 triangles leaving the target not clipped, 4 batches leaving it as packets)\n", hle_test);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
     /* the VU1 chains the GPU draws itself (it clips: no clip check) */
     if (s_hw && want_hle) {

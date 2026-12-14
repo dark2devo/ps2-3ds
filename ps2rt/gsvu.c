@@ -385,6 +385,12 @@ static int q2_run(void)
         return 0;
     const QHdr *h = (const QHdr *)(const void *)(q2.buf + (tail & (q2.size - 1)));
     const uint8_t *d = (const uint8_t *)(h + 1);
+    uint64_t pt0 = 0, po0 = 0;
+    const unsigned pty = h->type & 15u;
+    if (gs_own && gs_prof_clock) {
+        pt0 = gs_prof_clock();
+        po0 = gs_cat_other_at(pt0);
+    }
     switch (h->type) {
     case R_KICK: {
         size_t n = kick_exec(d, h->b, 0);
@@ -426,6 +432,12 @@ static int q2_run(void)
         break;
     }
     default: break;
+    }
+    if (pt0) {
+        uint64_t t = gs_prof_clock();
+        rt.prof_rec[pty] += t - pt0;
+        rt.prof_rec_other[pty] += gs_cat_other_at(t) - po0;
+        rt.prof_rec_n[pty]++;
     }
     tail += h->size;
     __atomic_store_n(&q2.tail, tail, __ATOMIC_SEQ_CST);

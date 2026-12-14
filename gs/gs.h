@@ -178,6 +178,7 @@ void gs_set_prof_clock(uint64_t (*clock)(void));
 extern uint64_t gs_cat_ticks[GS_CAT_N];
 extern uint64_t gs_cat_switches;
 extern uint64_t (*gs_prof_clock)(void);
+uint64_t gs_cat_other_at(uint64_t t);
 int gs_cat_switch(int k);
 int gs_cat_now(void);               /* the part on (a stall report) */
 /* Long stays: with gs_cat_long_ticks set, a part's single stretches of
