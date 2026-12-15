@@ -289,7 +289,10 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt_cycles = 0;
     parse_probes(cfg->probe);
     rt_next_event = 0;
-    rt.ram = (uint8_t *)calloc(1, EE_RAM_SIZE);
+    /* padded: an access is tested by its base register (ee_ops.h) */
+    rt.ram = (uint8_t *)calloc(1, EE_RAM_SIZE + 2 * EE_RAM_PAD);
+    if (rt.ram)
+        rt.ram += EE_RAM_PAD;
     rt.spr = (uint8_t *)calloc(1, EE_SPR_SIZE);
     rt.iop_ram = (uint8_t *)calloc(1, RT_IOP_RAM_SIZE);
     rt.on_frame = cfg->on_frame;

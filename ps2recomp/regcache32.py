@@ -36,10 +36,15 @@ What moves a register between them:
 Interrupt handlers and other threads have their own EECtx and C stacks,
 as for regcache.py.
 
+With liveness.py's facts (`live`) a register nothing reads again is in state
+B whatever its local holds: no join, call or return stores it; and a store
+whose upper half nothing reads is of the low word.
+
 The C the emitter writes has a small grammar (labels, gotos, if without
 else, blocks, a switch of gotos, simple statements); a function the parser
 does not take is left to regcache.py.
 """
+import os
 import re
 
 CALL = re.compile(r"\bf_[0-9a-f]{8}\(ctx\)|\bee_call_indirect\(|"
@@ -48,6 +53,7 @@ SAVED = set(range(16, 24)) | {28, 29, 30}
 SP = 29
 ACC = re.compile(r"R\((\d+)\)(?:\.(d|sd|w|sw)\[0\])?")
 B_, S_, C_ = 0, 1, 2            # join = max
+POISON = os.environ.get("PS2RECOMP_LIVE_POISON")        # liveness.py
 
 
 class ParseError(Exception):
@@ -242,7 +248,10 @@ def _sext(n):
 
 
 class Pass(object):
-    def __init__(self, regs, homed=frozenset()):
+    def __init__(self, regs, homed=frozenset(), live=None):
+        self.live = live                    # liveness.Flow, or None
+        self.now = -1                       # what is needed at this point
+        self.bit = {n: 2 * (n + 32 if n in homed else n) for n in regs}
         self.regs = regs                    # the cached registers
         self.homed = homed                  # in function locals (framesave)
         self.label_in = {}                  # label -> state map
@@ -250,6 +259,15 @@ class Pass(object):
         self.out = None                     # list of lines when emitting
 
     # states -----------------------------------------------------------------
+
+    def at(self, st, live):
+        """what is needed here: the other registers' values are let go"""
+        self.now = live
+        for n, b in self.bit.items():
+            if st[n] != B_ and not live >> b & 3:
+                if POISON and self.out is not None:
+                    self.emit("    R(%d).d[0] = 0xdeadbeefdeadbeefull;" % n)
+                st[n] = B_
 
     def join_into(self, lab, st):
         cur = self.label_in.get(lab)
@@ -266,7 +284,12 @@ class Pass(object):
         code = []
         for n in sorted(self.regs if which is None else which):
             if st.get(n) == S_:
-                code.append("R(%d).d[0] = %s;" % (n, _sext(n)))
+                if self.now >> self.bit[n] & 2:
+                    code.append("R(%d).d[0] = %s;" % (n, _sext(n)))
+                else:
+                    code.append("R(%d).w[0] = r%d;" % (n, n))
+                    if POISON:
+                        code.append("R(%d).w[1] = 0xdeadbeefu;" % n)
                 st[n] = B_
         return code
 
@@ -405,6 +428,8 @@ class Pass(object):
         if k == "comment":
             self.emit("    " + nd[1])
             return st
+        if self.live and st is not None:
+            self.at(st, self.live.before(nd))
         if k == "label":
             lab = nd[1]
             if st is not None:
@@ -455,6 +480,10 @@ class Pass(object):
                 self.emit("    " + " ".join(pre))
             self.emit("    if (%s) {" % self.reads(cond, st))
             st2 = self.node(body, dict(st))
+            if self.live:
+                self.at(st, self.live.after(nd))
+                if st2 is not None:
+                    self.at(st2, self.now)
             if st2 is not None:
                 # the two ways meet: what the body left S where the other
                 # way has C is stored at the body's end
@@ -524,9 +553,10 @@ def _simples(nd):
                 yield from _simples(x)
 
 
-def regcache32(text, entry_marker="EE_FUNC_ENTRY(", homed=frozenset()):
+def parse(text, entry_marker="EE_FUNC_ENTRY("):
     """text: one function's C as FuncEmitter.emit gives it (the \\x01 \\x02
-    marks are ignored); None when the parser does not take it"""
+    marks are ignored): (what comes before the body, the body's nodes, its
+    registers); None when the parser does not take it"""
     text = text.replace("\x01", "").replace("\x02", "")
     head, sep, body = text.partition(entry_marker)
     if not sep:
@@ -542,10 +572,21 @@ def regcache32(text, entry_marker="EE_FUNC_ENTRY(", homed=frozenset()):
     except (ParseError, ValueError, IndexError):
         return None
     regs = set(int(m.group(1)) for m in ACC.finditer(body)) - {0}
+    return head + sep + entry, nodes, regs
+
+
+def regcache32(text, homed=frozenset(), parsed=None, live=None):
+    """the function's C with its registers in locals; None when the parser
+    does not take it. parsed: parse(text), if done; live: liveness.Flow of
+    its nodes, solved"""
+    parsed = parsed or parse(text)
+    if parsed is None:
+        return None
+    top, nodes, regs = parsed
     if not regs:
-        return text
+        return text.replace("\x01", "").replace("\x02", "")
     homed = set(homed) & regs
-    ps = Pass(regs, homed)
+    ps = Pass(regs, homed, live)
     start = {n: C_ for n in regs}
     try:
         for _ in range(64):
@@ -567,4 +608,4 @@ def regcache32(text, entry_marker="EE_FUNC_ENTRY(", homed=frozenset()):
                      if int(m.group(1)) in homed else m.group(0), out)
         out = "    ee_u128 %s;\n" % ", ".join(
             "h_%d = ctx->r[%d]" % (n, n) for n in sorted(homed)) + out
-    return head + sep + entry + out
+    return top + out

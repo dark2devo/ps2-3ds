@@ -24,8 +24,9 @@ from decoder import (decode, branch_target, jump_target, disasm, K_NORMAL,
 import os
 import codegen
 from regcache import regcache
-from regcache32 import regcache32
+from regcache32 import regcache32, parse
 from framesave import framesave
+from memform import memform
 
 
 class FuncEmitter(object):
@@ -37,7 +38,41 @@ class FuncEmitter(object):
         self.comments = comments
         self.untranslated = {}      # name -> count (sites)
 
+    def prepare(self, f):
+        """(for liveness.py) f's C before the register passes, its homed
+        registers, and the parsed form: kept for emit"""
+        text, homed, p = self.text(f, "\x05"), set(), None
+        lo, hi = (int(x, 16) for x in os.environ.get(
+            "PS2RECOMP_RC32_RANGE", "0:ffffffff").split(":"))
+        if not os.environ.get("PS2RECOMP_NO_RC32") and lo <= f.addr < hi:
+            if not os.environ.get("PS2RECOMP_NO_FRAMESAVE"):
+                text2, homed = framesave(text)
+                p = parse(text2) if homed else None
+                if p is not None:
+                    return text2, homed & p[2], p
+            homed, p = set(), parse(text)
+        return text, homed, p
+
+    def finish(self, prep, live, cname):
+        """the C of what prepare gave, with its solved liveness.Flow"""
+        text, homed, p = prep
+        out = regcache32(text, homed, p, live) if p is not None else None
+        if out is None:
+            if live is not None:        # its callers count on the flow
+                raise RuntimeError("%s: parsed, but not emitted" % cname)
+            out = regcache(text)
+        return memform(out.replace("\x05", cname))
+
     def emit(self, f, cname=None):
+        """f's C by itself (no liveness)"""
+        cname = cname or "f_%08x" % f.addr
+        if not self.regs:
+            return self.text(f, cname)
+        prep = self.prepare(f)
+        out = regcache32(prep[0], prep[1], prep[2]) if prep[2] else None
+        return memform((out or regcache(prep[0])).replace("\x05", cname))
+
+    def text(self, f, cname=None):
         """f's C; `cname` replaces f_XXXXXXXX (the HLE overrides keep the
         recompiled body as orig_XXXXXXXX)."""
         prog = self.prog
@@ -169,22 +204,7 @@ class FuncEmitter(object):
             out.extend(l for l in lines if l.strip())
         out.append("}\n")
         text = "\n".join(out)
-        if not self.regs:
-            return text
-        lo, hi = (int(x, 16) for x in os.environ.get(
-            "PS2RECOMP_RC32_RANGE", "0:ffffffff").split(":"))
-        if not os.environ.get("PS2RECOMP_NO_RC32") and lo <= f.addr < hi:
-            homed = set()
-            if not os.environ.get("PS2RECOMP_NO_FRAMESAVE"):
-                text2, homed = framesave(text)
-                if homed:
-                    r = regcache32(text2, homed=homed)
-                    if r is not None:
-                        return r
-            r = regcache32(text)
-            if r is not None:
-                return r
-        return regcache(text)
+        return text
 
     # ---- pieces -----------------------------------------------------------
 

@@ -22,6 +22,7 @@ extern "C" {
 #endif
 
 #define EE_RAM_SIZE     0x02000000u   /* 32 MB main RAM, kuseg 0x00000000 */
+#define EE_RAM_PAD      0x00010000u   /* the host allocation's margin on each side */
 #define EE_SPR_BASE     0x70000000u   /* scratchpad */
 #define EE_SPR_SIZE     0x00004000u   /* 16 KB */
 #define EE_VU0_MEM_SIZE 0x00001000u   /* VU0 data memory, 4 KB */

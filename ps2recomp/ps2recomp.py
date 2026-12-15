@@ -25,7 +25,9 @@ The ELF is found at $YGO_DISC/SLUS_209.40, or in the first
 """
 import argparse
 import collections
+import glob
 import os
+import re
 import sys
 import time
 
@@ -36,6 +38,7 @@ from elfload import Program            # noqa: E402
 from analysis import Analysis, CONF_ORDER   # noqa: E402
 from decoder import decode, K_NORMAL, K_INVALID   # noqa: E402
 from emit import FuncEmitter           # noqa: E402
+import liveness                        # noqa: E402
 import codegen                         # noqa: E402
 
 REPO = os.path.dirname(HERE)
@@ -71,6 +74,16 @@ def read_entries(path):
     return out
 
 
+def runtime_calls():
+    """the f_XXXXXXXX the runtime's sources name"""
+    out = set()
+    for p in glob.glob(os.path.join(REPO, "ps2rt", "*.c")):
+        with open(p) as f:
+            out |= set(int(x, 16) for x in
+                       re.findall(r"\b(?:f|orig)_([0-9a-f]{8})\b", f.read()))
+    return out
+
+
 def histogram(prog, cov):
     """mnemonic -> count over the covered instructions (each address once)."""
     h = collections.Counter()
@@ -84,12 +97,34 @@ def histogram(prog, cov):
 
 
 def generate(prog, an, outdir, per_file=10000, comments=True, src_name="",
-             log=print, hle=()):
+             log=print, hle=(), rt=()):
+    """hle: the addresses the runtime replaces; rt: those it calls"""
     os.makedirs(outdir, exist_ok=True)
     funcs = an.funcs
     order = sorted(funcs)
     em = FuncEmitter(prog, funcs, comments=comments)
     hdr = HEADER % src_name
+    prep, flows = {}, {}
+    if em.regs and not os.environ.get("PS2RECOMP_NO_LIVE"):
+        calls = {}
+        for a in order:
+            prep[a] = em.prepare(funcs[a])
+            text, homed, p = prep[a]
+            flows[a] = liveness.Flow(p[1], homed) if p else None
+            calls[a] = set(int(x, 16) for x in liveness.CALLF.findall(text))
+        pr = liveness.Program(flows, calls, hle, rt)
+        log("liveness: %d functions (%d not parsed), %d runs; read after "
+            "calls through pointers: %s" % (
+                len(flows), sum(1 for x in flows.values() if x is None),
+                pr.rounds, " ".join(
+                    "%d%s" % (n, "" if pr.ind >> 2 * n & 2 else "w")
+                    for n in range(32) if pr.ind >> 2 * n & 3)))
+        em.program = pr
+
+    def c_of(a, cname):
+        return em.finish(prep[a], flows[a], cname) if prep else \
+            em.emit(funcs[a], cname)
+
     # prototypes
     with open(os.path.join(outdir, "recomp_funcs.h"), "w") as f:
         f.write(hdr)
@@ -121,7 +156,7 @@ def generate(prog, an, outdir, per_file=10000, comments=True, src_name="",
             f.write("#include \"ee_ops.h\"\n#include \"recomp_funcs.h\"\n\n")
             for a in grp:
                 if a in hle:
-                    f.write(em.emit(funcs[a], "orig_%08x" % a))
+                    f.write(c_of(a, "orig_%08x" % a))
                     f.write("\nvoid f_%08x(EECtx *ctx) { EE_PROF_IN(0x%08xu);"
                             " hle_%08x(ctx); EE_PROF_OUT(); }\n" % (a, a, a))
                 else:
@@ -131,7 +166,7 @@ def generate(prog, an, outdir, per_file=10000, comments=True, src_name="",
                             " p_%08x(ctx); ee_prof_out(); }\n#else\n"
                             "#define p_%08x f_%08x\n#endif\n"
                             % (a, a, a, a, a, a))
-                    f.write(em.emit(funcs[a], "p_%08x" % a))
+                    f.write(c_of(a, "p_%08x" % a))
                 f.write("\n")
     # dispatch
     with open(os.path.join(outdir, "recomp_dispatch.c"), "w") as f:
@@ -296,7 +331,8 @@ def main(argv=None):
     t1 = time.time()
     timings.append(("analysis", t1 - t0))
     em, sources = generate(prog, an, a.out, a.per_file, not a.no_comments,
-                           os.path.basename(elf), hle=hle)
+                           os.path.basename(elf), hle=hle,
+                           rt=runtime_calls())
     t2 = time.time()
     timings.append(("C emission", t2 - t1))
     lines = write_report(prog, an, em, a.out, os.path.basename(elf), timings)

@@ -2080,3 +2080,28 @@ vsync/s, dialogue 47.8 -> 49.2, Area 1 45.2 -> 45.4 (Azahar).
 
 **Tried: raw VIF1 runs merged across DMA chunks.** One R_VIFRAW record for
 ~5 runs: no gain (arena 49.4). Not kept.
+
+**The recompiled code: registers nothing reads again are not stored
+(ps2recomp/liveness.py).** The profile is flat (480 functions; the first is
+3.8 %), so the recompiler's output matters more than any one function.
+regcache32 stored every register changed since to ctx->r at each join, call
+and return. A whole-program backward analysis (what each function reads
+when it starts, what its callers read after it returns; the calling
+convention only for calls through pointers and for the runtime) drops those
+no one reads, and stores only the low word where no one reads the upper
+half: 267 734 stores in the C -> ~167 000, .text of the EE code 14.9 ->
+13.5 MB. PS2RECOMP_LIVE_POISON=1 writes garbage in place of each dropped
+store: that build's frames are the same as without the pass (Free Battle
+5 100 vsyncs, 1 391 frames; the duel route 6 900 vsyncs, 1 961 frames).
+PS2RECOMP_NO_LIVE=1 turns it off. Arena 50.5 -> 53.9 vsync/s, dialogue 49.2
+-> 52.1, Area 1 45.4 -> 46.0 (Azahar).
+
+**Memory accesses (ps2recomp/memform.py, EE_MEMFORM in ee_ops.h).** Each
+load was five instructions: the sum, the range test (two), ctx->ram read
+again (a guest store may alias it), the load. Now the function keeps
+ctx->ram in a local, accesses through sp are not tested (the stacks are in
+RAM) and the test is on the base register, not the sum, so the compiler
+does it once for the accesses that follow each other through one base; the
+host's allocation is padded by the 64 KB an offset can reach. EE .text 13.5
+-> 11.4 MB; the PC frames are the same. Arena 53.9 -> 55.4, dialogue 52.1
+-> 55.4, Area 1 46.0 -> 46.1.

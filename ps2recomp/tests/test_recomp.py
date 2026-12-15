@@ -25,6 +25,8 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
 sys.path.insert(0, PKG)
+# every register is compared, also those nothing would read again
+os.environ["PS2RECOMP_NO_LIVE"] = "1"
 sys.path.insert(0, HERE)
 
 from asm import assemble                     # noqa: E402

@@ -88,6 +88,48 @@ EE_INLINE void ee_wr128(EECtx *c, uint32_t a, const ee_u128 *v) {
     ee_mem_write128_slow(c, a, v);
 }
 
+/*
+ * The accesses as memform.py writes them in the generated functions: `ram`
+ * is the function's own copy of ctx->ram (a store to guest memory may alias
+ * ctx->ram itself as far as the compiler knows, so it read it again for
+ * every access), b the base register and o the offset.
+ *   _s  b is sp, which is always in RAM: no test
+ *   _o  the base is tested, not the sum: one test does for the accesses
+ *       through a base that follow each other. A sum outside RAM from a base
+ *       inside it would take an object across RAM's end: the host's
+ *       allocation has EE_RAM_PAD bytes on each side of it (boot.c).
+ */
+#define EE_MEMFORM(T, N)                                                \
+EE_INLINE T ee_rd##N##_s(const uint8_t *ram, uint32_t a) {              \
+    T v;                                                                \
+    memcpy(&v, ram + a, sizeof v);                                      \
+    return v;                                                           \
+}                                                                       \
+EE_INLINE void ee_wr##N##_s(uint8_t *ram, uint32_t a, T v) {            \
+    memcpy(ram + a, &v, sizeof v);                                      \
+}                                                                       \
+EE_INLINE T ee_rd##N##_o(EECtx *c, const uint8_t *ram, uint32_t b,      \
+                         int32_t o) {                                   \
+    T v;                                                                \
+    if (EE_LIKELY(b < EE_RAM_SIZE)) {                                   \
+        memcpy(&v, ram + b + o, sizeof v);                              \
+        return v;                                                       \
+    }                                                                   \
+    return (T)ee_mem_read_slow(c, b + (uint32_t)o, (int)sizeof v);      \
+}                                                                       \
+EE_INLINE void ee_wr##N##_o(EECtx *c, uint8_t *ram, uint32_t b,         \
+                            int32_t o, T v) {                           \
+    if (EE_LIKELY(b < EE_RAM_SIZE)) {                                   \
+        memcpy(ram + b + o, &v, sizeof v);                              \
+        return;                                                         \
+    }                                                                   \
+    ee_mem_write_slow(c, b + (uint32_t)o, (uint64_t)v, (int)sizeof v);  \
+}
+EE_MEMFORM(uint8_t, 8)
+EE_MEMFORM(uint16_t, 16)
+EE_MEMFORM(uint32_t, 32)
+EE_MEMFORM(uint64_t, 64)
+
 /* SQ / LQ of a register whose low half the function keeps in a local
  * (regcache.py): the same bytes as ee_wr128 / ee_rd128 */
 EE_INLINE void ee_wr128_lh(EECtx *c, uint32_t a, uint64_t lo, uint64_t hi) {
