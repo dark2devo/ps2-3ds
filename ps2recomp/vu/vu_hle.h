@@ -32,6 +32,8 @@ extern "C" {
  *                                                  VU_HLE_MV [| TEXMAT]
  *   | TRANS_MVN TEXGEN_SPHERICAL TRANS_MP SCALE_COLORS
  *                                                  VU_HLE_MV | NRM | TEXGEN
+ *   (or, for EXECUTE_CONVERT_COLOR and TRANS_MVP_SCALE without light,
+ *   TRANS_CONVERT_MVP_SCALE, the two in one module)
  *   [CLIP_TRIANGLESTRIP_ARRAY, CLIP_SHARED's no-clip exit]   (clip)
  *   [FOG_LINEAR]                                   VU_HLE_FOG
  *   VIEWPORT_KICK_END_ARRAY, EXECUTE_ENDSTAGE */
@@ -94,6 +96,7 @@ static inline const VuHleVtx *vu_hle_vtx(const VuHleBatch *b)
 typedef struct VuHleStats {
     uint32_t runs, verts;            /* taken over */
     uint32_t declined, clipped;      /* declined; of which the clip stage would clip */
+    uint32_t flat;                   /* 2D batches left to the microcode */
     uint32_t checked, mismatched;
     uint32_t kind_runs[64];          /* taken (or checked), by kind */
 } VuHleStats;
@@ -104,6 +107,11 @@ extern int vu_hle_mode;
  * clip (the transform runs here to find out; for vu_hle_build, which has
  * no clipping), 0 take them all (a GPU clips) */
 extern int vu_hle_clipcheck;
+/* batches whose matrix gives every vertex the same w (2D: text, HUD): 1
+ * take them, 0 leave them to the microcode (a GPU back end: the chain
+ * truncates positions to 1/16 pixel, a shader does not, and text drawn
+ * texel on pixel loses rows by it) */
+extern int vu_hle_flat;
 extern VuHleStats vu_hle_stats;
 /* where a captured batch goes (mode 1); NULL: nowhere */
 extern void (*vu_hle_emit)(const VuHleBatch *b);

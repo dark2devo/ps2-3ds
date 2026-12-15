@@ -9,6 +9,8 @@
  *   LIGHT_INFINITE_4_MC_AD   4 infinite lights, normals at TOP+1.y
  *   TRANS_MVP_SCALE          positions (TOP+1.x) to clip space, Q = 1/w
  *                            into STQ.z, colours *= qword 29
+ *   TRANS_CONVERT_MVP_SCALE  EXECUTE_CONVERT_COLOR and TRANS_MVP_SCALE in
+ *                            one module (the chain starts with it)
  *   TRANS_MV                 positions to eye space (qwords 0..3)
  *   TRANS_MVN                that, and normals by qwords 8..10
  *   TEXGEN_SPHERICAL         STQ.xy from the eye position and normal
@@ -35,6 +37,7 @@
 
 int vu_hle_mode;
 int vu_hle_clipcheck = 1;
+int vu_hle_flat = 1;
 VuHleStats vu_hle_stats;
 void (*vu_hle_emit)(const VuHleBatch *b);
 int vu_hle_pending;
@@ -45,6 +48,7 @@ int vu_hle_pending;
 #define LIB_CONVERT   0x0c370u
 #define LIB_LIGHT     0x05de0u
 #define LIB_TRANS     0x007e0u      /* TRANS_MVP_SCALE */
+#define LIB_CONVTRANS 0x00c30u      /* TRANS_CONVERT_MVP_SCALE */
 #define LIB_MV        0x01010u
 #define LIB_MVN       0x00e60u
 #define LIB_MP        0x01120u
@@ -253,7 +257,9 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
         return NULL;
     b = vu_hle_buf ? (VuHleBatch *)vu_hle_buf((uint32_t)sizeof(VuHleBatch) + 16u * ns +
                                               (uint32_t)sizeof(VuHleVtx) * (uint32_t)sn + 16u)
-                   : (VuHleBatch *)(void *)cap_buf;
+                   : NULL;
+    if (!b)                     /* none, or no queue (not threaded) */
+        b = (VuHleBatch *)(void *)cap_buf;
     tags = (uint32_t *)(void *)(b + 1);
     for (t = 0; t < ns; t++) {
         uint32_t nl = (uint16_t)m[QWI(pos0 - 16u + t)];
@@ -410,18 +416,20 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
     unsigned kind = 0;
     VuHleBatch *b;
     int clip = 0;
-    if (lib_off != LIB_CONVERT || vu->data_mask != 0x3fffu || vu_hle_pending)
+    if ((lib_off != LIB_CONVERT && lib_off != LIB_CONVTRANS) || vu->data_mask != 0x3fffu || vu_hle_pending)
         return 0;
     vi1 = vu->vi[1];
     for (j = 0; j < 10; j++) {
         e[j] = (uint16_t)m[QWI(vi1 + j)];
         L[j] = lib_at(vu, e[j]);
     }
-    if (L[k] == LIB_LIGHT) {
+    if (lib_off == LIB_CONVERT && L[k] == LIB_LIGHT) {
         kind |= VU_HLE_LIGHT;
         k++;
     }
-    if (L[k] == LIB_TRANS) {
+    if (lib_off == LIB_CONVTRANS) {
+        /* converted and transformed already: the clip stage or on */
+    } else if (L[k] == LIB_TRANS) {
         k++;
     } else {
         if (L[k] == LIB_MV) {
@@ -454,6 +462,11 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
     if (k + 1 >= 10 || L[k] != LIB_VKEA || L[k + 1] != LIB_ENDSTAGE)
         return 0;
     end = k + 1;
+    if (!vu_hle_flat && !(kind & VU_HLE_MV) &&
+        !((m[QWI(4) + 3] | m[QWI(5) + 3] | m[QWI(6) + 3]) & 0x7fffffffu)) {
+        vu_hle_stats.flat++;
+        return 0;
+    }
     b = capture(vu, kind, clip);
     if (!b) {
         vu_hle_stats.declined++;

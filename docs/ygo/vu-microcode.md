@@ -416,6 +416,17 @@ TRANS_MT_NONPROJECTIVE: S, T = qwords 16..19 * (S, T, R, 1), R the third
 word of the unpacked texture coordinate (stale memory where the VIF
 unpacks two: 0 * R).
 
+TRANS_CONVERT_MVP_SCALE (0x00c30) starts a chain too: it is
+EXECUTE_CONVERT_COLOR and TRANS_MVP_SCALE in one module (the same pairs,
+itof0 folded in), with the clip stage, FOG_LINEAR and the end as above;
+kind 00. It made ~77 % of the kicks of a duel's arena (route to vsync
+7500). **Checked** 2026-12-16 on that route: 876 274 batches compared, 0
+differences (269 853 of kind 00); mode 1 with `--threads 2`, 2 266 frames
+byte-identical to `--vu-hle 0`. The game draws its 2D (text boxes, HUD)
+with it as well; a shader does not truncate positions to 1/16 pixel, and
+text loses rows by it, so with `vu_hle_flat` 0 (the 3DS) batches whose
+matrix makes w constant stay with the microcode.
+
 Where the batch goes (`gsvu.c`, record `R_HLE` on the VU thread's queue):
 `gs_hw_hle_hook` if a GPU back end draws it itself, else `vu_hle_build`,
 which makes the packets the chain would have kicked with the fast mode's

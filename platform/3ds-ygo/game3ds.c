@@ -1582,6 +1582,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     if (s_hw && want_hle) {
         vu_hle_mode = 1;
         vu_hle_clipcheck = 0;
+        vu_hle_flat = 0;
     }
     if (s_hw && want_pica_prof)
         gs_pica_set_prof(1);
