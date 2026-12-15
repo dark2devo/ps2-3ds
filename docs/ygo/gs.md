@@ -154,6 +154,29 @@ A pack hit whose blocks are still in place since the same texture was
 put there is not copied again (gs_texpack_unchanged); in Area 1 that is
 rare (463 of 59 213: textures take turns in a shared VRAM area).
 
+**Learnt transfers** (`gs_texlearn`, 3DS default 6144 KB, `texlearn=KB`,
+0 off). The pack only has what was captured; the duel was not, and sent
+~1 900 transfers (27 MB) a second by pixels. A transfer not in the pack is
+kept the second time it comes: its blocks are copied out of VRAM after the
+write, and it is prepared from then on. The least recently used go first,
+but never one used in the last 4096 transfers (a scene larger than the
+budget would only copy them round and round). Only shapes that write whole
+blocks, each once. The duel's whole run learns 283 transfers; 4 MB hold it.
+
+**Put-off copies** (`gs_lazy`, 3DS default on, `texlazy=0` off). Most
+prepared transfers are found in the texture cache by their key, and nothing
+ever reads their blocks in VRAM. So a prepared transfer only notes, per
+block, where its bytes are (and the generation, as a write would). Whoever
+needs the block in VRAM copies it first: `gs_mem_read`/`gs_mem_write`, a
+transfer over part of it, a raw texture decode, the display readback. The
+texture cache's hash and compare read it where it is. Only with the GPU
+back end: the software rasteriser reads VRAM without asking. The "gs
+transfers" line gives the KB put off and the KB copied after all.
+
+Checked with `gshw_replay --stream --learn MB --lazy` on the duel (PC dump,
+7500 fields): everything handed to the back end hashes the same with
+neither, learning, and both, at 3, 4 and 8 MB and two texture budgets.
+
 ## Rasterizer
 
 Coordinates are the GS's: XYZ X/Y unsigned 12.4, minus XYOFFSET; pixel

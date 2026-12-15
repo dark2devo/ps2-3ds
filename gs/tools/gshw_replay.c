@@ -13,6 +13,9 @@
  * (gs_hw_pica.c; TEXMAX as in ygocmc_config.txt: 256 at res=native, 0
  * none) and the hash covers its output, the texels the GPU would get.
  *
+ * --learn MB: transfers learnt (gs_texlearn); --lazy: prepared transfers
+ * copied only when read (gs_lazy_on).
+ *
  * --tex-content: a texture is hashed as its contents wherever it is bound
  * (not at creation, not by handle), so texture caches that bind the same
  * pictures give the same hash however often they decode.
@@ -679,6 +682,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--tags")) want_tags = 1;
         else if (!strcmp(argv[i], "--tex-content")) tex_content = 1;
         else if (!strcmp(argv[i], "--pica") && i + 1 < argc) pica_cap = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--learn") && i + 1 < argc)
+            gs_texlearn((size_t)atoi(argv[++i]) << 20);
+        else if (!strcmp(argv[i], "--lazy")) gs_lazy_on = 1;
         else if (!strcmp(argv[i], "--from") && i + 1 < argc) from_field = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--budget") && i + 1 < argc)
             gs_hw_set_tex_budget((uint32_t)atoi(argv[++i]) << 10);   /* the 3DS: 6144 */
@@ -783,6 +789,14 @@ int main(int argc, char **argv)
         if (from_field >= 0 && f > from_field && (now() - from_t) * 1000.0 / (f - from_field) < best_win)
             best_win = (now() - from_t) * 1000.0 / (f - from_field);
     }
+    if (gs_tp_stats.hits + gs_tp_stats.misses)
+        printf("prepared %llu (%llu in place), not %llu; learnt %llu, %llu KB now; "
+               "blocks noted %llu, copied after all %llu\n",
+               (unsigned long long)gs_tp_stats.hits, (unsigned long long)gs_tp_stats.skips,
+               (unsigned long long)gs_tp_stats.misses, (unsigned long long)gs_tp_stats.learnt,
+               (unsigned long long)gs_tp_stats.learnt_bytes >> 10,
+               (unsigned long long)gs_tp_stats.lazy_blocks,
+               (unsigned long long)gs_tp_stats.lazy_puts);
     {
         const GSHwStats *s = gs_hw_stats();
         printf("%d field(s), %llu prims, %llu triangles in %llu draw calls, %llu states, "

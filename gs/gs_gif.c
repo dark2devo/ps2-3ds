@@ -13,6 +13,7 @@ void gs_init(void)
     free(gs.rd_buf);
     memset(&gs, 0, sizeof gs);
     memset(&gs_mem, 0, sizeof gs_mem);
+    gs_lazy_reset();
     if (!tables) { gs_tables_init(); tables = 1; }
     {
         /* new VRAM and CLUT: no cache entry from before may match */

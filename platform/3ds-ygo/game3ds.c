@@ -495,7 +495,7 @@ typedef struct Snap {
     uint64_t vif1;                  /* prof>=1, threads=2: the VIF1 parser */
     uint64_t trx;                   /* host->local transfer bytes */
     uint64_t tp_hits, tp_bytes, tp_misses, tp_fails;   /* gs_tp_stats */
-    uint64_t tp_skips, tp_hinted;
+    uint64_t tp_skips, tp_hinted, tp_learnt, tp_lazy, tp_puts;
     uint64_t io_ticks[2], io_bytes[2];  /* disc, memory card (rt.io_*) */
     uint32_t io_calls[2];
 } Snap;
@@ -798,6 +798,9 @@ static void snap(Snap *s)
     s->tp_hits = gs_tp_stats.hits;
     s->tp_skips = gs_tp_stats.skips;
     s->tp_hinted = gs_tp_stats.hinted;
+    s->tp_learnt = gs_tp_stats.learnt;
+    s->tp_lazy = gs_tp_stats.lazy_blocks;
+    s->tp_puts = gs_tp_stats.lazy_puts;
     s->tp_bytes = gs_tp_stats.hit_bytes;
     s->tp_misses = gs_tp_stats.misses;
     s->tp_fails = gs_tp_stats.check_fails;
@@ -1008,13 +1011,18 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
            (unsigned long long)(b->pica.clip_overflow - a->pica.clip_overflow));
     if (b->trx != a->trx)
         printf("  gs transfers %s: %llu KB; prepared %llu (%llu KB copied, %llu already "
-               "in place; %llu hashed by the VU thread), not prepared %llu%s\n", what,
+               "in place; %llu hashed by the VU thread), not prepared %llu; learnt %llu (%llu KB "
+               "kept), %llu KB put off, %llu KB of it copied after all%s\n", what,
                (unsigned long long)((b->trx - a->trx) >> 10),
                (unsigned long long)(b->tp_hits - a->tp_hits),
                (unsigned long long)((b->tp_bytes - a->tp_bytes) >> 10),
                (unsigned long long)(b->tp_skips - a->tp_skips),
                (unsigned long long)(b->tp_hinted - a->tp_hinted),
                (unsigned long long)(b->tp_misses - a->tp_misses),
+               (unsigned long long)(b->tp_learnt - a->tp_learnt),
+               (unsigned long long)(gs_tp_stats.learnt_bytes >> 10),
+               (unsigned long long)((b->tp_lazy - a->tp_lazy) >> 2),
+               (unsigned long long)((b->tp_puts - a->tp_puts) >> 2),
                b->tp_fails != a->tp_fails ? ", CHECK FAILED" : "");
     if (b->pica.hle_batches + b->pica.hle_fallback != a->pica.hle_batches + a->pica.hle_fallback)
         printf("  vu hle %s: %llu batches (%llu vertices, %llu uniform sets), %llu as packets; %llu leaving the target (%llu triangles clipped, %llu dropped)\n", what,
@@ -1447,9 +1455,11 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * (the VU thread's core) and "core1limit=N" (the share of core 1 asked
      * for, 5-89; default 89 with vucore=1, else 80); "texpack=0": no
      * prepared textures (gs/gs_texpack.c; else TEXPACK_FILE if there),
-     * "texpack=check": write by pixels too and compare; */
+     * "texpack=check": write by pixels too and compare; "texlearn=KB":
+     * memory for transfers learnt while running (default 6144, 0 off);
+     * "texlazy=0": prepared transfers are copied into VRAM at once; */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
-    int want_texpack = 1;
+    int want_texpack = 1, texlearn_kb = 6144, want_texlazy = 1;
     int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1, hle_test = 0, hle_band = 1, want_coretest = 0;
     FILE *cf = fopen(CONFIG_FILE, "r");
     int have_cfg = cf != NULL;
@@ -1500,6 +1510,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_hle = atoi(line + 6) != 0;
             else if (!strncmp(line, "texpack=check", 13))
                 want_texpack = 2;
+            else if (!strncmp(line, "texlearn=", 9))
+                texlearn_kb = atoi(line + 9);
+            else if (!strncmp(line, "texlazy=", 8))
+                want_texlazy = atoi(line + 8) != 0;
             else if (!strncmp(line, "texpack=", 8))
                 want_texpack = atoi(line + 8) != 0;
             else if (!strncmp(line, "vunative_from=", 14))
@@ -1595,6 +1609,11 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         else if (n != -1)
             printf("texpack: %s not loaded (%d)\n", TEXPACK_FILE, n);
     }
+    if (s_hw && texlearn_kb > 0 && want_texpack != 2) {
+        gs_texlearn((size_t)(texlearn_kb > 16384 ? 16384 : texlearn_kb) << 10);
+        printf("texlearn: up to %d KB\n", texlearn_kb > 16384 ? 16384 : texlearn_kb);
+    }
+    gs_lazy_on = s_hw && want_texlazy;
     /* the GS stage by part ("gst" line): a tick read at each switch,
      * whose own cost is measured here once */
     if (cfg.prof_detail) {

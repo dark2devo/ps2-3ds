@@ -73,6 +73,7 @@ static int readback(uint8_t *rgba, int ow, int oh, int *w, int *h)
     u32 bg = (u32)(gs.bgcolor & 0xffffff);
     int weave;
 
+    gs_lazy_sync();
     *w = ow;
     *h = oh;
     for (i = 0; i < 2; i++) {

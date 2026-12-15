@@ -223,6 +223,14 @@ const gs_stats *gs_get_stats(void);
 int gs_texpack_load(const char *path, int check);
 int gs_texpack_capture(const char *path);
 void gs_texpack_close(void);
+/* Transfers learnt while running: the blocks of a transfer seen a second
+ * time are kept (up to bytes in all, the least recently used go first),
+ * and it is prepared from then on, as if the pack had it. 0: off. */
+void gs_texlearn(size_t bytes);
+/* Prepared transfers are not copied into VRAM but noted per block, and
+ * copied when something reads the block or writes part of it. Only with
+ * the GPU back end (gs_hw.c): the software rasteriser reads VRAM freely. */
+extern int gs_lazy_on;
 /* The transfer hash of n bytes (n a multiple of 16), the same as a
  * host->local transfer of exactly those bytes gets: a thread that has the
  * bytes before the GS stage (the VU thread) hashes them, and the GS stage
@@ -238,6 +246,9 @@ typedef struct gs_texpack_stats {
     uint64_t skips, skip_bytes;     /* hits already in place: not copied */
     uint64_t hinted;                /* transfers hashed before the GS stage */
     uint64_t captured, capture_partial;
+    uint64_t learnt, learnt_hits;   /* textures learnt; hits on them */
+    uint64_t lazy_blocks, lazy_puts;/* blocks noted; copied after all */
+    uint64_t learnt_bytes;          /* kept now */
     uint32_t entries;
     uint64_t bytes;
 } gs_texpack_stats;

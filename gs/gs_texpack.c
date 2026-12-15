@@ -186,66 +186,248 @@ static const TpEntry *tp_find(u64 key)
     return NULL;
 }
 
+/* ---- transfers learnt while running (gs_texlearn) ---- */
+
+/* the blocks of a whole transfer from 0, 0 (offsets from BP), by its
+ * shape; n 0 if it does not write whole blocks, each once */
+#define SHAPES 64
+typedef struct Shape {
+    int psm;
+    u32 bw, w, h, n;
+    int run;                        /* the blocks are one run, in order */
+    u16 *off;
+} Shape;
+static Shape shapes[SHAPES];
+static u32 nshapes;
+
+static const Shape *shape_get(const GSTransfer *t)
+{
+    static u8 seen[GS_BLOCKS / 8];
+    Shape *s;
+    u32 i, n = 0, cw, ch, sh, x, y, twice = 0;
+    for (i = 0; i < nshapes; i++)
+        if (shapes[i].psm == t->psm && shapes[i].bw == t->bw && shapes[i].w == t->w &&
+            shapes[i].h == t->h)
+            return &shapes[i];
+    if (nshapes == SHAPES)
+        return NULL;
+    s = &shapes[nshapes];
+    s->psm = t->psm; s->bw = t->bw; s->w = t->w; s->h = t->h; s->n = 0;
+    gs_blk_geom(t->psm, &cw, &ch, &sh);
+    if (!(t->w & (cw - 1)) && !(t->h & (ch - 1)) && t->w <= 2048 && t->h <= 2048 &&
+        (u64)(t->w / cw) * (t->h / ch) <= GS_BLOCKS) {
+        n = (t->w / cw) * (t->h / ch);
+        s->off = (u16 *)malloc(n * sizeof *s->off);
+        if (!s->off)
+            return NULL;
+        memset(seen, 0, sizeof seen);
+        i = 0;
+        for (y = 0; y < t->h; y += ch)
+            for (x = 0; x < t->w; x += cw) {
+                u32 b = (gs_mem_addr(t->psm, 0, t->bw, (int)x, (int)y) >> sh) &
+                        (GS_BLOCKS - 1);
+                twice |= seen[b >> 3] >> (b & 7) & 1u;
+                seen[b >> 3] |= (u8)(1u << (b & 7));
+                s->off[i++] = (u16)b;
+            }
+        if (!twice) {
+            /* in the blocks' order: one copy where they are one run */
+            u32 k = 0;
+            for (i = 0; i < GS_BLOCKS; i++)
+                if (seen[i >> 3] >> (i & 7) & 1)
+                    s->off[k++] = (u16)i;
+            s->run = s->off[n - 1] - s->off[0] + 1u == n;
+            s->n = n;
+        }
+    }
+    nshapes++;
+    return s;
+}
+
+typedef struct Learnt {
+    u64 key;
+    const Shape *s;
+    u8 *data;
+    u32 used;
+    struct Learnt *next;            /* in its bucket */
+} Learnt;
+#define LBUCKETS 1024
+#define LSEEN 4096
+static Learnt *lt[LBUCKETS];
+static size_t lt_budget, lt_bytes;
+static u32 lt_tick, lt_seen[LSEEN]; /* keys seen once (their low words) */
+
+void gs_texlearn(size_t bytes)
+{
+    lt_budget = bytes;
+    if (bytes)
+        gs_texpack_on = 1;
+}
+
+static Learnt *lt_find(u64 key)
+{
+    Learnt *e;
+    for (e = lt[(u32)(key >> 32) % LBUCKETS]; e; e = e->next)
+        if (e->key == key)
+            return e;
+    return NULL;
+}
+
+/* the least recently used one out; 0 if it is in use (within the last
+ * LIVE prepared transfers: some frames): the scene's textures are more
+ * than the budget, and learning would only copy them round and round */
+#define LIVE 4096
+static int lt_evict(void)
+{
+    Learnt **pv = NULL, **p, *v;
+    u32 i;
+    for (i = 0; i < LBUCKETS; i++)
+        for (p = &lt[i]; *p; p = &(*p)->next)
+            if (!pv || lt_tick - (*p)->used > lt_tick - (*pv)->used)
+                pv = p;
+    if (!pv || lt_tick - (*pv)->used < LIVE)
+        return 0;
+    v = *pv;
+    for (i = 0; gs_lazy_n && i < GS_BLOCKS; i++)
+        if (gs_lazy[i] >= v->data && gs_lazy[i] < v->data + v->s->n * 256u)
+            gs_lazy_put(i);
+    lt_bytes -= v->s->n * 256u;
+    *pv = v->next;
+    free(v->data);
+    free(v);
+    return 1;
+}
+
+/* a transfer just written to VRAM pixel by pixel */
+static void lt_learn(const GSTransfer *t, u64 key)
+{
+    u32 *sn = &lt_seen[(u32)(key ^ key >> 32) % LSEEN], i;
+    const Shape *s;
+    Learnt *e;
+    if (!lt_budget)
+        return;
+    lt_tick++;
+    if (*sn != (u32)key) {
+        *sn = (u32)key;
+        return;
+    }
+    s = shape_get(t);
+    if (!s || !s->n || s->n * 256u > lt_budget / 4u || lt_find(key))
+        return;
+    while (lt_bytes + s->n * 256u > lt_budget)
+        if (!lt_evict())
+            return;
+    e = (Learnt *)malloc(sizeof *e);
+    if (!e)
+        return;
+    e->data = (u8 *)malloc(s->n * 256u);
+    if (!e->data) {
+        free(e);
+        return;
+    }
+    for (i = 0; i < s->n; i++)
+        qcpy(e->data + i * 256u,
+             gs_mem.b + ((t->bp + s->off[i]) & (GS_BLOCKS - 1)) * 256u, 256);
+    e->key = key;
+    e->s = s;
+    e->used = lt_tick;
+    i = (u32)(key >> 32) % LBUCKETS;
+    e->next = lt[i];
+    lt[i] = e;
+    lt_bytes += s->n * 256u;
+    gs_tp_stats.learnt++;
+    gs_tp_stats.learnt_bytes = lt_bytes;
+}
+
+/* ---- prepared transfers, from the pack or learnt ---- */
+
+typedef struct Prep {
+    const u16 *off;
+    const u8 *d;
+    u32 n;
+    int run;
+} Prep;
+
+static int prep_get(const GSTransfer *t, u64 key, Prep *p)
+{
+    const TpEntry *e = tp_buf ? tp_find(key) : NULL;
+    Learnt *l;
+    if (e && e->psm == (u32)t->psm && e->bw == t->bw && e->w == t->w && e->h == t->h) {
+        if (tp_check)
+            chk_e = e;
+        p->off = (const u16 *)(const void *)(tp_buf + e->offs);
+        p->d = tp_buf + e->data;
+        p->n = e->nblk;
+        p->run = (int)e->run;
+        return 1;
+    }
+    l = lt_budget ? lt_find(key) : NULL;
+    if (l && l->s->psm == t->psm && l->s->bw == t->bw && l->s->w == t->w &&
+        l->s->h == t->h) {
+        l->used = ++lt_tick;
+        p->off = l->s->off;
+        p->d = l->data;
+        p->n = l->s->n;
+        p->run = l->s->run;
+        gs_tp_stats.learnt_hits++;
+        return 1;
+    }
+    return 0;
+}
+
 int gs_texpack_blit(const GSTransfer *t, u64 key)
 {
-    const TpEntry *e;
-    const u16 *bo;
-    const u8 *d;
+    Prep p;
     u32 i, bp = t->bp;
     chk_e = NULL;
-    if (!tp_buf)
-        return 0;
-    e = tp_find(key);
-    if (!e || e->psm != (u32)t->psm || e->bw != t->bw || e->w != t->w ||
-        e->h != t->h) {
+    if (!prep_get(t, key, &p)) {
         gs_tp_stats.misses++;
         return 0;
     }
-    bo = (const u16 *)(const void *)(tp_buf + e->offs);
-    d = tp_buf + e->data;
-    if (tp_check) {
+    gs_tp_stats.hits++;
+    if (tp_check)
         /* written by pixels all the same; compared in gs_texpack_record */
-        chk_e = e;
-        gs_tp_stats.hits++;
         return 0;
-    }
-    if (e->run && ((bp + bo[0]) & (GS_BLOCKS - 1)) + e->nblk <= GS_BLOCKS) {
-        u32 b0 = (bp + bo[0]) & (GS_BLOCKS - 1);
-        gs_tp_copy(gs_mem.b + b0 * 256u, d, e->nblk * 256u);
-        for (i = 0; i < e->nblk; i++)
+    if (gs_lazy_on && gs_hw_on) {
+        u32 noted = 0;
+        for (i = 0; i < p.n; i++) {
+            u32 b = (bp + p.off[i]) & (GS_BLOCKS - 1);
+            noted += !gs_lazy[b];
+            gs_lazy[b] = p.d + i * 256u;
+            gs_blk_touch(b);
+        }
+        gs_lazy_n += noted;
+        gs_tp_stats.lazy_blocks += p.n;
+    } else if (p.run && ((bp + p.off[0]) & (GS_BLOCKS - 1)) + p.n <= GS_BLOCKS) {
+        u32 b0 = (bp + p.off[0]) & (GS_BLOCKS - 1);
+        gs_tp_copy(gs_mem.b + b0 * 256u, p.d, p.n * 256u);
+        for (i = 0; i < p.n; i++)
             gs_blk_touch(b0 + i);
     } else {
-        for (i = 0; i < e->nblk; i++) {
-            u32 b = (bp + bo[i]) & (GS_BLOCKS - 1);
-            qcpy(gs_mem.b + b * 256u, d + i * 256u, 256);
+        for (i = 0; i < p.n; i++) {
+            u32 b = (bp + p.off[i]) & (GS_BLOCKS - 1);
+            qcpy(gs_mem.b + b * 256u, p.d + i * 256u, 256);
             gs_blk_touch(b);
         }
     }
-    gs_tp_stats.hits++;
-    gs_tp_stats.hit_bytes += (u64)e->nblk * 256u;
+    gs_tp_stats.hit_bytes += (u64)p.n * 256u;
     return 1;
 }
 
 int gs_texpack_unchanged(const GSTransfer *t, u64 key, u32 g)
 {
-    const TpEntry *e;
-    const u16 *bo;
+    Prep p;
     u32 i, bp = t->bp;
-    if (!tp_buf || tp_check)
+    if (tp_check || !prep_get(t, key, &p))
         return 0;
-    e = tp_find(key);
-    if (!e || e->psm != (u32)t->psm || e->bw != t->bw || e->w != t->w ||
-        e->h != t->h)
-        return 0;
-    bo = (const u16 *)(const void *)(tp_buf + e->offs);
-    for (i = 0; i < e->nblk; i++) {
-        u32 b = (bp + bo[i]) & (GS_BLOCKS - 1);
+    for (i = 0; i < p.n; i++) {
+        u32 b = (bp + p.off[i]) & (GS_BLOCKS - 1);
         if (gs_blk_gen[b] > g || gs_page_cgen[b >> 5] > g)
             return 0;
     }
     gs_tp_stats.hits++;
     gs_tp_stats.skips++;
-    gs_tp_stats.skip_bytes += (u64)e->nblk * 256u;
+    gs_tp_stats.skip_bytes += (u64)p.n * 256u;
     return 1;
 }
 
@@ -285,7 +467,11 @@ void gs_texpack_record(const GSTransfer *t, u64 key)
             }
         chk_e = NULL;
     }
-    if (!cap_f || !gs_texpack_psm_ok(t->psm))
+    if (!gs_texpack_psm_ok(t->psm))
+        return;
+    if (!tp_check)
+        lt_learn(t, key);
+    if (!cap_f)
         return;
     for (i = 0; i < cap_n; i++)
         if (cap_seen[i] == key)

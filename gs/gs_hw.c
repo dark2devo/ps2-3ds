@@ -365,7 +365,10 @@ static u32 tex_blocks(int psm, u32 bw, int tw, int th)
 
 static const u32 *blk_ptr(u32 bp, u32 i)
 {
-    return gs_mem.w + (size_t)((bp + tb_rel[i]) & (NBLOCKS - 1)) * (BLOCK_BYTES / 4);
+    u32 b = (bp + tb_rel[i]) & (NBLOCKS - 1);
+    /* a block not copied into VRAM yet is read where it is */
+    if (gs_lazy[b]) return (const u32 *)(const void *)gs_lazy[b];
+    return gs_mem.w + (size_t)b * (BLOCK_BYTES / 4);
 }
 
 /* the newest write to the blocks of the texture (psm, bw, tw, th) at bp
@@ -1377,6 +1380,7 @@ void gs_hw_flush(void) { if (be) batch_close(); }
 void gs_hw_set_backend(const GSHwBackend *b)
 {
     int i;
+    gs_lazy_sync();             /* (the software rasteriser reads VRAM) */
     if (be) {
         batch_close();
         for (i = 0; i < NHT; i++) if (ht[i].h) tex_drop(&ht[i]);

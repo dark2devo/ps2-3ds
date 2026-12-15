@@ -57,6 +57,22 @@ static inline void gs_blk_touch(u32 blk)
 }
 void gs_pages_touch_all(void);
 
+/* Blocks a prepared transfer has "written" that are not in gs_mem yet
+ * (gs_lazy_on): their 256 bytes, NULL for the rest. Whoever reads a block
+ * or writes part of it calls one of these first; gs_mem_read and
+ * gs_mem_write do. */
+extern const u8 *gs_lazy[GS_BLOCKS];
+extern u32 gs_lazy_n;                   /* how many */
+void gs_lazy_put(u32 blk);              /* copy block blk (it is noted) */
+static inline void gs_lazy_blk(u32 blk)
+{
+    if (gs_lazy[blk & (GS_BLOCKS - 1)]) gs_lazy_put(blk & (GS_BLOCKS - 1));
+}
+void gs_blk_geom(int psm, u32 *bw, u32 *bh, u32 *sh);
+void gs_lazy_rect(int psm, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h);
+void gs_lazy_sync(void);                /* all of them */
+void gs_lazy_reset(void);               /* forget them (VRAM cleared) */
+
 /* Addresses. bp: block pointer (256-byte units), bw: buffer width in 64
  * pixel units. Coordinates wrap at 2048 like the hardware's 11-bit ones. */
 static inline u32 gs_a32(u16 (*t)[64], u32 bp, u32 bw, u32 x, u32 y)

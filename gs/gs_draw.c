@@ -256,6 +256,7 @@ const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h)
     e->gen = gs_gen++;
     e->used = ++tc_tick;
     gs_tc_texels += (u64)w * (u64)h;
+    gs_lazy_rect(psm, bp, bw, 0, 0, (u32)w, (u32)h);
     for (v = 0; v < h; v++)
         for (u = 0; u < w; u++) {
             u32 r = raw_texel(psm, bp, bw, u, v), k = ((u32)v << tw) | (u32)u;

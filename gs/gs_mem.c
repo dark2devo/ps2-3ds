@@ -37,6 +37,7 @@
 #include <string.h>
 
 #include "gs_internal.h"
+#include "../ps2rt/qcpy.h"
 
 union gs_vram_u gs_mem;
 
@@ -111,7 +112,7 @@ void gs_pages_touch_all(void)
 }
 
 /* the caller may write anywhere through the pointer */
-uint8_t *gs_vram(void) { gs_pages_touch_all(); return gs_mem.b; }
+uint8_t *gs_vram(void) { gs_lazy_sync(); gs_pages_touch_all(); return gs_mem.b; }
 
 int gs_psm_bits(int psm)
 {
@@ -143,9 +144,66 @@ uint32_t gs_mem_addr(int psm, uint32_t bp, uint32_t bw, int x, int y)
     }
 }
 
+/* ---- blocks not copied yet (gs_internal.h, gs_lazy) ---- */
+
+int gs_lazy_on;
+const u8 *gs_lazy[GS_BLOCKS];
+u32 gs_lazy_n;
+
+void gs_lazy_put(u32 blk)
+{
+    qcpy(gs_mem.b + blk * 256u, gs_lazy[blk], 256);
+    gs_lazy[blk] = NULL;
+    gs_lazy_n--;
+    gs_tp_stats.lazy_puts++;
+}
+
+/* the width and height of a block in pixels, and the shift from
+ * gs_mem_addr's units to blocks */
+void gs_blk_geom(int psm, u32 *bw, u32 *bh, u32 *sh)
+{
+    switch (gs_psm_bits(psm)) {
+    case 16: *bw = 16; *bh = 8; *sh = 7; break;
+    case 8: *bw = 16; *bh = 16; *sh = 8; break;
+    case 4: *bw = 32; *bh = 16; *sh = 9; break;
+    default: *bw = 8; *bh = 8; *sh = 6; break;
+    }
+}
+
+void gs_lazy_rect(int psm, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h)
+{
+    u32 cw, ch, sh, x, y;
+    if (!gs_lazy_n || !w || !h) return;
+    gs_blk_geom(psm, &cw, &ch, &sh);
+    for (y = y0 & ~(ch - 1); y < y0 + h; y += ch)
+        for (x = x0 & ~(cw - 1); x < x0 + w; x += cw)
+            gs_lazy_blk(gs_mem_addr(psm, bp, bw, (int)x, (int)y) >> sh);
+}
+
+void gs_lazy_sync(void)
+{
+    u32 i;
+    for (i = 0; gs_lazy_n && i < GS_BLOCKS; i++) gs_lazy_blk(i);
+}
+
+void gs_lazy_reset(void)
+{
+    memset(gs_lazy, 0, sizeof gs_lazy);
+    gs_lazy_n = 0;
+}
+
+static inline void lazy_addr(int psm, u32 a)
+{
+    u32 cw, ch, sh;
+    if (!gs_lazy_n) return;
+    gs_blk_geom(psm, &cw, &ch, &sh);
+    gs_lazy_blk(a >> sh);
+}
+
 uint32_t gs_mem_read(int psm, uint32_t bp, uint32_t bw, int x, int y)
 {
     u32 a = gs_mem_addr(psm, bp, bw, x, y);
+    lazy_addr(psm, a);
     switch (psm) {
     case GS_PSMCT32: case GS_PSMZ32: return gs_mem.w[a];
     case GS_PSMCT24: case GS_PSMZ24: return gs_mem.w[a] & 0xffffffu;
@@ -162,6 +220,7 @@ uint32_t gs_mem_read(int psm, uint32_t bp, uint32_t bw, int x, int y)
 void gs_mem_write(int psm, uint32_t bp, uint32_t bw, int x, int y, uint32_t v)
 {
     u32 a = gs_mem_addr(psm, bp, bw, x, y);
+    lazy_addr(psm, a);
     switch (psm) {
     case GS_PSMCT32: case GS_PSMZ32: gs_mem.w[a] = v; break;
     case GS_PSMCT24: case GS_PSMZ24:
@@ -715,6 +774,8 @@ static void trx_write(GSTransfer *t, const u8 *d, size_t n)
 {
     size_t i = 0;
     int bits = trx_bits(t->psm);
+    if (!t->x && !t->y && !t->npend)    /* the first of the transfer */
+        gs_lazy_rect(t->psm, t->bp, t->bw, t->x0, t->y0, t->w, t->h);
     switch (bits) {
     case 32:
         if (t->psm == GS_PSMCT32) {

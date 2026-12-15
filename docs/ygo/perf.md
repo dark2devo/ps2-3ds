@@ -2025,3 +2025,10 @@ main thread the bound: the VIF1 parse cache again gave nothing (44.81),
 and the four HLE functions of a902b85/163d4b7 gave nothing measurable
 in the long window (33.38 with, 33.36 without; that window is VU/GS
 bound). Reaching 30 fps needs ~33 % off all three threads.
+
+**Learnt transfers and put-off copies (gs.md, "Prepared textures"): duel
+arena 33.5 -> 42.3 vsync/s in Azahar**, Area 1 unchanged (39.8). Uploads
+30.9 % -> 3.2 % of the GS thread; of 31 MB a second 0.7 MB are still
+copied. The GS thread now has ~11 % idle there and the VU thread ~33 %:
+in Azahar the main thread is the bound (99.7 % busy, no waits; VIF1 DMA
+20 % of it). Not measured on hardware yet.
