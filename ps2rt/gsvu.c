@@ -545,7 +545,10 @@ static void ee_wait(uint32_t target, int full)
 static void q1_publish(uint32_t head)
 {
     __atomic_store_n(&q1.head, head, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&vu_sleeping, __ATOMIC_SEQ_CST)) {
+    /* one signal a sleep: the VU thread takes a while to wake, and each
+     * record published meanwhile would signal again (a kernel call) */
+    if (__atomic_load_n(&vu_sleeping, __ATOMIC_SEQ_CST) &&
+        __atomic_exchange_n(&vu_sleeping, 0, __ATOMIC_SEQ_CST)) {
         EE_PROF_TAG_BEGIN(EE_TAG_WAKE);
         rt.gs_thread->event_signal(ev_work);
         EE_PROF_TAG_END();
@@ -605,8 +608,9 @@ static void q2_publish(void)
         return;
     __atomic_store_n(&q2.head, q2_head, __ATOMIC_SEQ_CST);
     if (gs_own) {
-        if (__atomic_load_n(&gss_sleeping, __ATOMIC_SEQ_CST))
-            rt.gs_thread->event_signal(ev_gs);
+        if (__atomic_load_n(&gss_sleeping, __ATOMIC_SEQ_CST) &&
+            __atomic_exchange_n(&gss_sleeping, 0, __ATOMIC_SEQ_CST))
+            rt.gs_thread->event_signal(ev_gs);      /* (as q1_publish) */
     } else if (__atomic_load_n(&ee_waiting, __ATOMIC_SEQ_CST)) {
         rt.gs_thread->event_signal(ev_done);
     }

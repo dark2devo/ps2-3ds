@@ -23,3 +23,6 @@
 001d9a20  # sceVu0UnitMatrix (hle_vu0.c)
 001dbe00  # quaternion to rotation matrix (hle_vu0.c)
 001db8c0  # vectors through a matrix (hle_vu0.c)
+002a5f60  # __floatdisf (hle_float.c)
+002a6300  # __fixsfdi (hle_float.c)
+002a64e8  # __fixunssfsi (hle_float.c)

@@ -33,6 +33,12 @@ void hle_001dbe00(EECtx *ctx);
 void orig_001dbe00(EECtx *ctx);
 void hle_001db8c0(EECtx *ctx);
 void orig_001db8c0(EECtx *ctx);
+void hle_002a5f60(EECtx *ctx);
+void orig_002a5f60(EECtx *ctx);
+void hle_002a6300(EECtx *ctx);
+void orig_002a6300(EECtx *ctx);
+void hle_002a64e8(EECtx *ctx);
+void orig_002a64e8(EECtx *ctx);
 void orig_002b6c80(EECtx *ctx);
 
 #endif

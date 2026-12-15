@@ -2043,3 +2043,28 @@ compares its uniforms. Arena: hle 41.6 -> 34.0 % of the GS thread, which
 is now 16 % idle (the arena's rate is the main thread's: 42.2); Area 1
 39.8 -> 43.0 vsync/s. Screenshots: the same as vuhle=0 but for 28-92 of
 96 000 pixels, as before.
+
+**Palettes known by their transfer (gs_clut_load, gs_hw.c palette()).**
+XGKICK_GS's register packets cost 41 us each (Azahar): a TEX0 write read
+the CLUT's 256 entries through gs_mem_read, then the palette was built and
+hashed. CT32 CSM1 entries are now read straight from their four blocks; a
+palette sent whole is known by its transfer's hash, so the same one is not
+read again and its palette hash is looked up (the palette itself is made
+only for a decode). Exact (gshw_replay hashes). Arena: kick 30.8 -> 21.6 %
+of the GS thread, which is then 27 % idle. Empty GIFtags (the clip stage's
+end, ~10 % of the kicks) are no longer queued.
+
+**The C library's int/float conversions (ps2rt/hle_float.c): the duel's
+main thread was 17.8 % software doubles.** With the PROF=1 sampler on the
+arena (vsyncs 6350-6950): 0023d600 (animation keys) calls __floatdisf twice
+a key, 15.3 %. __floatdisf, __fixsfdi and __fixunssfsi in C. The PC runs
+the originals beside them with PS2RT_HLE_CHECK=float: 1 769 472 calls, 0
+differ (the rounding must be done in integers: the FPU is set to round
+toward zero, the library rounds to nearest).
+
+**One wake-up a sleep.** Each record published while the VU thread was
+still waking signalled it again: ~10 000 kernel calls a second, 3 % of the
+main thread; now ~180. The same for the GS thread.
+
+Both together: arena 42.1 -> 49.7 vsync/s, Area 1 43.2 -> 45.2, menus 133
+-> 146 (Azahar).
