@@ -2068,3 +2068,15 @@ main thread; now ~180. The same for the GS thread.
 
 Both together: arena 42.1 -> 49.7 vsync/s, Area 1 43.2 -> 45.2, menus 133
 -> 146 (Azahar).
+
+**Small library functions and the GS register packets in C
+(ps2rt/hle_lib.c).** memcpy (2.5 % of the arena's main thread), memset, the
+four 64-bit divisions, and the two functions that write the game's cached
+GS registers as a GIF packet (0024d6b0, 0024db90: 3.3 %). Their loops'
+cycles are counted as before and due events come at the same cycle, so the
+PC run is the same to the bit: 1 391 frames of the Free Battle run, 0
+differ; PS2RT_HLE_CHECK=lib: 1.18 M calls, 0 differ. Arena 49.7 -> 50.5
+vsync/s, dialogue 47.8 -> 49.2, Area 1 45.2 -> 45.4 (Azahar).
+
+**Tried: raw VIF1 runs merged across DMA chunks.** One R_VIFRAW record for
+~5 runs: no gain (arena 49.4). Not kept.

@@ -39,6 +39,22 @@ void hle_002a6300(EECtx *ctx);
 void orig_002a6300(EECtx *ctx);
 void hle_002a64e8(EECtx *ctx);
 void orig_002a64e8(EECtx *ctx);
+void hle_0029ba08(EECtx *ctx);
+void orig_0029ba08(EECtx *ctx);
+void hle_0029bbbc(EECtx *ctx);
+void orig_0029bbbc(EECtx *ctx);
+void hle_002a46a8(EECtx *ctx);
+void orig_002a46a8(EECtx *ctx);
+void hle_002a4d40(EECtx *ctx);
+void orig_002a4d40(EECtx *ctx);
+void hle_002a53d0(EECtx *ctx);
+void orig_002a53d0(EECtx *ctx);
+void hle_002a5950(EECtx *ctx);
+void orig_002a5950(EECtx *ctx);
+void hle_0024d6b0(EECtx *ctx);
+void orig_0024d6b0(EECtx *ctx);
+void hle_0024db90(EECtx *ctx);
+void orig_0024db90(EECtx *ctx);
 void orig_002b6c80(EECtx *ctx);
 
 #endif
