@@ -199,24 +199,57 @@ static void th_join(void)
     s_gs_th = NULL;
 }
 
+/* the threads' events: one-shot. A LightEvent by default; "evpoll=N"
+ * (microseconds): a flag the waiter polls, sleeping N us between looks,
+ * so a signal is a store and no kernel call (run 21: with LightEvents
+ * the GS thread lost ~27 ms in ~20 of its signals a second, half its
+ * time). Signals timed by the signalling thread (prof) */
+typedef struct {
+    LightEvent le;
+    u32 flag;
+} Ev;
+static u32 s_ev_poll_us;
+static volatile u32 s_sig_n[4];
+static volatile u64 s_sig_t[4], s_sig_max[4];
+
 static void *ev_new(void)
 {
-    LightEvent *e = (LightEvent *)malloc(sizeof *e);
-    if (e)
-        LightEvent_Init(e, RESET_ONESHOT);
+    Ev *e = (Ev *)malloc(sizeof *e);
+    if (e) {
+        LightEvent_Init(&e->le, RESET_ONESHOT);
+        e->flag = 0;
+    }
     return e;
 }
 
-static void ev_signal(void *e)
+static void ev_signal(void *p)
 {
-    LightEvent_Signal((LightEvent *)e);
+    Ev *e = (Ev *)p;
+    if (s_ev_poll_us) {
+        __atomic_store_n(&e->flag, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
+    u64 t0 = svcGetSystemTick();
+    LightEvent_Signal(&e->le);
+    u64 d = svcGetSystemTick() - t0;
+    int k = t_slot;
+    s_sig_n[k]++;
+    s_sig_t[k] += d;
+    if (d > s_sig_max[k])
+        s_sig_max[k] = d;
 }
 
-static void ev_wait(void *e)
+static void ev_wait(void *p)
 {
+    Ev *e = (Ev *)p;
     int k = t_slot;
     s_ev_at[k] = e;
-    LightEvent_Wait((LightEvent *)e);
+    if (s_ev_poll_us) {
+        while (!__atomic_exchange_n(&e->flag, 0, __ATOMIC_SEQ_CST))
+            svcSleepThread((s64)s_ev_poll_us * 1000);
+    } else {
+        LightEvent_Wait(&e->le);
+    }
     s_ev_at[k] = NULL;
     s_ev_n[k]++;
 }
@@ -950,6 +983,20 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                            (unsigned)(s_ev_n[2] - evp[2]), (unsigned)(s_ev_n[3] - evp[3]));
                     for (int k = 0; k < 4; k++)
                         evp[k] = s_ev_n[k];
+                    /* signals by the signalling thread: number, time, the longest */
+                    static u32 sgp[4];
+                    static u64 stp[4];
+                    static const char *const tn[4] = { "main", "VU", "GS", "sound" };
+                    printf("  event signals last s:");
+                    for (int k = 0; k < 4; k++) {
+                        printf(" %s %u (%.1f%%, max %.2f ms)", tn[k], (unsigned)(s_sig_n[k] - sgp[k]),
+                               (double)(s_sig_t[k] - stp[k]) * 100 / wall,
+                               (double)s_sig_max[k] * 1000 / (double)TICKS_PER_SEC);
+                        sgp[k] = s_sig_n[k];
+                        stp[k] = s_sig_t[k];
+                        s_sig_max[k] = 0;
+                    }
+                    printf("%s\n", s_ev_poll_us ? " (evpoll: not timed)" : "");
                 }
             }
             printf("  gpu %s: %u draw calls\n", what,
@@ -1303,6 +1350,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 s_gss_want = atoi(line + 7) == 1 ? 1 : 2;
             else if (!strncmp(line, "vucore=", 7))
                 s_vu_want = atoi(line + 7) == 1 ? 1 : 2;
+            else if (!strncmp(line, "evpoll=", 7))
+                s_ev_poll_us = (u32)atoi(line + 7);
             else if (!strncmp(line, "core1limit=", 11))
                 s_core1_want = atoi(line + 11);
             else if (!strncmp(line, "prof=1", 6))
@@ -1397,6 +1446,9 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     gs_pica_set_mip(want_mip);
     gs_pica_set_hle_test(hle_test);
     gs_pica_set_hle_band(hle_band);
+    if (s_ev_poll_us)
+        printf("config: evpoll %lu (thread events polled every %lu us, no kernel wake-ups)\n",
+               (unsigned long)s_ev_poll_us, (unsigned long)s_ev_poll_us);
     if (hle_band != 1)
         printf("config: hleband %d (VU HLE batches drawn within %d times the target)\n", hle_band, hle_band);
     if (hle_test)
