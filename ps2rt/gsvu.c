@@ -1110,6 +1110,14 @@ static void kick_queue(const VUState *vu, size_t start)
     uint32_t n = (uint32_t)kick_len(vu->mem.b, start, &sig);
     if (sig)
         fs_mark(fs_cur, FS_SIG);
+    /* a GIFtag with EOP, no loops and no PRIM: nothing for the GS (the
+     * clip stage's end; ~10 % of the duel's kicks) */
+    if (n == 1) {
+        uint32_t w[2];
+        memcpy(w, vu->mem.b + start * 16, sizeof w);
+        if ((w[0] & 0xffffu) == 0x8000u && !((w[1] >> 14) & 1u))
+            return;
+    }
     uint32_t size = 16u + n * 16u, first = 1024u - (uint32_t)start;
     uint8_t *p = q2_reserve(size);
     QHdr *h = (QHdr *)(void *)p;
