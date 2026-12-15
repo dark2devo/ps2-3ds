@@ -299,6 +299,12 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.clock = cfg->clock;
     rt.clock_hz = cfg->clock ? cfg->clock_hz : 0;
     rt.prof_detail = cfg->clock && cfg->prof_detail;
+    if (rt.prof_detail && rt.clock_hz) {
+        /* the GS thread's gaps between queue records by size (gsvu.c) */
+        rt.prof_gap_t[0] = rt.clock_hz / 500000u;    /* 2 us */
+        rt.prof_gap_t[1] = rt.clock_hz / 100000u;    /* 10 us */
+        rt.prof_gap_t[2] = rt.clock_hz / 10000u;     /* 100 us */
+    }
     rt.gs_thread = cfg->gs_thread;
     rt.gs_stage_thread = cfg->gs_thread && cfg->gs_thread->start_gs &&
                          cfg->gs_stage_thread;

@@ -218,10 +218,13 @@ typedef struct Rt {
     uint64_t prof_rec[16], prof_rec_other[16];
     uint32_t prof_rec_n[16];
     /* gaps between one record's end and the next one's start (the GS
-     * thread asleep between them not counted) of 100 us and more: their
-     * time and number; prof_gap_us the threshold, set by the platform */
-    uint64_t prof_gap, prof_gap_ticks;
-    uint32_t prof_gap_n;
+     * thread asleep between them not counted), by size: under
+     * prof_gap_t[0], [1], [2] and the rest (thresholds set at boot
+     * from clock_hz with prof_detail; none set, none counted): their time and number; their
+     * time by the record before them; and of it, the time from a
+     * record's end to q2_run's return (its wake-up signals) */
+    uint64_t prof_gapb[4], prof_gap_t[3], prof_gap_after[16], prof_gap_sig;
+    uint32_t prof_gapb_n[4];
 
     /* disc and memory-card I/O (rt_io_begin/rt_io_end), with a clock and
      * clock_hz: host time, bytes and calls per kind (RT_IO_*), and one

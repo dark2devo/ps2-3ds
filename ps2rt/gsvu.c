@@ -379,6 +379,7 @@ static int q2_ready(void)
 static uint32_t tkh[GS_TRX_HINTS][4], tkh_n;
 
 static uint64_t rec_end;    /* the last record's end (prof), 0 after a sleep */
+static unsigned rec_ty;     /* and its type */
 
 static int q2_run(void)
 {
@@ -392,9 +393,13 @@ static int q2_run(void)
     if (gs_own && gs_prof_clock) {
         pt0 = gs_prof_clock();
         po0 = gs_cat_other_at(pt0);
-        if (rec_end && rt.prof_gap_ticks && pt0 - rec_end >= rt.prof_gap_ticks) {
-            rt.prof_gap += pt0 - rec_end;
-            rt.prof_gap_n++;
+        if (rec_end && rt.prof_gap_t[0]) {
+            uint64_t g = pt0 - rec_end;
+            int b = g < rt.prof_gap_t[0] ? 0 : g < rt.prof_gap_t[1] ? 1 :
+                    g < rt.prof_gap_t[2] ? 2 : 3;
+            rt.prof_gapb[b] += g;
+            rt.prof_gapb_n[b]++;
+            rt.prof_gap_after[rec_ty] += g;
         }
     }
     switch (h->type) {
@@ -445,6 +450,7 @@ static int q2_run(void)
         rt.prof_rec_other[pty] += gs_cat_other_at(t) - po0;
         rt.prof_rec_n[pty]++;
         rec_end = t;
+        rec_ty = pty;
     }
     tail += h->size;
     __atomic_store_n(&q2.tail, tail, __ATOMIC_SEQ_CST);
@@ -457,6 +463,8 @@ static int q2_run(void)
         (int32_t)(tail - __atomic_load_n(&vu_space_target, __ATOMIC_SEQ_CST))
             >= 0)
         rt.gs_thread->event_signal(ev_space);
+    if (pt0 && rt.prof_gap_t[0])
+        rt.prof_gap_sig += gs_prof_clock() - rec_end;
     return 1;
 }
 
