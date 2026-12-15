@@ -126,6 +126,9 @@ static void set_fpscr(void);
 /* for stall reports: which event each thread waits for (0 main, 1 VU
  * thread, 2 GS thread, 3 sound thread), and how many waits it has done */
 static __thread int t_slot;
+/* the core each thread (t_slot) was last seen on: at its start and at
+ * each event wait; logged with the event waits */
+static volatile s32 s_th_cpu[4] = { -1, -1, -1, -1 };
 static void *volatile s_ev_at[4];
 static volatile u32 s_ev_n[4];
 
@@ -157,10 +160,74 @@ static void core1_limit(void)
            (unsigned long)got);
 }
 
+/* "coretest=1": at boot, spin threads count for 250 ms on core 1 alone,
+ * core 2 alone, then both at once (the VU and GS threads' priorities):
+ * two cores of their own give each the same count together as alone */
+static volatile u32 s_ct_go, s_ct_stop;
+static volatile u64 s_ct_n[2];
+static volatile s32 s_ct_cpu[2];
+
+static void ct_spin(void *arg)
+{
+    int i = (int)(intptr_t)arg;
+    s_ct_cpu[i] = svcGetProcessorID();
+    while (!s_ct_go)
+        ;
+    u64 n = 0;
+    while (!s_ct_stop)
+        n++;
+    s_ct_n[i] = n;
+}
+
+static void core_test_one(const int *cores, int nc, u64 *out, s32 *cpu)
+{
+    s32 prio = 0x30;
+    Thread th[2] = { NULL, NULL };
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    s_ct_go = s_ct_stop = 0;
+    for (int i = 0; i < nc; i++) {
+        s_ct_n[i] = 0;
+        s_ct_cpu[i] = -1;
+        /* core 2 above core 1, as the VU thread above the GS thread */
+        th[i] = threadCreate(ct_spin, (void *)(intptr_t)i, 16 * 1024,
+                             cores[i] == 2 ? prio : prio + 1, cores[i], false);
+    }
+    svcSleepThread(20 * 1000000LL);
+    s_ct_go = 1;
+    svcSleepThread(250 * 1000000LL);
+    s_ct_stop = 1;
+    for (int i = 0; i < nc; i++) {
+        out[i] = 0;
+        cpu[i] = -1;
+        if (!th[i])
+            continue;
+        threadJoin(th[i], U64_MAX);
+        threadFree(th[i]);
+        out[i] = s_ct_n[i];
+        cpu[i] = s_ct_cpu[i];
+    }
+}
+
+static void core_test(void)
+{
+    static const int c1[1] = { 1 }, c2[1] = { 2 }, c12[2] = { 1, 2 };
+    u64 a, b, t[2];
+    s32 ca, cb, ct[2];
+    core1_limit();
+    core_test_one(c1, 1, &a, &ca);
+    core_test_one(c2, 1, &b, &cb);
+    core_test_one(c12, 2, t, ct);
+    printf("coretest: 250 ms of counting (millions): core 1 alone %.1f (ran on %d), "
+           "core 2 alone %.1f (on %d), together core 1 %.1f (on %d) core 2 %.1f (on %d)\n",
+           (double)a / 1e6, (int)ca, (double)b / 1e6, (int)cb, (double)t[0] / 1e6, (int)ct[0],
+           (double)t[1] / 1e6, (int)ct[1]);
+}
+
 static void gs_entry(void *unused)
 {
     (void)unused;
     t_slot = 1;
+    s_th_cpu[1] = svcGetProcessorID();
     set_fpscr();                        /* FPSCR is per thread */
     s_gs_fn(s_gs_arg);
 }
@@ -209,6 +276,10 @@ typedef struct {
     u32 flag;
 } Ev;
 static u32 s_ev_poll_us;
+static volatile u32 s_ev_quit;  /* after the run: pollers park for good (the
+                                 * detached sound thread would otherwise poll
+                                 * its event as the process ends: run 22A's
+                                 * data abort at exit) */
 static volatile u32 s_sig_n[4];
 static volatile u64 s_sig_t[4], s_sig_max[4];
 
@@ -243,10 +314,15 @@ static void ev_wait(void *p)
 {
     Ev *e = (Ev *)p;
     int k = t_slot;
+    s_th_cpu[k] = svcGetProcessorID();
     s_ev_at[k] = e;
     if (s_ev_poll_us) {
-        while (!__atomic_exchange_n(&e->flag, 0, __ATOMIC_SEQ_CST))
+        while (!__atomic_exchange_n(&e->flag, 0, __ATOMIC_SEQ_CST)) {
+            if (s_ev_quit)
+                for (;;)
+                    svcSleepThread(INT64_MAX);
             svcSleepThread((s64)s_ev_poll_us * 1000);
+        }
     } else {
         LightEvent_Wait(&e->le);
     }
@@ -269,6 +345,7 @@ static void gss_entry(void *unused)
 {
     (void)unused;
     t_slot = 2;
+    s_th_cpu[2] = svcGetProcessorID();
     set_fpscr();                        /* as the main thread's GS work */
     s_gss_fn(s_gss_arg);
 }
@@ -316,6 +393,7 @@ static void snd_entry(void *unused)
 {
     (void)unused;
     t_slot = 3;
+    s_th_cpu[3] = svcGetProcessorID();
     set_fpscr();
     s_snd_fn(NULL);
 }
@@ -996,7 +1074,9 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                         stp[k] = s_sig_t[k];
                         s_sig_max[k] = 0;
                     }
-                    printf("%s\n", s_ev_poll_us ? " (evpoll: not timed)" : "");
+                    printf("%s; on cores: main %d VU %d GS %d sound %d\n",
+                           s_ev_poll_us ? " (evpoll: not timed)" : "",
+                           (int)s_th_cpu[0], (int)s_th_cpu[1], (int)s_th_cpu[2], (int)s_th_cpu[3]);
                 }
             }
             printf("  gpu %s: %u draw calls\n", what,
@@ -1332,7 +1412,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "texpack=check": write by pixels too and compare; */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
     int want_texpack = 1;
-    int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1, hle_test = 0, hle_band = 1;
+    int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1, hle_test = 0, hle_band = 1, want_coretest = 0;
     FILE *cf = fopen(CONFIG_FILE, "r");
     int have_cfg = cf != NULL;
     if (cf) {
@@ -1350,6 +1430,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 s_gss_want = atoi(line + 7) == 1 ? 1 : 2;
             else if (!strncmp(line, "vucore=", 7))
                 s_vu_want = atoi(line + 7) == 1 ? 1 : 2;
+            else if (!strncmp(line, "coretest=1", 10))
+                want_coretest = 1;
             else if (!strncmp(line, "evpoll=", 7))
                 s_ev_poll_us = (u32)atoi(line + 7);
             else if (!strncmp(line, "core1limit=", 11))
@@ -1446,6 +1528,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     gs_pica_set_mip(want_mip);
     gs_pica_set_hle_test(hle_test);
     gs_pica_set_hle_band(hle_band);
+    if (want_coretest)
+        core_test();
     if (s_ev_poll_us)
         printf("config: evpoll %lu (thread events polled every %lu us, no kernel wake-ups)\n",
                (unsigned long)s_ev_poll_us, (unsigned long)s_ev_poll_us);
@@ -1518,6 +1602,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     watchdog_start();
     ygo_prof_start();         /* EE_PROF builds only (prof3ds.c) */
     int rc = ps2rt_run(&cfg);
+    s_ev_quit = 1;
     watchdog_stop();
     s_running = 0;
     snd_exit();
