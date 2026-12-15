@@ -165,6 +165,9 @@ AccessControlInfo:
     GetResourceLimitCurrentValues: 58
     GetResourceLimitLimitValues: 57
     GetSystemInfo: 42
+    # Luma3DS's opt-out of its core1 -> core2 thread redirection
+    # (game3ds.c core1_unredirect())
+    KernelSetState: 124
     GetSystemTick: 40
     GetThreadContext: 59
     GetThreadId: 55

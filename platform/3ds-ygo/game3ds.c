@@ -139,11 +139,49 @@ static volatile u32 s_ev_n[4];
  * if that is refused; set once, the value granted is logged */
 static int s_core1_want, s_core1_set;
 
+/* Luma3DS's option "Redirect app. syscore threads to core2" turns every
+ * application thread asked for on core 1 into one on core 2 and ignores
+ * the CPU time limit (it reads back 0): the VU, GS and sound threads then
+ * all share core 2 (run 23). Luma lets an application opt out: kernel
+ * state 0x10080, read back as system info 0x10000/0x181. It is global
+ * until a reboot, so the state found is put back at exit.
+ * "core1redirect=1" leaves Luma's option alone */
+static int s_keep_redirect;
+
+static void core1_redirect_restore(void)
+{
+    svcKernelSetState(0x10080, 0, 0, 0);
+}
+
+static void core1_unredirect(void)
+{
+    s64 off = 0;
+    bool n3ds = false;
+    if (s_keep_redirect || R_FAILED(APT_CheckNew3DS(&n3ds)) || !n3ds)
+        return;
+    if (svcGetSystemInfo(&off, 0x10000, 0x181) != 0) {
+        printf("core 1: no Luma3DS thread redirection switch\n");
+        return;
+    }
+    if (off) {
+        printf("core 1: Luma3DS thread redirection already off\n");
+        return;
+    }
+    Result r = svcKernelSetState(0x10080, 1, 0, 0);
+    if (R_SUCCEEDED(r))
+        atexit(core1_redirect_restore);
+    s64 now = 0;
+    svcGetSystemInfo(&now, 0x10000, 0x181);
+    printf("core 1: Luma3DS thread redirection to core 2 %s (0x%08lx)\n",
+           now ? "turned off until exit" : "NOT turned off", (unsigned long)r);
+}
+
 static void core1_limit(void)
 {
     if (s_core1_set)
         return;
     s_core1_set = 1;
+    core1_unredirect();
     u32 want = (u32)s_core1_want;
     Result r = APT_SetAppCpuTimeLimit(want);
     if (R_FAILED(r) && want != 80) {
@@ -268,9 +306,9 @@ static void th_join(void)
 
 /* the threads' events: one-shot. A LightEvent by default; "evpoll=N"
  * (microseconds): a flag the waiter polls, sleeping N us between looks,
- * so a signal is a store and no kernel call (run 21: with LightEvents
- * the GS thread lost ~27 ms in ~20 of its signals a second, half its
- * time). Signals timed by the signalling thread (prof) */
+ * so a signal is a store and no kernel call. For tests: the ~27 ms a
+ * signal took in run 21 was the VU thread running, on the same core (see
+ * core1_unredirect). Signals timed by the signalling thread (prof) */
 typedef struct {
     LightEvent le;
     u32 flag;
@@ -1430,6 +1468,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 s_gss_want = atoi(line + 7) == 1 ? 1 : 2;
             else if (!strncmp(line, "vucore=", 7))
                 s_vu_want = atoi(line + 7) == 1 ? 1 : 2;
+            else if (!strncmp(line, "core1redirect=1", 15))
+                s_keep_redirect = 1;
             else if (!strncmp(line, "coretest=1", 10))
                 want_coretest = 1;
             else if (!strncmp(line, "evpoll=", 7))
