@@ -1025,12 +1025,13 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
                (unsigned long long)((b->tp_puts - a->tp_puts) >> 2),
                b->tp_fails != a->tp_fails ? ", CHECK FAILED" : "");
     if (b->pica.hle_batches + b->pica.hle_fallback != a->pica.hle_batches + a->pica.hle_fallback)
-        printf("  vu hle %s: %llu batches (%llu vertices, %llu uniform sets), %llu as packets; %llu leaving the target (%llu triangles clipped, %llu dropped)\n", what,
+        printf("  vu hle %s: %llu batches (%llu vertices, %llu uniform sets), %llu as packets; %llu leaving the target (%llu wholly; %llu triangles clipped, %llu dropped)\n", what,
                (unsigned long long)(b->pica.hle_batches - a->pica.hle_batches),
                (unsigned long long)(b->pica.hle_verts - a->pica.hle_verts),
                (unsigned long long)(b->pica.hle_unif - a->pica.hle_unif),
                (unsigned long long)(b->pica.hle_fallback - a->pica.hle_fallback),
                (unsigned long long)(b->pica.hle_outside - a->pica.hle_outside),
+               (unsigned long long)(b->pica.hle_culled - a->pica.hle_culled),
                (unsigned long long)(b->pica.hle_tclip - a->pica.hle_tclip),
                (unsigned long long)(b->pica.hle_tdrop - a->pica.hle_tdrop));
 }

@@ -964,26 +964,44 @@ static void hle_compute(const VuHleBatch *b, const GSHwState *s, const GSHwHleIn
  * the new vertex then come from the interpolated normal, near enough).
  * Wholly outside one plane: dropped. */
 #define HC_V 2048                       /* a batch's vertices this can take */
-static float s_hcx[HC_V], s_hcy[HC_V], s_hcw[HC_V];
 static u8 s_hcode[HC_V];
+static const float (*s_hcu)[4];          /* hle_codes' uniforms */
 static u32 s_hle_tclip, s_hle_tdrop;     /* triangles clipped, dropped */
+static u32 s_hle_culled;                 /* batches with nothing inside */
 
-/* the clip positions and outcodes of b's vertices: their OR */
+static inline u32 fword(float f)
+{
+    u32 w;
+    memcpy(&w, &f, 4);
+    return w;
+}
+
+/* vertex v's clip position as the clipper takes it (w times the band) */
+static inline void hle_pos(const VuHleVtx *v, const float u[][4], float k, float o[3])
+{
+    const float *X = u[0], *Y = u[1], *W = u[3];
+    float px = fbits(v->p[0]), py = fbits(v->p[1]), pz = fbits(v->p[2]);
+    o[0] = X[3] + X[0] * px + X[1] * py + X[2] * pz;
+    o[1] = Y[3] + Y[0] * px + Y[1] * py + Y[2] * pz;
+    o[2] = (W[3] + W[0] * px + W[1] * py + W[2] * pz) * k;
+}
+
+/* the outcodes of b's vertices, their OR. The bits are the signs of
+ * w - x, w + x, w - y, w + y: no float compare, each of which stalls the
+ * ARM11 for the flags. */
 static unsigned hle_codes(const VuHleBatch *b, const float u[HLE_NU][4])
 {
     const VuHleVtx *v = vu_hle_vtx(b);
-    const float *X = u[0], *Y = u[1], *W = u[3];
     const float k = 1.0f / s_hle_band;
     unsigned any = 0;
-    for (int i = 0; i < b->nv; i++) {
-        float px = fbits(v[i].p[0]), py = fbits(v[i].p[1]), pz = fbits(v[i].p[2]);
-        float w = (W[0] * px + W[1] * py + W[2] * pz + W[3]) * k;
-        float x = X[0] * px + X[1] * py + X[2] * pz + X[3];
-        float y = Y[0] * px + Y[1] * py + Y[2] * pz + Y[3];
-        unsigned c = (x > w) | (-x > w) << 1 | (y > w) << 2 | (-y > w) << 3;
-        s_hcx[i] = x;
-        s_hcy[i] = y;
-        s_hcw[i] = w;
+    const int nv = b->nv;
+    s_hcu = u;
+    for (int i = 0; i < nv; i++) {
+        float p[3];
+        __builtin_prefetch(&v[i + 3]);
+        hle_pos(&v[i], u, k, p);
+        u32 c = fword(p[2] - p[0]) >> 31 | fword(p[2] + p[0]) >> 31 << 1 |
+                fword(p[2] - p[1]) >> 31 << 2 | fword(p[2] + p[1]) >> 31 << 3;
         s_hcode[i] = (u8)c;
         any |= c;
     }
@@ -993,9 +1011,11 @@ static unsigned hle_codes(const VuHleBatch *b, const float u[HLE_NU][4])
 /* a polygon vertex: clip x, y, w, then the inputs as floats */
 typedef struct HCV { float x, y, w, f[13]; int ix; } HCV;
 
-static void hcv_from(HCV *o, const VuHleVtx *v, int i, int ix)
+static void hcv_from(HCV *o, const VuHleVtx *v, int ix)
 {
-    o->x = s_hcx[i]; o->y = s_hcy[i]; o->w = s_hcw[i];
+    float q[3];
+    hle_pos(v, s_hcu, 1.0f / s_hle_band, q);
+    o->x = q[0]; o->y = q[1]; o->w = q[2];
     for (int k = 0; k < 3; k++) {
         o->f[k] = fbits(v->p[k]);
         o->f[3 + k] = fbits(v->n[k]);
@@ -1030,25 +1050,17 @@ static void hcv_store(VuHleVtx *o, const HCV *p)
 }
 
 /* triangle (a, b, c) of the batch (its vertex indices; the arena's from
- * base) into ix, clipped; new vertices at s_harena[*nv]; the indices
+ * base), crossing the target's edge, into ix, clipped; new vertices at s_harena[*nv]; the indices
  * written */
 static int hle_clip_tri(const VuHleVtx *v, int a, int b, int c, int base, int *nv, u16 *ix)
 {
     unsigned ca = s_hcode[a], cb = s_hcode[b], cc = s_hcode[c];
-    if (!(ca | cb | cc)) {
-        ix[0] = (u16)(base + a); ix[1] = (u16)(base + b); ix[2] = (u16)(base + c);
-        return 3;
-    }
-    if (ca & cb & cc) {
-        s_hle_tdrop++;
-        return 0;
-    }
     HCV pa[8], pb[8], *in = pa, *out = pb, *sw;
     unsigned all = ca | cb | cc;
     int n = 3;
-    hcv_from(&pa[0], &v[a], a, base + a);
-    hcv_from(&pa[1], &v[b], b, base + b);
-    hcv_from(&pa[2], &v[c], c, base + c);
+    hcv_from(&pa[0], &v[a], base + a);
+    hcv_from(&pa[1], &v[b], base + b);
+    hcv_from(&pa[2], &v[c], base + c);
     for (int k = 0; k < 4 && n >= 3; k++) {
         if (!(all >> k & 1))
             continue;
@@ -1091,10 +1103,17 @@ static int hle_clip_tri(const VuHleVtx *v, int a, int b, int c, int base, int *n
     return no;
 }
 
+static u32 s_hu_serial;                 /* new with every change of s_hu (hle_params) */
+
 static void hle_uniforms(const float u[HLE_NU][4], int gen)
 {
-    if (s_hle_uok && s_hle_gen == gen && !memcmp(u, s_hle_u, sizeof s_hle_u))
+    static u32 serial;      /* s_hu's when it was last put here */
+    if (s_hle_uok && s_hle_gen == gen &&
+        (serial == s_hu_serial || !memcmp(u, s_hle_u, sizeof s_hle_u))) {
+        serial = s_hu_serial;
         return;
+    }
+    serial = s_hu_serial;
     flush();
     for (int i = 0; i < HLE_NU; i++)
         *C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, s_hloc + i, 1) =
@@ -1120,6 +1139,59 @@ static int hle_params_big(const VuHleBatch *b)
            ((k & VU_HLE_TEXMAT) && hle_big(&b->tmat[0][0], 16));
 }
 
+static int words_eq(const uint32_t *a, const uint32_t *b, int n)
+{
+    uint32_t d = 0;
+    for (int i = 0; i < n && !d; i += 4)
+        d = (a[i] ^ b[i]) | (a[i + 1] ^ b[i + 1]) | (a[i + 2] ^ b[i + 2]) | (a[i + 3] ^ b[i + 3]);
+    return !d;
+}
+
+/* b's uniforms in s_hu; 0 if the GPU cannot take its parameters. Most
+ * batches (5 of 6 in the duel) have the parameters of the one before: then
+ * s_hu holds them already. Only the fields b's kind reads are compared:
+ * the others are whatever was in the queue. */
+static float s_hu[HLE_NU][4];
+static struct {
+    int ok;
+    float ofx, ofy, zscale, sx, sy, w, h;
+    int fog;
+    VuHleBatch b;
+} s_hup;
+
+static int hle_params(const VuHleBatch *b, const GSHwState *s, const GSHwHleInfo *h)
+{
+    const unsigned k = b->kind;
+    const VuHleBatch *p = &s_hup.b;
+    if (s_hup.ok && p->kind == b->kind && s_hup.ofx == h->ofx && s_hup.ofy == h->ofy &&
+        s_hup.zscale == h->zscale && s_hup.sx == ((const PTarget *)s->target)->sx && s_hup.sy == ((const PTarget *)s->target)->sy &&
+        s_hup.w == s_rt_w && s_hup.h == s_rt_h && s_hup.fog == (int)s->fog &&
+        words_eq(&p->mat[0][0], &b->mat[0][0], 16) && words_eq(p->cscale, b->cscale, 4) &&
+        words_eq(p->vscale, b->vscale, 4) && words_eq(p->voff, b->voff, 4) &&
+        (!(k & VU_HLE_LIGHT) ||
+         (words_eq(&p->ldir[0][0], &b->ldir[0][0], 12) &&
+          words_eq(&p->lcol[0][0], &b->lcol[0][0], 16) &&
+          words_eq(p->amb, b->amb, 4) && words_eq(p->emis, b->emis, 4))) &&
+        (!(k & VU_HLE_FOG) || words_eq(p->fog, b->fog, 4)) &&
+        (!(k & VU_HLE_MV) || words_eq(&p->mp[0][0], &b->mp[0][0], 16)) &&
+        (!(k & VU_HLE_TEXGEN) || (words_eq(&p->nmat[0][0], &b->nmat[0][0], 12) &&
+                                  words_eq(&p->tgm[0][0], &b->tgm[0][0], 16))) &&
+        (!(k & VU_HLE_TEXMAT) || words_eq(&p->tmat[0][0], &b->tmat[0][0], 16)))
+        return 1;
+    s_hup.ok = 0;
+    if (hle_params_big(b))
+        return 0;
+    hle_compute(b, s, h, s_hu);
+    s_hu_serial++;
+    s_hup.b = *b;
+    s_hup.ofx = h->ofx; s_hup.ofy = h->ofy; s_hup.zscale = h->zscale;
+    s_hup.sx = ((const PTarget *)s->target)->sx; s_hup.sy = ((const PTarget *)s->target)->sy;
+    s_hup.w = s_rt_w; s_hup.h = s_rt_h;
+    s_hup.fog = (int)s->fog;
+    s_hup.ok = 1;
+    return 1;
+}
+
 /* a batch of a VU1 chain taken over, drawn here; 0: not (gsvu.c then
  * kicks the packets the chain would have made) */
 static int be_hle(const VuHleBatch *b)
@@ -1143,31 +1215,51 @@ static int be_hle(const VuHleBatch *b)
     if (!((w1 >> 14) & 1u) || ((w1 >> 26) & 3u) || (w1 >> 28) != 3u ||
         w2 != 0x412u || (prim & 7u) != GS_TRISTRIP)
         goto no;
-    if (nv > HMAX_V || ni + 8 > MAX_I || hle_params_big(b))
+    if (nv > HMAX_V || ni + 8 > MAX_I)
         goto no;
     if (!gs_hw_hle_begin(prim, &h))
         goto no;
     const GSHwState *s = h.s;
-    float u[HLE_NU][4];
-    hle_compute(b, s, &h, u);
+    if (!hle_params(b, s, &h))
+        goto no;
     /* triangles leaving the target: clipped (hle_clip_tri), room for
      * the vertices and triangles it may add (8 and 6 a triangle) */
-    int nx = 0;
+    int nx = 0, dropped = 0, cut = 0;
+    /* the vertices the triangles left use: lo..hi, nu of them */
+    int lo = nv, hi = 0, nu = nv;
     if (s_hle_clip) {
         if (nv > HC_V)
             goto no;
-        if (hle_codes(b, u)) {
+        if (hle_codes(b, s_hu)) {
             const uint8_t *c = s_hcode;
             int a = 0;
             for (uint32_t t = 0; t < b->ns; t++) {
                 int nl = (int)(tg[4 * t] & 0x7fffu);
-                for (int i = 0; i + 2 < nl; i++)
-                    nx += (c[a + i] | c[a + i + 1] | c[a + i + 2]) != 0;
+                for (int i = a; i + 2 < a + nl; i++) {
+                    if (c[i] & c[i + 1] & c[i + 2]) {
+                        dropped++;
+                        continue;
+                    }
+                    nx += (c[i] | c[i + 1] | c[i + 2]) != 0;
+                    lo = i < lo ? i : lo;
+                    hi = i + 3;
+                }
                 a += nl;
             }
-            if (nx) {
+            cut = nx | dropped;
+            if (cut)
                 s_hle_outside++;
-                if (s_hle_test == 4 || nv + 8 * nx > HMAX_V || ni + 18 * nx + 8 > MAX_I)
+            if (dropped * 3 == ni) {
+                /* nothing of it in the target */
+                s_hle_tdrop += (u32)dropped;
+                s_hle_culled++;
+                s_hle_batches++;
+                s_hle_verts += (u64)nv;
+                return 1;
+            }
+            if (cut) {
+                nu = hi - lo;
+                if (s_hle_test == 4 || nu + 8 * nx > HMAX_V || ni + 18 * nx + 8 > MAX_I)
                     goto no;
             }
         }
@@ -1175,7 +1267,11 @@ static int be_hle(const VuHleBatch *b)
     int pc = gs_cat_enter(GS_CAT_DRAW);
     gs_cat_where = "hle";
     frame_begin();
-    hle_need(nv + 8 * nx, ni + 18 * nx);
+    if (!cut) {
+        lo = 0;
+        nu = nv;
+    }
+    hle_need(nu + 8 * nx, ni + 18 * nx);
     if (!s_cur_ok || s->serial != s_cur.serial) {
         if (!s_cur_ok || memcmp(s, &s_cur, offsetof(GSHwState, serial))) {
             flush();
@@ -1185,11 +1281,11 @@ static int be_hle(const VuHleBatch *b)
         s_cur_ok = 1;
     }
     hle_on();
-    hle_uniforms(u, (b->kind & VU_HLE_TEXGEN) != 0);
+    hle_uniforms(s_hu, (b->kind & VU_HLE_TEXGEN) != 0);
     /* ~27 MB a second in Area 1: qcpy, not newlib's memcpy (0.38 ticks a
      * byte against ~0.85; both word aligned) */
-    qcpy(s_harena + s_hused, vu_hle_vtx(b), (size_t)nv * sizeof(VuHleVtx));
-    if (!nx) {
+    qcpy(s_harena + s_hused, vu_hle_vtx(b) + lo, (size_t)nu * sizeof(VuHleVtx));
+    if (!cut) {
         u16 *ix = s_idx + s_iused;
         int a = s_hused;
         for (uint32_t t = 0; t < b->ns; t++) {
@@ -1207,13 +1303,25 @@ static int be_hle(const VuHleBatch *b)
     } else {
         const VuHleVtx *v = vu_hle_vtx(b);
         u16 *ix = s_idx + s_iused;
-        int base = s_hused, nn = s_hused + nv, a = 0, w = 0;
+        const uint8_t *c = s_hcode;
+        int base = s_hused - lo, nn = s_hused + nu, a = 0, w = 0;
         for (uint32_t t = 0; t < b->ns; t++) {
             int nl = (int)(tg[4 * t] & 0x7fffu);
-            for (int i = 0; i + 2 < nl; i++)
-                w += hle_clip_tri(v, a + i, a + i + 1, a + i + 2, base, &nn, ix + w);
+            for (int i = a; i + 2 < a + nl; i++) {
+                if (c[i] & c[i + 1] & c[i + 2])
+                    continue;
+                if (c[i] | c[i + 1] | c[i + 2]) {
+                    w += hle_clip_tri(v, i, i + 1, i + 2, base, &nn, ix + w);
+                } else {
+                    ix[w] = (u16)(base + i);
+                    ix[w + 1] = (u16)(base + i + 1);
+                    ix[w + 2] = (u16)(base + i + 2);
+                    w += 3;
+                }
+            }
             a += nl;
         }
+        s_hle_tdrop += (u32)dropped;
         s_hused = nn;
         s_iused += w;
         ni = w;
@@ -1752,6 +1860,7 @@ void gs_pica_stats(GSPicaStats *s)
     s->hle_verts = s_hle_verts;
     s->hle_fallback = s_hle_fallback;
     s->hle_outside = s_hle_outside;
+    s->hle_culled = s_hle_culled;
     s->hle_tclip = s_hle_tclip;
     s->hle_tdrop = s_hle_tdrop;
     s->hle_unif = s_hle_unif;

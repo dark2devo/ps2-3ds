@@ -41,6 +41,7 @@ typedef struct GSPicaStats {
      * handed back (drawn as packets), uniform uploads */
     uint64_t hle_batches, hle_verts, hle_fallback, hle_unif;
     uint64_t hle_outside;          /* batches leaving the target */
+    uint64_t hle_culled;           /* of which nothing was inside */
     uint64_t hle_tclip, hle_tdrop; /* their triangles clipped, dropped */
 } GSPicaStats;
 void gs_pica_stats_reset_max(void);

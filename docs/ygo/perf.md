@@ -2032,3 +2032,14 @@ arena 33.5 -> 42.3 vsync/s in Azahar**, Area 1 unchanged (39.8). Uploads
 copied. The GS thread now has ~11 % idle there and the VU thread ~33 %:
 in Azahar the main thread is the bound (99.7 % busy, no waits; VIF1 DMA
 20 % of it). Not measured on hardware yet.
+
+**VU HLE batches culled whole (be_hle).** In the duel arena 5 439 of
+7 749 batches a second leave the target and 3 129 of those have nothing
+inside it: these are now dropped after the outcodes, before any copy or
+state. Of the rest only the vertices from the first to the last triangle
+left are copied, the outcodes are sign bits (no float compares), and a
+batch with the parameters of the one before (5 of 6) neither computes nor
+compares its uniforms. Arena: hle 41.6 -> 34.0 % of the GS thread, which
+is now 16 % idle (the arena's rate is the main thread's: 42.2); Area 1
+39.8 -> 43.0 vsync/s. Screenshots: the same as vuhle=0 but for 28-92 of
+96 000 pixels, as before.
