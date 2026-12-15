@@ -287,6 +287,8 @@ static int indexed(int psm)
            psm == GS_PSMT4HL || psm == GS_PSMT4HH;
 }
 
+static int pal_made;             /* pal holds what pal_hash is of */
+
 static void build_pal(u64 tex0)
 {
     int psm = GS_BITS(tex0, 20, 6), cpsm = GS_BITS(tex0, 51, 4), csa = GS_BITS(tex0, 56, 5);
@@ -302,6 +304,29 @@ static void build_pal(u64 tex0)
         }
     }
     pal_hash = fnv(pal, n, 0xcbf29ce484222325ull);
+    pal_made = 1;
+}
+
+/* pal_hash for TEX0, and pal (pal_made) unless the CLUT is a transfer's
+ * 256 entries (gs.clut_key) whose hash is known: pal is then made only if
+ * a texture is decoded with it */
+#define NPH 256
+static struct { u64 key, hash; } ph[NPH];
+static void palette(u64 tex0)
+{
+    int psm = GS_BITS(tex0, 20, 6), cpsm = GS_BITS(tex0, 51, 4);
+    u32 i = (u32)gs.clut_key % NPH;
+    int known = gs.clut_key && cpsm == GS_PSMCT32 && (psm == GS_PSMT8 || psm == GS_PSMT8H);
+    if (known && ph[i].key == gs.clut_key) {
+        pal_hash = ph[i].hash;
+        pal_made = 0;
+        return;
+    }
+    build_pal(tex0);
+    if (known) {
+        ph[i].key = gs.clut_key;
+        ph[i].hash = pal_hash;
+    }
 }
 
 #define BLOCK_BYTES 256u
@@ -452,7 +477,7 @@ static void *texture(u64 t0)
     if (indexed(psm)) {
         u64 kt = t0 & ((0x3full << 20) | (0xfull << 51) | (0x1full << 56));
         if (!pal_ok || kt != pal_key_tex || gs.texa != pal_key_texa || gs.clut_gen != pal_key_gen) {
-            build_pal(t0);
+            palette(t0);
             pal_key_tex = kt; pal_key_texa = gs.texa; pal_key_gen = gs.clut_gen; pal_ok = 1;
         }
         key = pal_hash;
@@ -548,6 +573,7 @@ static void *texture(u64 t0)
     lap(GSHW_TT_RAW, &tt);
     if (!raw) return NULL;
     /* decode to RGBA8 */
+    if (indexed(psm) && !pal_made) build_pal(t0);
     n = (u32)w * (u32)h;
     st.tex_texels += n;
     kept = gs_hw_tex_bytes ? gs_hw_tex_bytes(w, h) : n * 4;

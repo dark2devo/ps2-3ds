@@ -874,6 +874,38 @@ static struct {
     u64 texclut;
 } clut_last;
 
+/* 256 or 16 CT32 entries in CSM1 order from cbp, into entries off..; 1 if
+ * they changed. The entries of one 16x16 (8x2) rectangle: their block
+ * after cbp and word in it are the same at every cbp. */
+static int clut_load32(u32 cbp, int eight, int off)
+{
+    static u8 at[2][256];               /* block << 6 | word */
+    static int ok;
+    const u32 *blk[4];
+    u16 *lo = &gs.clut[off], *hi = &gs.clut[256 + off];
+    const u8 *a = at[eight];
+    u32 i, n = eight ? 256 : 16, d = 0;
+    if (!ok) {
+        for (i = 0; i < 256; i++) {
+            u32 p = (i & 0xe7) | ((i & 8) << 1) | ((i & 16) >> 1);
+            at[1][i] = (u8)gs_tab32[p >> 4][p & 15];
+            at[0][i] = (u8)(i < 16 ? gs_tab32[i >> 3][i & 7] : 0);
+        }
+        ok = 1;
+    }
+    for (i = 0; i < 4; i++) {
+        u32 b = (cbp + i) & (GS_BLOCKS - 1);
+        blk[i] = gs_lazy[b] ? (const u32 *)(const void *)gs_lazy[b] : &gs_mem.w[b * 64u];
+    }
+    for (i = 0; i < n; i++) {
+        u32 v = blk[a[i] >> 6][a[i] & 63];
+        d |= (v ^ lo[i]) << 16 | ((v >> 16) ^ hi[i]);
+        lo[i] = (u16)v;
+        hi[i] = (u16)(v >> 16);
+    }
+    return d != 0;
+}
+
 void gs_clut_load(u64 tex0)
 {
     int psm = GS_BITS(tex0, 20, 6);
@@ -919,6 +951,22 @@ void gs_clut_load(u64 tex0)
         (csm == 0 || clut_last.texclut == (gs.texclut & 0x3fffff)) && rbw &&
         gs_rect_newest(cbp, rbw, cpsm, rx0, rx1, ry0, ry1) <= clut_last.gen)
         return;
+    if (csm == 0 && cpsm == GS_PSMCT32) {
+        /* a palette sent whole: known by its transfer's hash, and not
+         * read again if it is the one the buffer holds */
+        u64 key = 0;
+        u32 g;
+        if (eight && gs_trx_key(cbp, 1, GS_PSMCT32, 16, 16, &key, &g))
+            for (i = 0; i < 4; i++) {
+                u32 b = (cbp + (u32)i) & (GS_BLOCKS - 1);
+                if (gs_blk_gen[b] > g || gs_page_cgen[b >> 5] > g) key = 0;
+            }
+        if (!key || key != gs.clut_key) {
+            changed = clut_load32(cbp, eight, off);
+            if (changed || key) gs.clut_key = key;
+        }
+        goto done;
+    }
     for (i = 0; i < n; i++) {
         int x, y;
         u32 bw = 1, v;
@@ -949,6 +997,8 @@ void gs_clut_load(u64 tex0)
             *e = (u16)v;
         }
     }
+    if (changed) gs.clut_key = 0;
+done:
     /* the palette caches (gs_draw.c, gs_hw.c) key on clut_gen */
     if (changed) gs.clut_gen++;
     clut_last.ok = 1;

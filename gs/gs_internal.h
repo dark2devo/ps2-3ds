@@ -155,6 +155,8 @@ typedef struct GSState {
     u32 vid;           /* the last vertex's id */
     /* CLUT buffer: 512 halfwords (a CT32 entry is lo at i, hi at i+256) */
     u16 clut[512];
+    u64 clut_key;      /* the transfer (gs_trx_key) whose 256 CT32 entries
+                          the buffer holds, 0: not known */
     u64 clut_gen;      /* changes when a CLUT load changes the CLUT (and
                           with gs_init) */
     u32 regs_gen;      /* changes with every register write but vertex
