@@ -113,7 +113,8 @@ BEGIN {
     lo[++k] = 4250; hi[k] = 4400; nm[k] = "Select Area (4250-4400)"
     lo[++k] = 4450; hi[k] = 5100; nm[k] = "Area 1 (4450-5100)"
     lo[++k] = 6300; hi[k] = 7000; nm[k] = "duel arena (6300-7000)"
-    lo[++k] = 7000; hi[k] = 7800; nm[k] = "duel dialogue (7000-7800)"
+    lo[++k] = 6500; hi[k] = 7400; nm[k] = "dialogue (6500-7400)"
+    lo[++k] = 7640; hi[k] = 8040; nm[k] = "zoom (7640-8040)"
     lo[++k] = 9550; hi[k] = 10150; nm[k] = "battle (9550-10150)"
 }
 END {

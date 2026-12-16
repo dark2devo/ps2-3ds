@@ -1121,6 +1121,9 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                 double ws = 0;
                 if (what[0] == 'l')
                     ygo_pmu_report(sec, (unsigned)(b->vsync - a->vsync));
+                printf("  vif cache so far: hits %u learnt %u changed %u stale %u flushes %u\n",
+                       (unsigned)rt.vc_hits, (unsigned)rt.vc_learnt, (unsigned)rt.vc_changed,
+                       (unsigned)rt.vc_stale, (unsigned)rt.vc_flushes);
                 printf("  ee waits %s:", what);
                 for (int k = 0; k < 4; k++) {
                     double d = (double)(b->wait_site[k] - a->wait_site[k]);
@@ -1494,7 +1497,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "gsthread=0|1", "sndthread=0|1", "gscore=1|2" (the GS thread's core), "vucore=1|2"
      * (the VU thread's core) and "core1limit=N" (the share of core 1 asked
      * for, 5-89; default 89 with vucore=1, else 80) and "q1kb=N", "q2kb=N"
-     * (the queues' sizes, 256 to 4096, powers of two); "texpack=0": no
+     * (the queues' sizes, 256 to 4096, powers of two), "vifcache=0" (model
+     * data parsed each time, gsvu.c); "texpack=0": no
      * prepared textures (gs/gs_texpack.c; else TEXPACK_FILE if there),
      * "texpack=check": write by pixels too and compare; "texlearn=KB":
      * memory for transfers learnt while running (default 6144, 0 off);
@@ -1525,6 +1529,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_coretest = 1;
             else if (!strncmp(line, "evpoll=", 7))
                 s_ev_poll_us = (u32)atoi(line + 7);
+            else if (!strncmp(line, "vifcache=0", 10))
+                cfg.no_vif_cache = 1;
             else if (!strncmp(line, "q1kb=", 5))
                 cfg.q1_bytes = (uint32_t)atoi(line + 5) << 10;
             else if (!strncmp(line, "q2kb=", 5))

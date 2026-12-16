@@ -242,7 +242,8 @@ static uint32_t raw_words = Q1_SIZE / 16;   /* a raw run is cut after this */
 #define Q2_BATCH (8u << 10)         /* q2 data published at least this often */
 
 enum { R_PAD, R_UNP, R_MPGMAP, R_MPGCOPY, R_GIF, R_PRIV, R_VSYNC, R_VU1,
-       R_CALL, R_QUIT, R_KICK, R_HLE, R_UNPQ, R_VIFRAW, R_TKHINT, R_GIFREF };
+       R_CALL, R_QUIT, R_KICK, R_HLE, R_UNPQ, R_VIFRAW, R_TKHINT, R_GIFREF,
+       R_VIFREF };
 
 typedef struct QHdr {
     uint32_t type, size;            /* size: the whole record */
@@ -360,6 +361,7 @@ static void vs_priv(uint32_t off, uint64_t v)
     }
 }
 
+static void vifref_apply(const QHdr *h);
 static void vu_go(int unit, uint32_t addr, uint32_t top, uint32_t itop);
 static void unp_apply(const QHdr *h);
 
@@ -1186,7 +1188,7 @@ static void hle_emit(const VuHleBatch *b)
 /* ---- the VU thread ---- */
 
 static void unp_qapply(const QHdr *h);
-static void vifraw_apply(const QHdr *h);
+static void vifraw_rec(const QHdr *h);
 
 static void gs_thread_main(void *arg)
 {
@@ -1213,7 +1215,8 @@ static void gs_thread_main(void *arg)
         switch (h->type) {
         case R_UNP: unp_apply(h); break;
         case R_UNPQ: unp_qapply(h); break;
-        case R_VIFRAW: vifraw_apply(h); break;
+        case R_VIFRAW: vifraw_rec(h); break;
+        case R_VIFREF: vifref_apply(h); break;
         case R_MPGMAP: {
             uint32_t off;
             memcpy(&off, d, 4);
@@ -2553,12 +2556,10 @@ static const uint8_t unp_bits[16] = { 32, 16, 8, 16, 64, 32, 16, 16,
 static Vif vif_vu;                  /* the VU thread's VIF state (masks) */
 static uint32_t vr_tmp[256 * 4];    /* the VU thread's decoded vectors */
 
-static void vifraw_apply(const QHdr *h)
+static void vifraw_apply(const VrState *st, const uint32_t *c, uint32_t nw)
 {
-    const VrState *st = (const VrState *)(const void *)(h + 1);
-    const uint32_t *c = (const uint32_t *)(const void *)(st + 1);
     Vif *w = &vif_vu;
-    uint32_t nw = h->a / 4, i = 0, tops = st->tops;
+    uint32_t i = 0, tops = st->tops;
     uint32_t *mem = vus[1]->mem.w, qm = vus[1]->data_mask >> 4;
     if (w->mask != st->mask || memcmp(w->row, st->row, 16) ||
         memcmp(w->col, st->col, 16)) {
@@ -2933,10 +2934,272 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
         vifraw_put(&sp_st, p + sp0 * 4, (nw - sp0) * 4);
 }
 
+/*
+ * Model data parsed once. In the 3D scenes ~95 % of VIF1's bytes are the
+ * same, frame after frame: the models' vertices, at fixed addresses, ~520
+ * DMA tags of 512 bytes or more a vsync in the zoom before a fight (~880 KB
+ * of 1 MB), each a few UNPACKs and one MSCAL. The EE read and copied all of
+ * it. Now such a tag, seen VC_LEARN times with the same samples, is kept:
+ * a copy of its data and what the parse does (vc_learn: only commands a raw
+ * run takes, and MSCAL). Later the EE looks at VC_SAMPLES x 16 bytes of it
+ * and queues a pointer to the copy (R_VIFREF), never the game's memory: the
+ * VU thread runs fields behind, and packets do change under it.
+ *
+ * Not exact, by choice: a change that the samples miss would show the old
+ * data. The VU thread compares the copy with the game's memory every
+ * VC_CHECK-th use and has it learnt again if they differ. (Free Battle,
+ * vsyncs 4300-9790: 293 changes of tags of 256 bytes or more after four
+ * equal ones, 4 of them not seen by the samples, all under 512 bytes.)
+ */
+#define VC_MIN     512u         /* bytes */
+#define VC_MAX     (32u << 10)
+#define VC_LEARN   4u
+#define VC_CHECK   32u          /* a power of two */
+#define VC_SAMPLES 4u
+#define VC_SLOTS   8192u        /* a power of two */
+#define VC_PROBE   4u
+#define VC_ARENA   (8u << 20)
+#define VC_SEGS    3u
+#define VC_NEVER   0xffffu      /* seen: not for the cache */
+
+typedef struct VcEnt {
+    const uint8_t *p;           /* in the game's memory; NULL: free */
+    uint32_t nbytes, seen, uses, used_at;
+    uint32_t cycle;             /* the VIF's CYCLE the parse was made for */
+    uint32_t nseg, mask, mark, code;    /* after it: STMASK (if has_*), MARK */
+    uint8_t  has_mask, has_mark;
+    uint32_t stale;             /* set by the VU thread: the memory differs */
+    struct { uint32_t off, len, call, mask; uint8_t has_mask, use; } seg[VC_SEGS];
+    const uint8_t *copy;        /* NULL: not learnt */
+    uint32_t samp[VC_SAMPLES][4];
+} VcEnt;
+
+typedef struct VcRef {          /* an R_VIFREF's data, after the VrState */
+    const uint8_t *copy, *live; /* live: the game's memory, to compare */
+    uint32_t live_n;
+    uint32_t *stale;
+} VcRef;
+
+static VcEnt *vc_tab;
+static uint8_t *vc_mem, *vc_arena;
+static uint32_t vc_used;
+
+static void vc_init(void)
+{
+    vc_used = 0;
+    if (rt.no_vif_cache)
+        return;
+    if (!vc_tab)
+        vc_tab = calloc(VC_SLOTS, sizeof *vc_tab);
+    else
+        memset(vc_tab, 0, VC_SLOTS * sizeof *vc_tab);
+    if (!vc_mem)
+        vc_mem = malloc(VC_ARENA + 32u);
+    if (!vc_tab || !vc_mem) {
+        free(vc_tab);
+        free(vc_mem);
+        vc_tab = NULL;
+        vc_mem = NULL;
+        return;
+    }
+    vc_arena = (uint8_t *)(((uintptr_t)vc_mem + 31) & ~(uintptr_t)31);
+}
+
+static uint32_t vc_at(uint32_t nbytes, uint32_t i)
+{
+    return (nbytes - 16u) / (VC_SAMPLES - 1u) * i & ~15u;
+}
+
+static int vc_same(const VcEnt *e, const uint8_t *p)
+{
+    for (uint32_t i = 0; i < VC_SAMPLES; i++) {
+        const uint32_t *a = (const uint32_t *)(const void *)(p + vc_at(e->nbytes, i));
+        const uint32_t *b = e->samp[i];
+        if ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]))
+            return 0;
+    }
+    return 1;
+}
+
+/* parses a tag's data for the cache; 0 if it has anything but the
+ * commands of a raw run without V4-32 UNPACKs (whose data the EE keeps,
+ * ee_sh) or ITOP, and MSCALs, or does not end with a command's end */
+static int vc_parse(VcEnt *e, const uint8_t *p, uint32_t nbytes, uint32_t cycle)
+{
+    const uint32_t *c = (const uint32_t *)(const void *)p;
+    uint32_t nw = nbytes / 4u, i = 0, at = 0, wl = (cycle >> 8) & 0xff, cl = cycle & 0xff;
+    int use = 0, sm = 0;
+    if ((wl ? wl : 1) > (cl ? cl : 1))
+        return 0;
+    e->cycle = cycle;
+    e->nseg = 0;
+    e->has_mask = e->has_mark = 0;
+    while (i < nw) {
+        uint32_t code = c[i++], cmd = (code >> 24) & 0x7f;
+        e->code = code;
+        if ((cmd & 0x60) == 0x60) {
+            uint32_t num = (code >> 16) & 0xff;
+            if ((cmd & 0x1f) == 0x0c)
+                return 0;
+            i += ((num ? num : 256u) * unp_bits[cmd & 15] + 31u) >> 5;
+            use = 1;
+        } else if (cmd == 0x20) {
+            if (i < nw)
+                e->mask = c[i];
+            i++;
+            e->has_mask = 1;
+            sm = use = 1;
+        } else if (cmd == 0x07) {
+            e->mark = code & 0xffff;
+            e->has_mark = 1;
+        } else if (cmd == 0x14 || cmd == 0x15) {
+            if (e->nseg == VC_SEGS)
+                return 0;
+            e->seg[e->nseg].off = at * 4u;
+            e->seg[e->nseg].len = (i - 1 - at) * 4u;
+            e->seg[e->nseg].call = (code & 0xffff) * 8u;
+            e->seg[e->nseg].mask = e->mask;
+            e->seg[e->nseg].has_mask = (uint8_t)sm;
+            e->seg[e->nseg].use = (uint8_t)use;
+            e->nseg++;
+            at = i;
+            use = sm = 0;
+        } else if (cmd != 0x00 && cmd != 0x10 && cmd != 0x11 && cmd != 0x13) {
+            return 0;
+        }
+    }
+    return i == nw && e->nseg && !use;
+}
+
+/* the EE: a tag's data (whole commands from here on, v->rec); 1 if it went
+ * through the cache */
+static int vc_try(Vif *v, const uint8_t *p, uint32_t nbytes)
+{
+    if (!vc_tab || nbytes > VC_MAX || (nbytes & 15u) || v->need || v->mode ||
+        p < rt.ram || p + nbytes > rt.ram + EE_RAM_SIZE || ((uintptr_t)p & 3u))
+        return 0;
+    uint32_t k = ((uint32_t)(p - rt.ram) >> 4) * 2654435761u >> 19;
+    VcEnt *e = NULL, *old = NULL;
+    for (uint32_t i = 0; i < VC_PROBE; i++) {
+        VcEnt *t = &vc_tab[(k + i) & (VC_SLOTS - 1u)];
+        if (t->p == p) {
+            e = t;
+            break;
+        }
+        if (!old || (old->p && (!t->p || (int32_t)(t->used_at - old->used_at) < 0)))
+            old = t;
+    }
+    if (!e || e->nbytes != nbytes || !vc_same(e, p) ||
+        __atomic_load_n(&e->stale, __ATOMIC_RELAXED)) {
+        /* new or changed (the old copy stays: it may be queued) */
+        if (e && e->copy)
+            rt.vc_changed++;
+        if (!e)
+            e = old;
+        e->p = p;
+        e->nbytes = nbytes;
+        e->seen = e->uses = 0;
+        e->used_at = rt.vsync_count;
+        e->copy = NULL;
+        __atomic_store_n(&e->stale, 0, __ATOMIC_RELAXED);
+        for (uint32_t i = 0; i < VC_SAMPLES; i++)
+            memcpy(e->samp[i], p + vc_at(nbytes, i), 16);
+        return 0;
+    }
+    e->used_at = rt.vsync_count;
+    if (!e->copy || e->cycle != v->cycle) {
+        if (e->seen == VC_NEVER || ++e->seen < VC_LEARN)
+            return 0;
+        if (!vc_parse(e, p, nbytes, v->cycle)) {
+            e->seen = VC_NEVER;
+            return 0;
+        }
+        if (!e->copy) {
+            uint32_t n = (nbytes + 31u) & ~31u;
+            if (vc_used + n > VC_ARENA) {
+                /* full: all learnt again, once nothing queued points there */
+                ee_wait(q1.head, 0);
+                memset(vc_tab, 0, VC_SLOTS * sizeof *vc_tab);
+                vc_used = 0;
+                rt.vc_flushes++;
+                return 0;
+            }
+            memcpy(vc_arena + vc_used, p, nbytes);
+            e->copy = vc_arena + vc_used;
+            vc_used += n;
+            rt.vc_learnt++;
+        }
+    }
+    for (uint32_t i = 0; i < e->nseg; i++)
+        if (ee_ulib[(e->seg[i].call >> 3) & 2047u] == LIB_XGKICK_GS / 8u + 1u)
+            return 0;           /* (needs ee_sh as the parse keeps it) */
+    rt.vc_hits++;
+    const uint8_t *live = (++e->uses & (VC_CHECK - 1u)) ? NULL : p;
+    for (uint32_t i = 0; i < e->nseg; i++) {
+        if (e->seg[i].use) {
+            uint32_t size = 16u + (uint32_t)((sizeof(VrState) + sizeof(VcRef) + 15u) & ~15u);
+            uint8_t *q = q1_reserve(size);
+            QHdr *h = (QHdr *)(void *)q;
+            VrState *st = (VrState *)(void *)(h + 1);
+            VcRef *r = (VcRef *)(void *)(st + 1);
+            h->type = R_VIFREF;
+            h->size = size;
+            h->a = e->seg[i].len;
+            h->b = 0;
+            st->cycle = v->cycle;
+            st->mask = v->mask;
+            st->tops = v->tops;
+            st->pad = 0;
+            memcpy(st->row, v->row, 16);
+            memcpy(st->col, v->col, 16);
+            r->copy = e->copy + e->seg[i].off;
+            r->live = live ? live + e->seg[i].off : NULL;
+            r->live_n = e->seg[i].len;
+            r->stale = &e->stale;
+            q1_publish(q1.head + size);
+        }
+        if (e->seg[i].has_mask && v->mask != e->seg[i].mask) {
+            v->mask = e->seg[i].mask;
+            v->u_mkey = 0;
+        }
+        EE_PROF_TAG_BEGIN(EE_TAG_MSCAL);
+        vu_run(1, e->seg[i].call);      /* (forgets ee_sh, as the UNPACKs would) */
+        rt_cycles += VU_RUN_CYCLES;
+        EE_PROF_TAG_END();
+    }
+    if (e->has_mark) {
+        v->mark = e->mark;
+        rt.vif_mark[1] = e->mark;
+    }
+    v->code = e->code;
+    v->got = 0;
+    return 1;
+}
+
+static void vifraw_rec(const QHdr *h)
+{
+    const VrState *st = (const VrState *)(const void *)(h + 1);
+    vifraw_apply(st, (const uint32_t *)(const void *)(st + 1), h->a / 4);
+}
+
+/* the VU thread: a raw run from the cache, compared with the game's memory
+ * now and then */
+static void vifref_apply(const QHdr *h)
+{
+    const VrState *st = (const VrState *)(const void *)(h + 1);
+    const VcRef *r = (const VcRef *)(const void *)(st + 1);
+    vifraw_apply(st, (const uint32_t *)(const void *)r->copy, h->a / 4);
+    if (r->live && memcmp(r->live, r->copy, r->live_n)) {
+        __atomic_store_n(r->stale, 1, __ATOMIC_RELAXED);
+        rt.vc_stale++;
+    }
+}
+
 void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 {
     EE_PROF_TAG_BEGIN(unit == 1 ? EE_TAG_VIF1 : ee_prof_tag);
-    vif_exec(&vif[unit], p, nbytes, ee);
+    if (nbytes < VC_MIN || !vif[unit].rec || !vc_try(&vif[unit], p, nbytes))
+        vif_exec(&vif[unit], p, nbytes, ee);
     if (unit == 1 && threaded) {
         ur_close();         /* an UNPACK that goes on in the next chunk */
         irq_check_due = 1;
@@ -2985,6 +3248,7 @@ static int gs_thread_start(void)
     raw_words = s1 / 16;    /* a quarter of q1, in words */
     if (s1 != Q1_SIZE || s2 != Q2_SIZE)
         printf("GS side: queues of %u and %u KB\n", (unsigned)(s1 >> 10), (unsigned)(s2 >> 10));
+    vc_init();
     q2_head = 0;
     memset(&p1s, 0, sizeof p1s);
     memset(&p2s, 0, sizeof p2s);

@@ -212,6 +212,10 @@ typedef struct Rt {
     /* the GS stage on a thread of its own (gs_stage_thread): 1, and that
      * thread's time waiting for work; prof_gs is then its GS work */
     int      gs_stage_thread;
+    /* VIF1 data parsed once (gsvu.c, VcEnt): tags taken from the cache,
+     * learnt, changed since, found changed by the VU thread, emptied */
+    int      no_vif_cache;
+    uint32_t vc_hits, vc_learnt, vc_changed, vc_stale, vc_flushes;
     uint32_t q1_bytes, q2_bytes;    /* the queues' sizes asked for (0: default) */
     uint64_t prof_gss_idle;
     /* prof (GS stage thread): its time by q2 record type (gsvu.c R_*),

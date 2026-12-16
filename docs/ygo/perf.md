@@ -2238,3 +2238,20 @@ So "neither helps" above was too strong: the dialogue leans A's and C's way
 (B has 3 seconds of it, some with disc reads), and the small queues give
 3 % at the peak. Averages over a second do not show how evenly the frames
 come, which may be what is felt; the log has no figure for that yet.
+
+**Model data parsed once (gsvu.c, VcEnt).** The slowest scene is the zoom on
+the two monsters before a fight (~535 batches a vsync; hardware ~17
+vsync/s, main thread full, VU thread ~30 % idle). Counted there on the PC,
+VIF1 gets 1.03 MB a vsync in 2 162 DMA tags, 95 % of it the same bytes at
+the same address as the frame before. Tags of 512 bytes or more are 516 a
+vsync and 86 % of the bytes: model vertices and one MSCAL each. The EE
+parses and copies such a tag four times, then keeps a copy and the parse's
+result and queues a pointer to the copy; it reads 64 bytes of the tag to see
+that it has not changed. Over vsyncs 4300-9790, 84 tags of 512-1023 bytes
+changed after four equal uses, all seen by the samples, and none of 1 KB or
+more; the VU thread also compares every 32nd use. `vifcache=0` turns it off.
+PC, battle route: the 3 273 reference frames identical (1.59 M tags from the
+cache, 1 338 learnt). Azahar: zoom 23.6 -> 24.9 vsync/s,
+dialogue 53.6 -> 56.6, arena 56.6 -> 59.0, battle 48.9 -> 50.1; VIF1 27 ->
+19 % of the main thread at the end of the run. The console should gain more:
+the EE no longer pulls ~880 KB a vsync from memory there.

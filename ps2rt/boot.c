@@ -310,6 +310,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     }
     rt.gs_thread = cfg->gs_thread;
     rt.q1_bytes = cfg->q1_bytes;
+    rt.no_vif_cache = cfg->no_vif_cache;
     rt.q2_bytes = cfg->q2_bytes;
     rt.gs_stage_thread = cfg->gs_thread && cfg->gs_thread->start_gs &&
                          cfg->gs_stage_thread;
