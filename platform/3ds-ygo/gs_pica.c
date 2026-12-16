@@ -112,6 +112,7 @@ static C3D_BufInfo s_hbuf;
 static VuHleVtx *s_harena;
 static int s_hused, s_hflushed;            /* vertices in the arena; out of the cache */
 static int s_hle_on;                       /* the HLE program is bound */
+static int s_hle_cull;                     /* the culling set: GPU_CULLMODE */
 static int s_hle_uok;                      /* s_hle_u is what the uniforms hold */
 static int s_hloc;                         /* location of "cm" */
 static int s_hgen = -1;                    /* the bool "texgen" */
@@ -226,6 +227,7 @@ static void frame_begin(void)
     s_used = s_iused = s_ifirst = 0;
     s_hused = s_hflushed = 0;
     s_hle_on = 0;
+    s_hle_cull = GPU_CULL_NONE;
     s_vflushed = s_iflushed = 0;
     s_kick_draws = s_kick_verts = 0;
     s_cur_ok = s_app_ok = 0;
@@ -424,6 +426,17 @@ static void need(int nv, int ni)
     frame_begin();
 }
 
+/* back faces of the VU1 chains' batches (VU_HLE_CULL); everything else
+ * is drawn with GPU_CULL_NONE */
+static void set_cull(int mode)
+{
+    if (s_hle_cull == mode)
+        return;
+    flush();
+    C3D_CullFace((GPU_CULLMODE)mode);
+    s_hle_cull = mode;
+}
+
 /* back to the program for the CPU's vertices (PV) */
 static void hle_off(void)
 {
@@ -433,6 +446,7 @@ static void hle_off(void)
     C3D_BindProgram(&s_prog);
     C3D_SetAttrInfo(&s_attr);
     C3D_SetBufInfo(&s_buf[s_seg]);
+    set_cull(GPU_CULL_NONE);
     s_hle_on = 0;
 }
 
@@ -933,6 +947,11 @@ static void hle_compute(const VuHleBatch *b, const GSHwState *s, const GSHwHleIn
         u[11][l] = lit ? fbits(b->amb[l]) : 1.0f;
         u[12][l] = lit ? fbits(b->emis[l]) : 0.0f;
         u[13][l] = fbits(b->cscale[l]) * (1.0f / 255.0f);
+        if (l == 3 && (k & VU_HLE_LMAT)) {
+            /* the vertices' alpha is 1: LIGHT_INFINITE_4's is constant */
+            float al = fbits(b->lcol[0][3]);
+            u[13][3] *= al > 255.0f ? 255.0f : al;
+        }
     }
     /* F = 0 without FOG_LINEAR (STQ.w as TRANS leaves it) */
     u[14][0] = s->fog && (k & VU_HLE_FOG) ? fbits(b->fog[0]) : 0.0f;
@@ -1282,6 +1301,13 @@ static int be_hle(const VuHleBatch *b)
     }
     hle_on();
     hle_uniforms(s_hu, (b->kind & VU_HLE_TEXGEN) != 0);
+    /* the chain draws a strip's triangle i where (-1)^i times its area in
+     * clip x/w, y/w is not negative: the odd ones' vertices are swapped
+     * below (sw), and the GPU drops the clockwise ones -- as it sees them
+     * after the viewport's scale, which may mirror */
+    const int sw = (b->kind & VU_HLE_CULL) != 0;
+    set_cull(!sw ? GPU_CULL_NONE
+             : ((b->vscale[0] ^ b->vscale[1]) >> 31) ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW);
     /* ~27 MB a second in Area 1: qcpy, not newlib's memcpy (0.38 ticks a
      * byte against ~0.85; both word aligned) */
     qcpy(s_harena + s_hused, vu_hle_vtx(b) + lo, (size_t)nu * sizeof(VuHleVtx));
@@ -1291,9 +1317,10 @@ static int be_hle(const VuHleBatch *b)
         for (uint32_t t = 0; t < b->ns; t++) {
             int nl = (int)(tg[4 * t] & 0x7fffu);
             for (int i = 0; i + 2 < nl; i++) {
+                int o = i & sw;
                 ix[0] = (u16)(a + i);
-                ix[1] = (u16)(a + i + 1);
-                ix[2] = (u16)(a + i + 2);
+                ix[1] = (u16)(a + i + 1 + o);
+                ix[2] = (u16)(a + i + 2 - o);
                 ix += 3;
             }
             a += nl;
@@ -1308,14 +1335,15 @@ static int be_hle(const VuHleBatch *b)
         for (uint32_t t = 0; t < b->ns; t++) {
             int nl = (int)(tg[4 * t] & 0x7fffu);
             for (int i = a; i + 2 < a + nl; i++) {
+                int o = (i - a) & sw;
                 if (c[i] & c[i + 1] & c[i + 2])
                     continue;
                 if (c[i] | c[i + 1] | c[i + 2]) {
-                    w += hle_clip_tri(v, i, i + 1, i + 2, base, &nn, ix + w);
+                    w += hle_clip_tri(v, i, i + 1 + o, i + 2 - o, base, &nn, ix + w);
                 } else {
                     ix[w] = (u16)(base + i);
-                    ix[w + 1] = (u16)(base + i + 1);
-                    ix[w + 2] = (u16)(base + i + 2);
+                    ix[w + 1] = (u16)(base + i + 1 + o);
+                    ix[w + 2] = (u16)(base + i + 2 - o);
                     w += 3;
                 }
             }

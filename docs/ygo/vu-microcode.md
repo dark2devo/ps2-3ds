@@ -427,6 +427,17 @@ with it as well; a shader does not truncate positions to 1/16 pixel, and
 text loses rows by it, so with `vu_hle_flat` 0 (the 3DS) batches whose
 matrix makes w constant stay with the microcode.
 
+LIGHT_INFINITE_4 starts a chain as well (`VU_HLE_LMAT`): the colour is the
+light's sum and ambient alone, alpha lcol[0].w, the unpacked colours are
+not read. And the clip stage can be CLIP_TRIANGLESTRIP_ARRAY_CULLFACE
+(`VU_HLE_CULL`), which never takes the no-clip exit: CLIP_STANDARD loops
+over the triangles, each through the modules at qwords 33.x
+(CLIP_VERTEX_SETUP), 35.x (CULL_BACKFACE), 36.x ([CLIP_FOG_LINEAR]
+VIEWPORT_KICK_END_CLIP), a packet each with the tag of qword 25, then an
+empty tag (qword 73). CULL_BACKFACE leaves a strip's triangle i when (-1)^i
+times its area in x/w, y/w is not negative; the 3DS swaps the odd
+triangles' vertices and sets the PICA's culling.
+
 Where the batch goes (`gsvu.c`, record `R_HLE` on the VU thread's queue):
 `gs_hw_hle_hook` if a GPU back end draws it itself, else `vu_hle_build`,
 which makes the packets the chain would have kicked with the fast mode's

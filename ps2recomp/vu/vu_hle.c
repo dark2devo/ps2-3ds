@@ -47,6 +47,7 @@ int vu_hle_pending;
 /* library offsets of the modules (vu_blocks) */
 #define LIB_CONVERT   0x0c370u
 #define LIB_LIGHT     0x05de0u
+#define LIB_LIGHT4    0x05990u      /* LIGHT_INFINITE_4 */
 #define LIB_TRANS     0x007e0u      /* TRANS_MVP_SCALE */
 #define LIB_CONVTRANS 0x00c30u      /* TRANS_CONVERT_MVP_SCALE */
 #define LIB_MV        0x01010u
@@ -57,6 +58,11 @@ int vu_hle_pending;
 #define LIB_SCALE     0x0c4a0u
 #define LIB_CLIPTSA   0x0cbf0u
 #define LIB_CLIPEXIT  0x0d280u      /* CLIP_SHARED + 0x270 */
+#define LIB_CLIPTSAC  0x0cfa0u      /* CLIP_TRIANGLESTRIP_ARRAY_CULLFACE */
+#define LIB_CLIPSETUP 0x0d010u      /* CLIP_VERTEX_SETUP */
+#define LIB_CULLBACK  0x0f1d0u
+#define LIB_CLIPFOG   0x0ed70u      /* CLIP_FOG_LINEAR */
+#define LIB_VKEC      0x0da80u      /* VIEWPORT_KICK_END_CLIP */
 #define LIB_FOG       0x0e640u
 #define LIB_VKEA      0x0b1b0u
 #define LIB_ENDSTAGE  0x00140u
@@ -139,6 +145,8 @@ static void chain_vertex(const VuHleBatch *b, const VuHleVtx *v, HV *o)
     const unsigned k = b->kind;
     for (l = 0; l < 4; l++)
         C[l] = vu_xitof(v->c[l], 0);                     /* EXECUTE_CONVERT_COLOR */
+    if (k & VU_HLE_LMAT)
+        C[3] = b->lcol[0][3];                            /* LIGHT_INFINITE_4 */
     if (k & VU_HLE_LIGHT) {
         /* LIGHT_INFINITE_4_MC_AD (light_x) */
         for (l = 0; l < 4; l++) {
@@ -194,6 +202,54 @@ static void chain_vertex(const VuHleBatch *b, const VuHleVtx *v, HV *o)
 
 /* ---- the packets ------------------------------------------------------- */
 
+/* CLIP_STANDARD's loop over the triangles where none is clipped: one
+ * packet a triangle CULL_BACKFACE leaves, by VIEWPORT_KICK_END_CLIP */
+static void build_cull(const VuHleBatch *b,
+                       void (*kick)(void *user, const uint32_t *qw, uint32_t n),
+                       void *user)
+{
+    static HV h[VU_HLE_MAXV];
+    uint32_t pk[4 * 10], t, i, j, l, a = 0;
+    const uint32_t *tags = vu_hle_tags(b);
+    const VuHleVtx *vt = vu_hle_vtx(b);
+    for (i = 0; i < b->nv; i++)
+        chain_vertex(b, &vt[i], &h[i]);
+    memcpy(pk, b->ctag, 16);
+    pk[0] = 0xffff8003u;
+    for (t = 0; t < b->ns; t++) {
+        uint32_t nl = tags[4 * t] & 0xffffu, sg = ONE;
+        for (i = 0; i + 2 < nl; i++, sg ^= 0x80000000u) {
+            const HV *v = &h[a + i];
+            uint32_t x[3], y[3], z = 0u, c, *o = pk + 4;
+            for (j = 0; j < 3; j++) {
+                x[j] = vu_xmul(v[j].r[0], v[j].qz);
+                y[j] = vu_xmul(v[j].r[1], v[j].qz);
+            }
+            for (j = 0; j < 3; j++) {
+                uint32_t n = j == 2 ? 0 : j + 1;
+                c = vu_xmsub(vu_xmul(x[j], y[n]), x[n], y[j]);
+                z = j ? vu_xmadd(z, c, sg) : vu_xmul(c, sg);
+            }
+            if (z >> 31)
+                continue;
+            for (j = 0; j < 3; j++, o += 12) {
+                o[0] = vu_xmul(v[j].st[0], v[j].qz);
+                o[1] = vu_xmul(v[j].st[1], v[j].qz);
+                o[2] = v[j].qz;
+                o[3] = v[j].f;
+                for (l = 0; l < 4; l++)
+                    o[4 + l] = vu_xftoi(v[j].c[l], 0);
+                for (l = 0; l < 3; l++)
+                    o[8 + l] = vu_xftoi(vu_xmadd(vu_xadd(b->voff[l], 0u), b->vscale[l],
+                                                 vu_xmul(v[j].r[l], v[j].qz)), 4);
+                o[11] = vu_xftoi(v[j].f, 4);
+            }
+            kick(user, pk, 10);
+        }
+        a += nl;
+    }
+}
+
 void vu_hle_build(const VuHleBatch *b,
                   void (*kick)(void *user, const uint32_t *qw, uint32_t n),
                   void *user)
@@ -202,6 +258,10 @@ void vu_hle_build(const VuHleBatch *b,
     const uint32_t *tags = vu_hle_tags(b);
     const VuHleVtx *vt = vu_hle_vtx(b);
     uint32_t accb[3], t, i, l, a = 0;
+    if (b->kind & VU_HLE_CULL) {
+        build_cull(b, kick, user);
+        return;
+    }
     for (l = 0; l < 3; l++)
         accb[l] = vu_xmul(b->voff[l], ONE);              /* mulaw.xyz ACC,vf05,vf00w */
     for (t = 0; t < b->ns; t++) {
@@ -266,6 +326,12 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
         if (nl < 1 || nl > 1000)
             return NULL;
         memcpy(tags + 4 * t, m + QWI(pos0 - 16u + t), 16);
+        if (kind & VU_HLE_CULL) {
+            /* the strip as it would be with the triangles' tag */
+            tags[4 * t + 1] = (m[QWI(25) + 1] & ~(7u << 15)) | 4u << 15;
+            tags[4 * t + 2] = m[QWI(25) + 2];
+            tags[4 * t + 3] = m[QWI(25) + 3];
+        }
         nv += nl;
     }
     if (nv > (uint32_t)sn)
@@ -288,7 +354,7 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
         uint32_t i = (sn & 1) ? (uint32_t)sn : (uint32_t)sn - 1u;
         b->vf18w = m[QWI(nrm0 + (i ? i : 1u)) + 3];
     } else {
-        b->vf18w = (kind & VU_HLE_LIGHT) ? ONE : vu->vf[18].u[3];
+        b->vf18w = (kind & VU_HLE_LIGHT) && !(kind & VU_HLE_LMAT) ? ONE : vu->vf[18].u[3];
     }
     for (l = 0; l < 4; l++) {
         cp4(b->mat[l], m, ((kind & VU_HLE_MV) ? 0u : 4u) + l);
@@ -304,7 +370,11 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     for (l = 0; l < 4; l++)
         cp4(b->lcol[l], m, vi7 + 6u + l);
     cp4(b->amb, m, vi7 + 14u);
-    cp4(b->emis, m, vi7 + 15u);
+    if (kind & VU_HLE_LMAT)
+        memset(b->emis, 0, 16);
+    else
+        cp4(b->emis, m, vi7 + 15u);
+    cp4(b->ctag, m, 25);
     cp4(b->fog, m, 31);
     cp4(b->vscale, m, 44);
     cp4(b->voff, m, 45);
@@ -312,6 +382,9 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     for (j = 0; j < nv; j++) {
         const uint32_t *p = m + QWI(pos0 + j), *nr = m + QWI(nrm0 + j);
         const uint32_t *c = m + QWI(col0 + j), *s = m + QWI(stq0 + j);
+        static const uint32_t c1[4] = { 1u, 1u, 1u, 1u };
+        if (kind & VU_HLE_LMAT)
+            c = c1;
         if ((c[0] | c[1] | c[2] | c[3]) > 255u)
             return NULL;
         vt[j].p[0] = p[0]; vt[j].p[1] = p[1]; vt[j].p[2] = p[2];
@@ -416,7 +489,7 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
     unsigned kind = 0;
     VuHleBatch *b;
     int clip = 0;
-    if ((lib_off != LIB_CONVERT && lib_off != LIB_CONVTRANS) || vu->data_mask != 0x3fffu || vu_hle_pending)
+    if ((lib_off != LIB_CONVERT && lib_off != LIB_CONVTRANS && lib_off != LIB_LIGHT4) || vu->data_mask != 0x3fffu || vu_hle_pending)
         return 0;
     vi1 = vu->vi[1];
     for (j = 0; j < 10; j++) {
@@ -427,6 +500,8 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
         kind |= VU_HLE_LIGHT;
         k++;
     }
+    if (lib_off == LIB_LIGHT4)
+        kind |= VU_HLE_LIGHT | VU_HLE_LMAT;
     if (lib_off == LIB_CONVTRANS) {
         /* converted and transformed already: the clip stage or on */
     } else if (L[k] == LIB_TRANS) {
@@ -454,6 +529,19 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
             return 0;
         clip = 1;
         k += 2;
+    } else if (L[k] == LIB_CLIPTSAC) {
+        /* the stages a triangle goes through: qwords 33.x, 35.x on */
+        uint32_t f = L[k + 2] == LIB_FOG;
+        if (L[k + 1] != LIB_CLIPEXIT ||
+                lib_at(vu, (uint16_t)m[QWI(33)]) != LIB_CLIPSETUP ||
+                lib_at(vu, (uint16_t)m[QWI(35)]) != LIB_CULLBACK ||
+                (f && lib_at(vu, (uint16_t)m[QWI(36)]) != LIB_CLIPFOG) ||
+                lib_at(vu, (uint16_t)m[QWI(36u + f)]) != LIB_VKEC ||
+                m[QWI(31) + 2] != (f ? ONE : 0u))
+            return 0;
+        clip = 1;
+        kind |= VU_HLE_CULL;
+        k += 2;
     }
     if (L[k] == LIB_FOG) {
         kind |= VU_HLE_FOG;
@@ -472,12 +560,14 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
         vu_hle_stats.declined++;
         return 0;
     }
-    vu_hle_stats.kind_runs[kind & 63u]++;
+    vu_hle_stats.kind_runs[kind & 255u]++;
     if (vu_hle_mode == 2) {
         /* the chain runs; its kicks are compared with these at the end */
         hlog[0].n = hlog[1].n = 0;
         hlog[0].kicks = hlog[1].kicks = 0;
         vu_hle_build(b, hle_kick_rec, NULL);
+        if (kind & VU_HLE_CULL)                  /* the loop's end: an empty tag */
+            hle_kick_rec(NULL, m + QWI(73), 1);
         vu_xgkick_tap = hle_tap;
         hle_kind = kind;
         vu_hle_pending = 1;

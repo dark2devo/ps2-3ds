@@ -2105,3 +2105,24 @@ does it once for the accesses that follow each other through one base; the
 host's allocation is padded by the 64 KB an offset can reach. EE .text 13.5
 -> 11.4 MB; the PC frames are the same. Arena 53.9 -> 55.4, dialogue 52.1
 -> 55.4, Area 1 46.0 -> 46.1.
+
+**Run 25 (New 3DS, build 03:20): the battle is not the arena's intro.** No
+crash, 31 vsync/s over the run. The bench route stopped at the dialogue; in
+the battle itself (vsync 9500 on, ~21 vsync/s) the VU thread was 100 % busy
+(VU 75 %) and the main thread waited 25-48 % for room in q1. The packets
+not from HLE batches grew from 250 to 1 500 a vsync as capsules were
+summoned: each capsule is drawn twice (LIGHT_INFINITE_4 TRANS_MV ..., then
+TEXGEN_SPHERICAL) through CLIP_TRIANGLESTRIP_ARRAY_CULLFACE, CULL_BACKFACE
+and VIEWPORT_KICK_END_CLIP, one XGKICK a triangle.
+
+**These chains taken over (VU_HLE_LMAT, VU_HLE_CULL; vu-microcode.md).**
+The strips go to the GPU whole, which culls. Check mode, the battle route
+to vsync 9800: 1 370 473 batches, 0 differ; mode 1 against 0: 3 273 frames
+identical. The bench goes on to the battle now (10200 vsyncs). Azahar,
+vsync/s, before -> after: battle 24.9 -> 45.5, Area 1 45.9 -> 48.6, Select
+Area 33.8 -> 36.9, arena 55.7 -> 56.8, dialogue 36.9 -> 37.3 (its window
+now has the loads after it).
+
+**The 11 s freeze at vsync 15719** was the log: its file grew to 3 MB
+(FSFILE_SetSize, 11.8 s) and a disc read waited behind it. The `run`
+lines are printed every tenth second now, about half the text.

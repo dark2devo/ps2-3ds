@@ -1364,7 +1364,12 @@ static void on_frame(uint32_t vsync, void *user)
         Snap cur;
         snap(&cur);
         report(&s_prev, &cur, "last s", 7);
-        report(&s_first, &cur, "run", 10);
+        /* the run's own totals every tenth time: with them each second the
+         * log passed 2 MB in 8 minutes (run 25), and the file's growth to
+         * 3 MB held up the game's disc reads for 11 s */
+        static unsigned nrep;
+        if (++nrep % 10 == 0)
+            report(&s_first, &cur, "run", 10);
         if (s_hw)
             gs_pica_stats_reset_max();
         fprintf(stderr, "\x1b[13;1H\x1b[2Kvsync %u  steps %u  flips %u",

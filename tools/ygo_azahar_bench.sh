@@ -3,8 +3,8 @@
 # content, an input script into Free Battle (the user's imported save,
 # slot 1, Load Data, Area 1), and the mean vsync/s per screen.
 #   tools/ygo_azahar_bench.sh [vsyncs] [extra config lines...]
-#     vsyncs   stop there (default 5100: Select Area and Area 1; 8400 also
-#              the duel arena and dialogue, about 15 minutes)
+#     vsyncs   stop there (default 5100: Select Area and Area 1; 10200 also
+#              the duel arena, the dialogue and the battle)
 #     extra    e.g. vunative=0 or frameskip=1, added to the bench config
 # - installs ygo3ds/YGO-CMC-3DS.cia (INSTALL=0 skips)
 # - for the run, writes sdmc:/ygocmc_config.txt (threads=2, prof=1,
@@ -79,21 +79,10 @@ cp -r "$ASIDE/ygocmc_save" "$SD/ygocmc_save"
 { echo threads=2; echo prof=1; echo "vsyncs=$vsyncs"; for l in "$@"; do echo "$l"; done; } \
     > "$SD/ygocmc_config.txt"
 cp platform/pc-ygo/scripts/freebattle_psv.txt "$SD/ygocmc_input.txt"
-cat >> "$SD/ygocmc_input.txt" <<'EOF'
-# the duel: CROSS through the dialogue
-7050 4000
-7060 0
-7250 4000
-7260 0
-7450 4000
-7460 0
-7650 4000
-7660 0
-7850 4000
-7860 0
-8050 4000
-8060 0
-EOF
+# the duel: CROSS through the dialogue and the order cards (to ~9400), then
+# capsules are summoned: the battle itself
+for ((v = 7000; v < 16000; v += 100)); do echo "$v 4000"; echo "$((v + 10)) 0"; done \
+    >> "$SD/ygocmc_input.txt"
 
 clear_shaders
 t0=$(date +%s)
@@ -124,7 +113,8 @@ BEGIN {
     lo[++k] = 4250; hi[k] = 4400; nm[k] = "Select Area (4250-4400)"
     lo[++k] = 4450; hi[k] = 5100; nm[k] = "Area 1 (4450-5100)"
     lo[++k] = 6300; hi[k] = 7000; nm[k] = "duel arena (6300-7000)"
-    lo[++k] = 7000; hi[k] = 8400; nm[k] = "duel dialogue (7000-8400)"
+    lo[++k] = 7000; hi[k] = 7800; nm[k] = "duel dialogue (7000-7800)"
+    lo[++k] = 9550; hi[k] = 10150; nm[k] = "battle (9550-10150)"
 }
 END {
     printf "reached vsync %d\n", at

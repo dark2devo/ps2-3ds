@@ -35,6 +35,8 @@ extern "C" {
  *   (or, for EXECUTE_CONVERT_COLOR and TRANS_MVP_SCALE without light,
  *   TRANS_CONVERT_MVP_SCALE, the two in one module)
  *   [CLIP_TRIANGLESTRIP_ARRAY, CLIP_SHARED's no-clip exit]   (clip)
+ *   | CLIP_TRIANGLESTRIP_ARRAY_CULLFACE, CLIP_STANDARD with CULL_BACKFACE
+ *   [CLIP_FOG_LINEAR] VIEWPORT_KICK_END_CLIP a triangle      VU_HLE_CULL
  *   [FOG_LINEAR]                                   VU_HLE_FOG
  *   VIEWPORT_KICK_END_ARRAY, EXECUTE_ENDSTAGE */
 enum {
@@ -43,7 +45,12 @@ enum {
     VU_HLE_NRM    = 4,      /* eye normals = nmat * n (for TEXGEN) */
     VU_HLE_TEXGEN = 8,      /* S, T: sphere map of the eye reflection, tgm */
     VU_HLE_TEXMAT = 16,     /* S, T = tmat * (S, T, R, 1) */
-    VU_HLE_FOG    = 32      /* F from the clip w (else 0) */
+    VU_HLE_FOG    = 32,     /* F from the clip w (else 0) */
+    VU_HLE_LMAT   = 64,     /* with LIGHT: LIGHT_INFINITE_4, which starts the
+                               chain: the colour is the light's alone, alpha
+                               lcol[0].w; the vertices' c are 1 */
+    VU_HLE_CULL   = 128     /* back faces not drawn: a strip's triangle i is
+                               where (-1)^i * (its area in x/w, y/w) < 0 */
 };
 /* the first chain taken over */
 #define VU_HLE_LIGHT_FOG (VU_HLE_LIGHT | VU_HLE_FOG)
@@ -82,7 +89,8 @@ typedef struct VuHleBatch {
     uint32_t nmat[3][4];     /* qwords 8..10: eye normal = nmat * n */
     uint32_t tmat[4][4];     /* qwords 16..19: the texture matrix */
     uint32_t tgm[4][4];      /* qwords 20..23: TEXGEN_SPHERICAL's matrix */
-} VuHleBatch;                 /* 544 bytes */
+    uint32_t ctag[4];        /* VU_HLE_CULL: qword 25, a triangle's GIF tag */
+} VuHleBatch;                 /* 560 bytes */
 
 static inline const uint32_t *vu_hle_tags(const VuHleBatch *b)
 {
@@ -98,7 +106,7 @@ typedef struct VuHleStats {
     uint32_t declined, clipped;      /* declined; of which the clip stage would clip */
     uint32_t flat;                   /* 2D batches left to the microcode */
     uint32_t checked, mismatched;
-    uint32_t kind_runs[64];          /* taken (or checked), by kind */
+    uint32_t kind_runs[256];         /* taken (or checked), by kind */
 } VuHleStats;
 
 /* 0 off (default), 1 on, 2 check */
