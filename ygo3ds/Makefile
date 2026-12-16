@@ -80,6 +80,12 @@ LIBS	:= $(YGO_LIB) -lcitro3d -lctru -lm
 # libctru's panics (svcBreak, e.g. a full GPU command buffer) are logged
 # first by __wrap_svcBreak (platform/3ds-ygo/game3ds.c)
 LDFLAGS	+=	-Wl,--wrap=svcBreak
+# the game's hot functions next to each other (docs/ygo/perf.md); YGO_ORDER=
+# links them in the order of their addresses
+YGO_ORDER ?= $(wildcard $(dir $(YGO_LIB))order.ld)
+ifneq ($(YGO_ORDER),)
+LDFLAGS	+=	-Wl,--section-ordering-file,$(YGO_ORDER)
+endif
 endif
 
 #---------------------------------------------------------------------------------

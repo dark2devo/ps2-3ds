@@ -64,6 +64,9 @@ typedef struct Ps2rtConfig {
     /* with gs_thread: 1 runs the GS stage on a thread of its own
      * (gs_thread->start_gs), 0 on the calling thread in its waits */
     int         gs_stage_thread;
+    /* the queues to the VU and the GS thread, bytes (a power of two, 256 KB
+     * to 4 MB; else the defaults, gsvu.c) */
+    uint32_t    q1_bytes, q2_bytes;
     /* 1: draw every second picture only (docs/ygo/perf.md, "Frame skip"):
      * VU1 programs that never wrote SIGNAL, FINISH or LABEL are not run
      * in every second game frame (flip to flip), whose pictures the

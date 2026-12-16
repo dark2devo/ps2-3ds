@@ -140,6 +140,8 @@ AccessControlInfo:
     ClearTimer: 29
     CloseHandle: 35
     ConnectToPort: 45
+    # the CPU's cache and stall counters (platform/3ds-ygo/pmu3ds.c)
+    ControlPerformanceCounter: 62
     ControlMemory: 1
     CreateAddressArbiter: 33
     CreateEvent: 23

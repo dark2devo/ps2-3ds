@@ -50,7 +50,9 @@ INC     := -I$(ROOT)/ps2recomp/include -I$(ROOT)/ps2rt -I$(ROOT)/ps2recomp/vu \
            -I$(ROOT)/gs -I$(CTRULIB)/include
 CFLAGS  := $(ARCH) $(OPT) -g -std=gnu99 -Wall -Wno-unused-parameter \
            -Wno-format-truncation -ffunction-sections -D__3DS__ -DEE_PROF=$(PROF) $(INC)
-GENFLAGS := $(ARCH) $(GENOPT) -std=gnu99 -w -fno-strict-aliasing -DEE_PROF=$(PROF) \
+# a section a function: the app is linked with the hot ones together
+# (hot_funcs.txt, tools/ygo_hot_order.py; $(OUT)/order.ld)
+GENFLAGS := $(ARCH) $(GENOPT) -ffunction-sections -std=gnu99 -w -fno-strict-aliasing -DEE_PROF=$(PROF) \
            -I$(ROOT)/ps2recomp/include -I$(GEN) -include $(ROOT)/ps2rt/rt_hook.h
 VUFLAGS := $(ARCH) $(VUOPT) -std=gnu99 -w -fno-math-errno -ffp-contract=off \
            -I$(ROOT)/ps2recomp/vu -I$(VUGEN)
@@ -73,7 +75,14 @@ VU_STAMP := $(VUGEN)/vu_modules.c
 VU_SRC   = $(wildcard $(VUGEN)/vu_blk_*.c) $(VU_STAMP)
 VU_OBJ   = $(patsubst $(VUGEN)/%.c,$(OUT)/$(VUDIR)/%.o,$(VU_SRC))
 
-all: $(LIB)
+ORDER := $(dir $(LIB))order.ld
+all: $(LIB) $(ORDER)
+
+# (the entry stays first)
+$(ORDER): $(ROOT)/platform/3ds-ygo/hot_funcs.txt $(ROOT)/platform/3ds-ygo/Makefile
+	@mkdir -p $(dir $@)
+	awk 'BEGIN { print ".text : {\n*(.crt0)\n*(.init)" } /^[0-9a-f]/ { print "*(.text.f_" $$1 ")" } \
+	     END { print "}" }' $< > $@
 
 $(GEN_STAMP): $(HLE) $(ENTRIES) $(ARGS) $(wildcard $(ROOT)/ps2recomp/*.py)
 	python3 -I $(ROOT)/ps2recomp/ps2recomp.py --hle $(HLE) \

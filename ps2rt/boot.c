@@ -309,6 +309,8 @@ int ps2rt_run(const Ps2rtConfig *cfg)
         rt.prof_gap_t[2] = rt.clock_hz / 10000u;     /* 100 us */
     }
     rt.gs_thread = cfg->gs_thread;
+    rt.q1_bytes = cfg->q1_bytes;
+    rt.q2_bytes = cfg->q2_bytes;
     rt.gs_stage_thread = cfg->gs_thread && cfg->gs_thread->start_gs &&
                          cfg->gs_stage_thread;
     rt.frameskip = cfg->frameskip;

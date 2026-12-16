@@ -2163,3 +2163,30 @@ vertex's inputs are converted only when an edge at it is cut. The same
 bits as before: 1 461 709 random triangles on the PC, 0 differ. Azahar,
 battle 48.1 -> 49.4 vsync/s, Area 1 50.0 -> 51.2; one run each, and runs
 spread by about 1. The main and the GS thread are both nearly full there.
+
+**The main thread on hardware: caches, not instructions (next run).** In the
+battle the main thread is ~99 % busy on the console at ~30 vsync/s, where
+Azahar, which counts instructions and has no caches, gets ~49. Azahar's
+profile there (PROF=1, 12 640 samples): EE code 73 %, VIF1 and its DMA 27 %;
+the EE part is flat (the top function 3.3 %, the 25 hottest 48 %). Three
+things to measure what the rest is:
+
+* *The hot functions together.* The recompiled code is 12 024 functions,
+  11 MB, linked by address; the 492 seen running in the battle (865 KB) lay
+  over 437 4-KB pages. Each function has its own section now and
+  `platform/3ds-ygo/hot_funcs.txt` (addresses only) gives the linker the
+  order, callees next to their main caller, the hottest groups first: 274
+  pages. The list holds the 1 203 functions seen anywhere in the bench's 3D
+  scenes; made by `tools/ygo_hot_order.py` from PROF=1 samples, so rerun it
+  if the profile moves. `make -C ygo3ds YGO_ORDER=` links by address. Azahar
+  shows no difference (battle 49.0), as it must.
+* *The CPU's own counters* (pmu3ds.c, with `prof=1`): a `pmu last s` line a
+  second, six pairs of events in turn (instructions, cache and TLB misses,
+  stalls), for core 0. At the start it times a load that hits L1, L2 and
+  memory. Azahar answers the calls with zeros.
+* *Smaller queues* (`q1kb=`, `q2kb=`, 256 to 4096; defaults 4096 and 2048).
+  The two rings are written end to end, 6 MB through a 2 MB L2, so every
+  record written or read may be a miss. At 512 KB each they would stay in
+  it, at the price of waits when a thread runs ahead. Not judged yet.
+  PC, battle route with two threads and 512 or 256 KB each: the 3 273
+  reference frames identical.

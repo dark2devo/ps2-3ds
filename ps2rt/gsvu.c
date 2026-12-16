@@ -237,6 +237,8 @@ void vu_xgkick(VUState *vu, uint16_t addr)
  * GS stage gets a whole texture transfer at once (gs_texpack.c needs its
  * hash before it writes; Area 1's largest: 256 KB) */
 #define GIF_CHUNK (512u << 10)
+static uint32_t gif_chunk = GIF_CHUNK;  /* (less with small queues) */
+static uint32_t raw_words = Q1_SIZE / 16;   /* a raw run is cut after this */
 #define Q2_BATCH (8u << 10)         /* q2 data published at least this often */
 
 enum { R_PAD, R_UNP, R_MPGMAP, R_MPGCOPY, R_GIF, R_PRIV, R_VSYNC, R_VU1,
@@ -1474,7 +1476,7 @@ void rt_gif(int path, const uint8_t *p, uint32_t nqw)
         return;
     }
     while (nqw) {
-        uint32_t k = nqw < GIF_CHUNK / 16 ? nqw : GIF_CHUNK / 16;
+        uint32_t k = nqw < gif_chunk / 16 ? nqw : gif_chunk / 16;
         q1_put(R_GIF, (uint32_t)path, k, p, k * 16);
         p += k * 16;
         nqw -= k;
@@ -2838,6 +2840,13 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
                 raw = 1;
             }
             if (raw) {
+                if (sp0 != ~0u && i - 1 - sp0 > raw_words) {
+                    /* (only with a small q1: the record must fit) */
+                    if (sp_use)
+                        vifraw_put(&sp_st, p + sp0 * 4, (i - 1 - sp0) * 4);
+                    sp0 = ~0u;
+                    sp_use = 0;
+                }
                 if (sp0 == ~0u) {
                     sp0 = i - 1;
                     sp_st.cycle = v->cycle;
@@ -2956,13 +2965,26 @@ static int q_init(Queue *q, uint32_t size)
     return 1;
 }
 
+static uint32_t q_bytes(uint32_t want, uint32_t def)
+{
+    return want >= 256u << 10 && want <= 4u << 20 && !(want & (want - 1)) ? want : def;
+}
+
 /* threaded mode: the queues, the events, the VU thread; 0 if not
  * possible */
 static int gs_thread_start(void)
 {
     const Ps2rtThreadOps *th = rt.gs_thread;
-    if (!q_init(&q1, Q1_SIZE) || !q_init(&q2, Q2_SIZE))
+    uint32_t s1 = q_bytes(rt.q1_bytes, Q1_SIZE), s2 = q_bytes(rt.q2_bytes, Q2_SIZE);
+    if (!q_init(&q1, s1) || !q_init(&q2, s2))
         return 0;
+    /* a record takes at most half of either queue */
+    gif_chunk = s1 < s2 ? s1 / 2 : s2 / 2;
+    if (gif_chunk > GIF_CHUNK)
+        gif_chunk = GIF_CHUNK;
+    raw_words = s1 / 16;    /* a quarter of q1, in words */
+    if (s1 != Q1_SIZE || s2 != Q2_SIZE)
+        printf("GS side: queues of %u and %u KB\n", (unsigned)(s1 >> 10), (unsigned)(s2 >> 10));
     q2_head = 0;
     memset(&p1s, 0, sizeof p1s);
     memset(&p2s, 0, sizeof p2s);

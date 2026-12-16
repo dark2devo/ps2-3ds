@@ -59,6 +59,7 @@
 #include "ygo_game.h"
 #include "gs_hw.h"
 #include "gs_pica.h"
+#include "ygo_pmu.h"
 #include "vu_state.h"
 #include "vu_hle.h"
 
@@ -1118,6 +1119,8 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                 static const char *const wn[4] = { "kick end", "CSR/SIGLBLID read",
                                                    "VU1 memory", "everything" };
                 double ws = 0;
+                if (what[0] == 'l')
+                    ygo_pmu_report(sec, (unsigned)(b->vsync - a->vsync));
                 printf("  ee waits %s:", what);
                 for (int k = 0; k < 4; k++) {
                     double d = (double)(b->wait_site[k] - a->wait_site[k]);
@@ -1490,7 +1493,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * with the GPU GS only) on VU1 as before; with threads=2,
      * "gsthread=0|1", "sndthread=0|1", "gscore=1|2" (the GS thread's core), "vucore=1|2"
      * (the VU thread's core) and "core1limit=N" (the share of core 1 asked
-     * for, 5-89; default 89 with vucore=1, else 80); "texpack=0": no
+     * for, 5-89; default 89 with vucore=1, else 80) and "q1kb=N", "q2kb=N"
+     * (the queues' sizes, 256 to 4096, powers of two); "texpack=0": no
      * prepared textures (gs/gs_texpack.c; else TEXPACK_FILE if there),
      * "texpack=check": write by pixels too and compare; "texlearn=KB":
      * memory for transfers learnt while running (default 6144, 0 off);
@@ -1521,6 +1525,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_coretest = 1;
             else if (!strncmp(line, "evpoll=", 7))
                 s_ev_poll_us = (u32)atoi(line + 7);
+            else if (!strncmp(line, "q1kb=", 5))
+                cfg.q1_bytes = (uint32_t)atoi(line + 5) << 10;
+            else if (!strncmp(line, "q2kb=", 5))
+                cfg.q2_bytes = (uint32_t)atoi(line + 5) << 10;
             else if (!strncmp(line, "core1limit=", 11))
                 s_core1_want = atoi(line + 11);
             else if (!strncmp(line, "prof=1", 6))
@@ -1698,7 +1706,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     atexit(at_exit);
     watchdog_start();
     ygo_prof_start();         /* EE_PROF builds only (prof3ds.c) */
+    if (cfg.prof_detail)
+        ygo_pmu_start();
     int rc = ps2rt_run(&cfg);
+    ygo_pmu_stop();
     s_ev_quit = 1;
     watchdog_stop();
     s_running = 0;

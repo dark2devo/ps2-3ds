@@ -475,6 +475,14 @@ int main(int argc, char **argv)
             const char *m = argv[++i];
             vu_native_mode = !strcmp(m, "check") ? 2 : atoi(m) ? 1 : 0;
         }
+        else if (!strcmp(a, "--q1kb") && v) {
+            cfg.q1_bytes = (uint32_t)atoi(v) << 10;
+            i++;
+        }
+        else if (!strcmp(a, "--q2kb") && v) {
+            cfg.q2_bytes = (uint32_t)atoi(v) << 10;
+            i++;
+        }
         else if (!strcmp(a, "--vu-hle") && v) {
             const char *m = argv[++i];
             vu_hle_mode = !strcmp(m, "check") ? 2 : atoi(m) ? 1 : 0;
