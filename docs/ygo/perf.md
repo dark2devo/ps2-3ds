@@ -2137,3 +2137,19 @@ the start of C3D_Context. Azahar, one run each: the GS thread's draw part
 24.0 -> 22.3 %, battle 45.9 -> 46.2 vsync/s, the other windows +0 to 1 %
 (near the noise: the VU thread is the limit in the battle). Not measured
 on hardware yet.
+
+**The VU thread was unpacking, not computing (vifraw_apply, capture).** A
+tag set at each part of the VU thread's work, sampled every half
+millisecond in the battle (9550-10150): UNPACKs 41 %, the vertices' capture
+11.5 %, everything the microcode does ~25 %. 26.9 M vectors there; V2-32
+under STMASK f0f0f0f0 (x, y) and V3-32 under 40404040 (w from the row) are
+6.6 M each and took the general way: decoded to a buffer through mask
+tables made afresh at each STMASK, then copied lane by lane. They have
+their own loops now, straight into VU memory, and so do V3-32 and V4-8
+(ARM: load/store multiple, 2 to 8 instructions a vector); the capture loop
+likewise. Checks: the ARM loops against the C ones under qemu-arm, 20 000
+random cases, 0 differ (a planted fault is found); PC, battle route to
+vsync 9800 with --threads 2: 3 273 frames identical (the C loops). Azahar:
+battle 46.2 -> 48.1 vsync/s, Select Area 36.7 -> 45.1, Area 1 49.2 -> 50.0,
+arena 56.9 -> 57.2; the VU thread in the battle 0 % -> 19-37 % idle. The GS
+thread is the limit there now (under prof=1, whose clock reads it pays).

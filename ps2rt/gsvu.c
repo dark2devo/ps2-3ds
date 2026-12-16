@@ -2259,7 +2259,7 @@ static void NAME(const Vif *v, uint32_t *q, const uint8_t *s, uint32_t n,    \
 
 UNPQ_FNS(unp_s32, 4, UNP_S32, 1)
 UNPQ_FNS(unp_v2_32, 8, UNP_V2_32, 1)
-UNPQ_FNS(unp_v3_32, 12, UNP_V3_32, 0)
+UNPQ_FN(unp_v3_32_qm, 12, UNP_V3_32, 0, 1)
 UNPQ_FNS(unp_v4_32, 16, UNP_V4_32, 1)
 UNPQ_FNS(unp_s16s, 2, UNP_S16(int16_t), 1)
 UNPQ_FNS(unp_s16u, 2, UNP_S16(uint16_t), 1)
@@ -2277,11 +2277,98 @@ UNPQ_FNS(unp_v3_8s, 3, UNP_V3_8(int8_t), 0)
 UNPQ_FNS(unp_v3_8u, 3, UNP_V3_8(uint8_t), 0)
 UNPQ_FNS(unp_v45, 2, UNP_V45, 1)
 
+/* The loops nearly every vector goes through, the vectors one after the
+ * other in memory (n >= 1; s is word aligned, as all of a VIF stream).
+ * ARM: load and store multiples, two to seven instructions a vector. */
+#if defined(__arm__) && !defined(__thumb__)
+#define UNP_ARM 1
+#else
+#define UNP_ARM 0
+#endif
+
+/* V3-32: x, y, z written, w as it was */
+static void unp_v3_32_q(const Vif *v, uint32_t *q, const uint8_t *s,
+                        uint32_t n, uint32_t wl)
+{
+    (void)v; (void)wl;
+#if UNP_ARM
+    __asm__ volatile(
+        "1: ldmia %[s]!, {r4, r5, r6}\n"
+        "   subs  %[n], %[n], #1\n"
+        "   stmia %[q], {r4, r5, r6}\n"
+        "   add   %[q], %[q], #16\n"
+        "   bne   1b\n"
+        : [s] "+r"(s), [q] "+r"(q), [n] "+r"(n)
+        : : "r4", "r5", "r6", "cc", "memory");
+#else
+    for (; n; n--, s += 12, q += 4) {
+        q[0] = rd32(s);
+        q[1] = rd32(s + 4);
+        q[2] = rd32(s + 8);
+    }
+#endif
+}
+
+/* V3-32 with w = c (STMASK 0x40404040: w from the row register) */
+static void unp_v3_32_w(uint32_t *q, const uint8_t *s, uint32_t n, uint32_t c)
+{
+#if UNP_ARM
+    register uint32_t c_ __asm__("r8") = c;
+    __asm__ volatile(
+        "1: ldmia %[s]!, {r4, r5, r6}\n"
+        "   subs  %[n], %[n], #1\n"
+        "   stmia %[q]!, {r4, r5, r6, r8}\n"
+        "   bne   1b\n"
+        : [s] "+r"(s), [q] "+r"(q), [n] "+r"(n)
+        : "r"(c_) : "r4", "r5", "r6", "cc", "memory");
+#else
+    for (; n; n--, s += 12, q += 4) {
+        q[0] = rd32(s);
+        q[1] = rd32(s + 4);
+        q[2] = rd32(s + 8);
+        q[3] = c;
+    }
+#endif
+}
+
+/* V2-32, x and y written (STMASK 0xf0f0f0f0: z, w kept) */
+static void unp_v2_32_xy(uint32_t *q, const uint8_t *s, uint32_t n)
+{
+#if UNP_ARM
+    __asm__ volatile(
+        "1: ldmia %[s]!, {r4, r5}\n"
+        "   subs  %[n], %[n], #1\n"
+        "   strd  r4, r5, [%[q]], #16\n"
+        "   bne   1b\n"
+        : [s] "+r"(s), [q] "+r"(q), [n] "+r"(n)
+        : : "r4", "r5", "cc", "memory");
+#else
+    for (; n; n--, s += 8, q += 4) {
+        q[0] = rd32(s);
+        q[1] = rd32(s + 4);
+    }
+#endif
+}
+
 /* V4-8 unsigned (colours): one word load, the bytes split out */
 static void unp_v4_8u_q(const Vif *v, uint32_t *q, const uint8_t *s,
                         uint32_t n, uint32_t wl)
 {
     (void)v; (void)wl;
+#if UNP_ARM
+    __asm__ volatile(
+        "1: ldr   r7, [%[s]], #4\n"
+        "   subs  %[n], %[n], #1\n"
+        "   uxtb  r4, r7\n"
+        "   uxtb  r5, r7, ror #8\n"
+        "   uxtb  r6, r7, ror #16\n"
+        "   lsr   r7, r7, #24\n"
+        "   stmia %[q]!, {r4, r5, r6, r7}\n"
+        "   bne   1b\n"
+        : [s] "+r"(s), [q] "+r"(q), [n] "+r"(n)
+        : : "r4", "r5", "r6", "r7", "cc", "memory");
+    return;
+#endif
     for (; n; n--, s += 4, q += 4) {
         uint32_t c = rd32(s);
         q[0] = c & 0xffu;
@@ -2498,6 +2585,18 @@ static void vifraw_apply(const QHdr *h)
             UnpQFn fn = unpq_fns[fmt][(imm >> 14) & 1][msk];
             i += words;
             if (msk) {
+                /* the vertices' texture coordinates and positions: the
+                 * two masks the game uses, the same for every row */
+                if (wl == cl && (qa & qm) + n <= qm + 1) {
+                    if (fmt == 3 && w->mask == 0xf0f0f0f0u) {
+                        unp_v2_32_xy(mem + (qa & qm) * 4, s, n);
+                        continue;
+                    }
+                    if (fmt == 6 && w->mask == 0x40404040u) {
+                        unp_v3_32_w(mem + (qa & qm) * 4, s, n, w->row[3]);
+                        continue;
+                    }
+                }
                 unp_masks(w, fmt);
                 en4 = (uint32_t)w->u_en[0] | (uint32_t)w->u_en[1] << 4 |
                       (uint32_t)w->u_en[2] << 8 | (uint32_t)w->u_en[3] << 12;

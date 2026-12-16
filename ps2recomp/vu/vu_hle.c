@@ -297,6 +297,52 @@ static void cp4(uint32_t d[4], const uint32_t *m, uint32_t qw)
     memcpy(d, m + QWI(qw), 16);
 }
 
+/* nv vertices from their four arrays in VU memory, none of which wraps;
+ * the colours from c, or 1 (c NULL: VU_HLE_LMAT). 0: a colour not 0..255 */
+static int cap_vtx(VuHleVtx *d, const uint32_t *p, const uint32_t *nr,
+                   const uint32_t *c, const uint32_t *s, uint32_t nv)
+{
+    uint32_t big = 0, k;
+#if defined(__arm__) && !defined(__thumb__)
+    VuHleVtx *o = d;
+    if (!nv)
+        return 1;
+    k = nv;
+    __asm__ volatile(
+        "1: ldmia %[p], {r4, r5, r6}\n"
+        "   add   %[p], %[p], #16\n"
+        "   ldmia %[nr], {r7, r8, r9}\n"
+        "   add   %[nr], %[nr], #16\n"
+        "   subs  %[k], %[k], #1\n"
+        "   stmia %[o], {r4, r5, r6, r7, r8, r9}\n"
+        "   add   %[o], %[o], #40\n"
+        "   bne   1b\n"
+        : [p] "+r"(p), [nr] "+r"(nr), [o] "+r"(o), [k] "+r"(k)
+        : : "r4", "r5", "r6", "r7", "r8", "r9", "cc", "memory");
+#else
+    for (k = 0; k < nv; k++) {
+        memcpy(d[k].p, p + 4 * k, 12);
+        memcpy(d[k].n, nr + 4 * k, 12);
+    }
+#endif
+    for (k = 0; k < nv; k++, s += 4) {
+        d[k].st[0] = s[0];
+        d[k].st[1] = s[1];
+        d[k].st[2] = 0;
+    }
+    for (k = 0; k < nv; k++) {
+        uint32_t x = 1, y = 1, z = 1, w = 1;
+        if (c) {
+            x = c[0]; y = c[1]; z = c[2]; w = c[3];
+            c += 4;
+            big |= x | y | z | w;
+        }
+        x |= y << 8 | z << 16 | w << 24;
+        memcpy(d[k].c, &x, 4);      /* little endian, as the arrays are */
+    }
+    return big <= 255u;
+}
+
 /* the batch at TOP into cap_buf; 0: declined */
 void *(*vu_hle_buf)(uint32_t max);
 
@@ -379,6 +425,13 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     cp4(b->vscale, m, 44);
     cp4(b->voff, m, 45);
     vt = (VuHleVtx *)(void *)(tags + 4 * ns);
+    if ((pos0 & 0x3ffu) + nv <= 1024u && (nrm0 & 0x3ffu) + nv <= 1024u &&
+            (col0 & 0x3ffu) + nv <= 1024u && (stq0 & 0x3ffu) + nv <= 1024u &&
+            !(kind & VU_HLE_TEXMAT)) {
+        if (!cap_vtx(vt, m + QWI(pos0), m + QWI(nrm0),
+                     (kind & VU_HLE_LMAT) ? NULL : m + QWI(col0), m + QWI(stq0), nv))
+            return NULL;
+    } else
     for (j = 0; j < nv; j++) {
         const uint32_t *p = m + QWI(pos0 + j), *nr = m + QWI(nrm0 + j);
         const uint32_t *c = m + QWI(col0 + j), *s = m + QWI(stq0 + j);
