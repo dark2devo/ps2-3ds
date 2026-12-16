@@ -14,8 +14,8 @@ extern "C" {
 #endif
 
 /* The stored size of a w x h picture (powers of two) with the size cap
- * (0: none): above cap in either direction it is box-filtered down by
- * powers of two; below 8 each texel is repeated up to 8. */
+ * (0: none): above cap in either direction it is box-filtered to half,
+ * once (1024 stays 512 with cap 256); below 8 each texel is repeated up to 8. */
 void gs_pica_tex_size(int w, int h, int cap, int *pw, int *ph);
 
 /* Fills dst (pw x ph words from gs_pica_tex_size, the PICA's 8x8 Morton

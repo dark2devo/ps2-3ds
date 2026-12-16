@@ -106,7 +106,9 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   1-pixel sprites then covers each target pixel exactly once).
 * **Texture size cap** (`texmax=N`; default 256 with `res=native`, 0 =
   none with `res=full`): a decoded texture wider or taller than N texels
-  is box-filtered down by powers of two before it goes into linear memory
+  is box-filtered to half that way before it goes into linear memory
+  (once only: 1024 texels stay 512; at 256 the monster names of Select
+  Monster, a 1024x512 texture, were unreadable)
   (a 512x512 one takes 256 KB instead of 1 MB). The front end's UVs are
   normalised, so nothing else changes. At native resolution a 512-texel
   texture drawn at its GS size is minified at least 2x anyway (the PICA

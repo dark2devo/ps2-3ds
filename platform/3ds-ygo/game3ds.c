@@ -1449,7 +1449,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * programs that only draw are skipped in between; docs/ygo/perf.md,
      * "Frame skip"); "res=native" (default: render targets at the
      * picture area's 320x240) or "res=full" (512x512, the GS frame at
-     * 0.8 x 1); "texmax=N" (textures above N texels are box-filtered down
+     * 0.8 x 1); "texmax=N" (textures above N texels are box-filtered to half
      * to N; default 256 with res=native, 0 = no limit with res=full);
      * "mip=0": no mipmaps for the game's textures (gs_pica.c, tex_create);
      * "vunative=0" runs the hot VU1 modules as recompiled instead of the

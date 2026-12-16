@@ -68,11 +68,13 @@ static u32 edge_rgb(const uint32_t *p, int w, int h, int x, int y)
     return r / n | (g / n) << 8 | (b / n) << 16;
 }
 
+/* halved at most once: the 3DS's picture has half the GS's pixels each
+ * way, so a 1024 texel wide texture of text (Select Monster's names) at
+ * 256 was two texels to a pixel short */
 static void box(int w, int h, int cap, int *bx, int *by)
 {
-    *bx = 1; *by = 1;
-    while (cap && w / *bx > cap && !((w / *bx) & 1)) *bx <<= 1;
-    while (cap && h / *by > cap && !((h / *by) & 1)) *by <<= 1;
+    *bx = cap && w > cap && !(w & 1) ? 2 : 1;
+    *by = cap && h > cap && !(h & 1) ? 2 : 1;
 }
 
 void gs_pica_tex_size(int w, int h, int cap, int *pw, int *ph)
