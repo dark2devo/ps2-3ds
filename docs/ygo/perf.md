@@ -2278,3 +2278,11 @@ vsync/s, the other scenes as before. The pictures are not the reference's
 from vsync 7624 on: the game has less to do and its animations and text
 come a little earlier; the seam and the panels are the same (PC, 193 views
 skipped), and the best match in time differs at the swaying leaves.
+
+**Culling to the strip a view shows.** The game tests its objects' boxes
+against the whole screen's width, though a panel shows 640 x 448 cut at its
+slanted side, and view 0 only what a panel leaves. During the scene's call
+the box test (00212ec0) also drops a box wholly beside that strip (two
+pixels to spare). Batches a vsync in the zoom 362 -> 349, with one panel 369
+-> 351; Azahar, zoom 38.0 -> 39.0 vsync/s. Pictures matched in time: only
+moving things differ.

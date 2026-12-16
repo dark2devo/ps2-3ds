@@ -275,6 +275,8 @@ static void bbox_212ec0(EECtx *ctx)
             w7 = 1;
         }
     }
+    if (rt_view_strips && ret != 2u && rt_view_hides((const float (*)[4])cv))
+        ret = 2;                /* (hle_view.c) */
     ctx->vi[EE_VI_CLIP].u = c;
     ctx->r[2].d[0] = ret;
     ctx->r[4].d[0] = (uint64_t)(int64_t)(int32_t)r4;

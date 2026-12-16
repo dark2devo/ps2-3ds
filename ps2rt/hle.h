@@ -56,6 +56,9 @@ void orig_0024d6b0(EECtx *ctx);
 void hle_0024db90(EECtx *ctx);
 void orig_0024db90(EECtx *ctx);
 void orig_002b6c80(EECtx *ctx);
+/* hle_view.c: while views with strips are drawn */
+extern int rt_view_strips;
+int rt_view_hides(const float cv[8][4]);
 void hle_002a9e20(EECtx *ctx);
 void orig_002a9e20(EECtx *ctx);
 

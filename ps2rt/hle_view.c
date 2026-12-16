@@ -9,8 +9,15 @@
  * that scene's work (and the slowest scene there is). A view that the
  * panels drawn after it cover is marked off for the call.
  *
+ * Also, what a view shows between its polygon's sides, less what later
+ * panels cover at its sides, is often a strip of the screen. The game
+ * tests its objects' boxes against the whole width (00212ec0, hle_vu0.c);
+ * during the call that test asks rt_view_hides too, which knows the strip.
+ *
  * A view object (views at mgr + 4 * i, mgr at 004877f0): +332 flags (1 on,
- * 4 a panel), +360 and +364 its polygon's offset, +380 the polygon's
+ * 4 a panel, 0x200 placed some other
+ * way), +352 and +356 where its picture's middle is, from the screen's,
+ * +360 and +364 its polygon's offset, +380 the polygon's
  * points (x, y in 640 x 448), +384 how many.
  */
 #include "rt.h"
@@ -23,6 +30,7 @@
 #define V_FLAGS   332u
 #define VF_ON     1u
 #define VF_PANEL  4u
+#define VF_OTHER  0x200u
 #define PTS_MAX   8u
 #define SCR_W     640.0f
 #define SCR_H     448
@@ -104,13 +112,66 @@ static int covered(const Panel *q, uint32_t n)
     return 1;
 }
 
+/* each view's strip as x / w; the view being drawn is at mgr + 24 */
+int rt_view_strips;
+static float strip[VIEWS][2];
+static uint32_t strip_mgr;
+
+/* a box whose corners have these clip coordinates is outside the strip of
+ * the view being drawn: all of them beyond the same side of it */
+int rt_view_hides(const float cv[8][4])
+{
+    uint16_t i;
+    memcpy(&i, rt.ram + strip_mgr + 24u, 2);
+    if (i >= VIEWS)
+        return 0;
+    float lo = strip[i][0], hi = strip[i][1];
+    int l = 1, r = 1;
+    for (int k = 0; k < 8; k++) {
+        l &= cv[k][0] < lo * cv[k][3];
+        r &= cv[k][0] > hi * cv[k][3];
+    }
+    return l | r;
+}
+
+/* the strip of view i (its polygon own, NULL: the screen), with the n
+ * later panels q; middle: where x = 0 is on the screen */
+static void strip_make(uint32_t i, const Panel *own, const Panel *q,
+                       uint32_t n, float middle)
+{
+    float lo = SCR_W, hi = 0.0f;
+    for (int y = 0; y < SCR_H; y++) {
+        float a = 0.0f, b = SCR_W, c, d;
+        if (own && !panel_span(own, (float)y, &a, &b))
+            continue;
+        for (uint32_t k = 0; k < n; k++) {
+            if (!panel_span(&q[k], (float)y, &c, &d))
+                continue;
+            if (c <= a && d > a)
+                a = d;
+            if (d >= b && c < b)
+                b = c;
+        }
+        if (a >= b)
+            continue;
+        lo = a < lo ? a : lo;
+        hi = b > hi ? b : hi;
+    }
+    if (lo >= hi)
+        return;                 /* nothing: hidden, or left as it is */
+    /* two pixels more on either side */
+    strip[i][0] = (lo - 2.0f - middle) / (SCR_W / 2.0f);
+    strip[i][1] = (hi + 2.0f - middle) / (SCR_W / 2.0f);
+}
+
 void hle_002a9e20(EECtx *ctx)
 {
     /* the last answer: the panels stay the same for seconds */
     static Panel was[VIEWS], now[VIEWS];
     static uint32_t was_n;
     static int was_covered;
-    uint32_t off = 0, n = 0, first = VIEWS, v[VIEWS];
+    uint32_t off = 0, n = 0, first = VIEWS, v[VIEWS], at[VIEWS];
+    static float mid[VIEWS];
     uint32_t mgr = rd(VIEW_MGR);
     if (!rt.draw_hidden && ram_ok(mgr, VIEWS * 4u)) {
         memset(now, 0, sizeof now);
@@ -120,16 +181,35 @@ void hle_002a9e20(EECtx *ctx)
                 v[i] = 0;
             if (v[i] && (rd(v[i] + V_FLAGS) & (VF_ON | VF_PANEL)) == (VF_ON | VF_PANEL) &&
                 panel_get(v[i], &now[n])) {
-                if (!n++)
+                if (!n)
                     first = i;
+                at[n++] = i;
             }
         }
         if (n) {
-            if (n != was_n || memcmp(now, was, sizeof was)) {
+            float m[VIEWS];
+            for (uint32_t i = 0; i < VIEWS; i++) {
+                uint32_t x = v[i] ? rd(v[i] + 352u) : 0;
+                memcpy(&m[i], &x, 4);
+            }
+            if (n != was_n || memcmp(now, was, sizeof was) || memcmp(m, mid, sizeof m)) {
                 memcpy(was, now, sizeof was);
+                memcpy(mid, m, sizeof mid);
                 was_n = n;
                 was_covered = covered(now, n);
+                for (uint32_t i = 0, k = 0; i < VIEWS; i++) {
+                    strip[i][0] = -1e30f;
+                    strip[i][1] = 1e30f;
+                    int own = k < n && at[k] == i;
+                    if (own)
+                        k++;
+                    if (v[i] && !(rd(v[i] + V_FLAGS) & VF_OTHER))
+                        strip_make(i, own ? &now[k - 1] : NULL, now + k, n - k,
+                                   SCR_W / 2.0f + m[i]);
+                }
             }
+            strip_mgr = mgr;
+            rt_view_strips = 1;
             /* only the views before all of the panels */
             for (uint32_t i = 0; was_covered && i < first; i++)
                 if (v[i] && rd(v[i] + V_FLAGS) & VF_ON) {
@@ -139,6 +219,7 @@ void hle_002a9e20(EECtx *ctx)
         }
     }
     orig_002a9e20(ctx);
+    rt_view_strips = 0;
     for (uint32_t i = 0; off >> i; i++)
         if (off >> i & 1u) {
             rt.ram[v[i] + V_FLAGS] |= VF_ON;
