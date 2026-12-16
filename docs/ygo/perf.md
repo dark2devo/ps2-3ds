@@ -2265,3 +2265,16 @@ and before waits, not one by one. Same frames (3 273). Azahar, `prof=0`
 console, so the bench takes PROF=0 now): zoom 25.7 -> 26.4, battle 53.8 ->
 55.4, arena 58.4 -> 61.4, dialogue 56.5 -> 57.6, Area 1 58.0 -> 58.5. In the
 zoom the main thread alone is the limit: VU and GS thread ~35 % idle.
+
+**A view nobody sees (hle_view.c).** The zoom costs 2.7 times the dialogue
+in every function of the scene's drawing. The game draws the scene once for
+each active camera view (002a9e20): there, view 0 (the whole screen) and a
+panel for each character, and the two panels cover the screen: (256,0)
+(640,0) (640,448) (344,448) and (0,0) (256,0) (384,448) (0,448). View 0 was
+drawn in full and painted over. A view before all of the panels is marked
+off for the call when they cover every line of the screen;
+`hiddenviews=1` draws it as before. Azahar, `prof=0`: zoom 26.4 -> 38.0
+vsync/s, the other scenes as before. The pictures are not the reference's
+from vsync 7624 on: the game has less to do and its animations and text
+come a little earlier; the seam and the panels are the same (PC, 193 views
+skipped), and the best match in time differs at the swaying leaves.

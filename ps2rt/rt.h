@@ -215,6 +215,9 @@ typedef struct Rt {
     /* VIF1 data parsed once (gsvu.c, VcEnt): tags taken from the cache,
      * learnt, changed since, found changed by the VU thread, emptied */
     int      no_vif_cache;
+    /* hle_view.c: 1 draws the views no one sees too; views skipped */
+    int      draw_hidden;
+    uint32_t views_hidden;
     uint32_t vc_hits, vc_learnt, vc_changed, vc_stale, vc_flushes;
     uint32_t q1_bytes, q2_bytes;    /* the queues' sizes asked for (0: default) */
     uint64_t prof_gss_idle;

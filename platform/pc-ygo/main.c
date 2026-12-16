@@ -415,6 +415,7 @@ static void native_report(void)
 /* the VU1 chains taken over (vu_hle.c) */
 static void hle_report(void)
 {
+    printf("views hidden under panels, not drawn: %u\n", rt.views_hidden);
     printf("vif cache: hits %u learnt %u changed %u stale %u flushes %u\n",
            rt.vc_hits, rt.vc_learnt, rt.vc_changed, rt.vc_stale, rt.vc_flushes);
     printf("vu hle: taken %u (%u vertices), declined %u (clip stage would clip %u), "
@@ -477,6 +478,7 @@ int main(int argc, char **argv)
             const char *m = argv[++i];
             vu_native_mode = !strcmp(m, "check") ? 2 : atoi(m) ? 1 : 0;
         }
+        else if (!strcmp(a, "--draw-hidden")) cfg.draw_hidden = 1;
         else if (!strcmp(a, "--no-vif-cache")) cfg.no_vif_cache = 1;
         else if (!strcmp(a, "--q1kb") && v) {
             cfg.q1_bytes = (uint32_t)atoi(v) << 10;

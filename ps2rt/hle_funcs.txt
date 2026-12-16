@@ -34,3 +34,4 @@
 002a5950  # __umoddi3 (hle_lib.c)
 0024d6b0  # dirty GS registers into a packet (hle_lib.c)
 0024db90  # listed GS registers into a packet (hle_lib.c)
+002a9e20  # the scene's draw call: views under full panels are skipped (hle_view.c)

@@ -56,5 +56,7 @@ void orig_0024d6b0(EECtx *ctx);
 void hle_0024db90(EECtx *ctx);
 void orig_0024db90(EECtx *ctx);
 void orig_002b6c80(EECtx *ctx);
+void hle_002a9e20(EECtx *ctx);
+void orig_002a9e20(EECtx *ctx);
 
 #endif
