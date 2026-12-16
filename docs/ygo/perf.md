@@ -2192,3 +2192,34 @@ things to measure what the rest is:
   reference frames identical.
   Azahar is slower with 512 KB each (battle 46.3 against 48.7, Area 1 47.2
   against 51.1): the waits. Only the console can show the caches' side.
+
+**Run 27 (hardware): neither helps; what the counters say.** A: hot functions
+grouped, B: by address, C: grouped, queues of 512 KB each. At the same load
+(one route's slowest part, ~530 batches a vsync) 16.8, 16.7 and 17.3
+vsync/s; at 180-200 batches 40.1, 41.4, 41.1 (+-1). B was played for a
+shorter time and has few battle seconds (~23 counted), so a difference of a
+few % would not show. C's main thread waits for queue room in its late
+part. The defaults stay: grouped, 4 and 2 MB.
+
+Core 0 in A's seconds at 26-40 vsync/s (the counters are sampled in turn):
+
+| | a second | a cycle |
+|---|---|---|
+| instructions | 175 M | 0.22 |
+| cycles without an instruction | 199 M | 25 % |
+| cycles waiting for data | 292 M | 37 % |
+| I-cache misses | 6.8 M | one in ~26 instructions |
+| data read misses | 3.7 M | one in ~14 cached reads |
+| main TLB misses | 0.03 M | nothing |
+
+A load takes 5 ns from L1, 33 from L2 and 220 from memory. The TLB was
+never the cost, so fewer pages gain nothing. The instruction stalls are ~29
+cycles a miss, an L2 hit's price: the code is in L2 but does not stay in
+the 16 KB L1, and its order in memory cannot change that, only less code
+run can. "Waiting for data" also holds waits for the results of loads that
+hit and of the FPU. A vsync costs ~24 M cycles there; 60 a second allows
+13.4 M.
+
+Leaving: the limit could not be set to 0 (0xe0e01bf4, still 80 %), so
+Luma's redirection was left off until a reboot, as core1_exit() intends.
+All three logs end with exit (0).
