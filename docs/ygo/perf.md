@@ -2190,3 +2190,5 @@ things to measure what the rest is:
   it, at the price of waits when a thread runs ahead. Not judged yet.
   PC, battle route with two threads and 512 or 256 KB each: the 3 273
   reference frames identical.
+  Azahar is slower with 512 KB each (battle 46.3 against 48.7, Area 1 47.2
+  against 51.1): the waits. Only the console can show the caches' side.
