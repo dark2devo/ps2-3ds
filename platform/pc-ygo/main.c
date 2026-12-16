@@ -418,6 +418,8 @@ static void hle_report(void)
     printf("views hidden under panels, not drawn: %u\n", rt.views_hidden);
     printf("vif cache: hits %u learnt %u changed %u stale %u flushes %u\n",
            rt.vc_hits, rt.vc_learnt, rt.vc_changed, rt.vc_stale, rt.vc_flushes);
+    printf("model batches without their program: %u (templates %u)\n",
+           rt.vt_models, rt.vt_tmpls);
     printf("vu hle: taken %u (%u vertices), declined %u (clip stage would clip %u), "
            "checked %u differ %u\n",
            (unsigned)vu_hle_stats.runs, (unsigned)vu_hle_stats.verts,
@@ -480,6 +482,7 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(a, "--draw-hidden")) cfg.draw_hidden = 1;
         else if (!strcmp(a, "--no-vif-thread")) cfg.no_vif_thread = 1;
+        else if (!strcmp(a, "--no-vif-models")) cfg.no_vif_models = 1;
         else if (!strcmp(a, "--no-vif-cache")) cfg.no_vif_cache = 1;
         else if (!strcmp(a, "--q1kb") && v) {
             cfg.q1_bytes = (uint32_t)atoi(v) << 10;

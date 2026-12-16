@@ -38,6 +38,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include "rt.h"
 #include "qcpy.h"
@@ -1132,6 +1133,13 @@ static void gif_data_apply(int path, const uint8_t *p, uint32_t nqw,
     }
 }
 
+/* (VU thread) VU1's fixed data may have changed since the last model batch
+ * (vt_ref) */
+static int tm_dirty;
+static uint32_t tm_n;               /* the templates known */
+
+static uint32_t kicks_queued;       /* (VU thread) */
+
 /* XGKICK on the VU thread: the packet, copied out of VU1 memory */
 static void kick_queue(const VUState *vu, size_t start)
 {
@@ -1147,6 +1155,7 @@ static void kick_queue(const VUState *vu, size_t start)
         if ((w[0] & 0xffffu) == 0x8000u && !((w[1] >> 14) & 1u))
             return;
     }
+    kicks_queued++;
     uint32_t size = 16u + n * 16u, first = 1024u - (uint32_t)start;
     uint8_t *p = q2_reserve(size);
     QHdr *h = (QHdr *)(void *)p;
@@ -1727,6 +1736,7 @@ static void vu_run(int unit, uint32_t addr)
         v->dbf ^= 1;
         v->tops = v->base + (v->dbf ? v->ofst : 0);
         if (vif_own) {
+            tm_dirty = 1;
             vu_go(1, addr == ~0u ? vus[1]->tpc : addr, top, itop);
             return;
         }
@@ -2617,6 +2627,8 @@ static inline uint32_t vr_unpack(Vif *w, uint32_t code, const uint8_t *s,
     uint32_t qa = imm & 0x3ff;
     if ((imm >> 15) & 1)
         qa += tops;
+    else
+        tm_dirty = 1;
     UnpQFn fn = unpq_fns[fmt][(imm >> 14) & 1][msk];
     if (msk) {
         /* the vertices' texture coordinates and positions: the
@@ -2776,9 +2788,13 @@ static void mpg_store(const Vif *v, uint32_t ua, const uint8_t *p, uint32_t k,
         else
             q1_put(R_MPGCOPY, ua, k, p, k);
     } else if (lib_off != ~0u) {
+        tm_n = 0;
+        tm_dirty = 1;
         vu_map_code(vu, ua, lib_off, k, rt.ram + VU_LIB_ADDR);
     } else {
         memcpy(vu->micro + ua, p, k);
+        tm_n = 0;
+        tm_dirty = 1;
         vu_unmap_code(vu, ua, k);
     }
 }
@@ -3045,6 +3061,7 @@ typedef struct VcEnt {
     uint32_t stale;             /* set by the VU thread: the memory differs */
     struct { uint32_t off, len, call, mask; uint8_t has_mask, use; } seg[VC_SEGS];
     const uint8_t *copy;        /* NULL: not learnt */
+    const struct VtMdl *mdl;    /* (vif_own) or NULL */
     uint32_t samp[VC_SAMPLES][4];
 } VcEnt;
 
@@ -3052,7 +3069,16 @@ typedef struct VcRef {          /* an R_VIFREF's data, after the VrState */
     const uint8_t *copy, *live; /* live: the game's memory, to compare */
     uint32_t live_n;
     uint32_t *stale;
+    const struct VtMdl *mdl;    /* R_VIFTREF */
 } VcRef;
+
+/* a model batch (vt_mdl): its vertices as the chain's capture would have
+ * them, made once from the copy; behind it cnt VuHleVtx */
+typedef struct VtMdl {
+    uint32_t cnt, n, ns, call, mask;
+    uint16_t pos, nrm, col, stq;    /* where it unpacks them, from TOP */
+    float    box[6];                /* middle, half extent */
+} __attribute__((aligned(16))) VtMdl;
 
 static VcEnt *vc_tab;
 static uint8_t *vc_mem, *vc_arena;
@@ -3187,7 +3213,7 @@ static uint8_t *vc_alloc(uint32_t nbytes)
     uint32_t n = (nbytes + 31u) & ~31u;
     if (vc_used + n > VC_ARENA) {
         /* once nothing queued points there */
-        ee_wait(q1w, 0);
+        ee_wait(q1w, 1);
         memset(vc_tab, 0, VC_SLOTS * sizeof *vc_tab);
         vc_used = 0;
         rt.vc_flushes++;
@@ -3486,6 +3512,97 @@ unknown:
     ee_csr_ok = 0;
 }
 
+/* the EE: the model batch in a tag's data c, into d (NULL: only looked at):
+ * STMASK, positions (V3-32), STMASK, normals (V3-32), colours (V4-8, may be
+ * missing: col 0xffff), S T (V2-32), the header (n, ns: V4-8), MSCAL, all
+ * at TOP, and nothing else. The count of vertices, 0 if it is not that */
+static uint32_t vt_mdl(const uint32_t *c, uint32_t nw, VtMdl *d)
+{
+    uint32_t i = 0, cnt, code, num = 0;
+    const uint32_t *pos, *nrm, *col = NULL, *stq, *hd;
+    uint32_t ap, an, ac = 0xffffu, as;
+#define NEXT() do { while (i < nw && !c[i]) i++; if (i >= nw) return 0; code = c[i++]; } while (0)
+#define UNP(op, words) (code >> 24 == (op) && (code & 0x8000u) && \
+                        (num = (code >> 16) & 0xffu) && num * (words) <= nw - i)
+    NEXT();
+    if (code >> 24 != 0x20u || i >= nw || c[i++] != 0x40404040u)
+        return 0;
+    NEXT();
+    if (!UNP(0x78u, 3u))
+        return 0;
+    cnt = num; ap = code & 0x3ffu; pos = c + i; i += 3u * cnt;
+    NEXT();
+    if (code >> 24 != 0x20u || i >= nw || c[i++] != 0xf0f0f0f0u)
+        return 0;
+    NEXT();
+    if (!UNP(0x68u, 3u) || num != cnt)
+        return 0;
+    an = code & 0x3ffu; nrm = c + i; i += 3u * cnt;
+    NEXT();
+    if (UNP(0x6eu, 1u) && num == cnt) {
+        ac = code & 0x3ffu; col = c + i; i += cnt;
+        if (!(code & 0x4000u))      /* signed */
+            for (uint32_t k = 0; k < cnt; k++)
+                if (col[k] & 0x80808080u)
+                    return 0;
+        NEXT();
+    }
+    if (!UNP(0x74u, 2u) || num != cnt)
+        return 0;
+    as = code & 0x3ffu; stq = c + i; i += 2u * cnt;
+    NEXT();
+    if (!UNP(0x6eu, 1u) || num != 1u || (code & 0x3ffu) || (c[i] & 0x8080u))
+        return 0;
+    hd = c + i++;
+    NEXT();
+    if (code >> 24 != 0x14u)
+        return 0;
+    uint32_t call = (code & 0xffffu) * 8u;
+    while (i < nw)
+        if (c[i++])
+            return 0;
+#undef NEXT
+#undef UNP
+    for (uint32_t k = 0; k < 3u * cnt; k++)
+        if ((pos[k] & 0x7f800000u) == 0x7f800000u)
+            return 0;
+    if (!d)
+        return cnt;
+    d->cnt = cnt;
+    d->n = *hd & 0xffu;
+    d->ns = *hd >> 8 & 0xffu;
+    d->call = call;
+    d->mask = 0xf0f0f0f0u;
+    d->pos = (uint16_t)ap;
+    d->nrm = (uint16_t)an;
+    d->col = (uint16_t)ac;
+    d->stq = (uint16_t)as;
+    VuHleVtx *v = (VuHleVtx *)(void *)(d + 1);
+    float lo[3], hi[3];
+    for (uint32_t k = 0; k < cnt; k++, v++) {
+        float p[3];
+        memcpy(v->p, pos + 3u * k, 12);
+        memcpy(v->n, nrm + 3u * k, 12);
+        if (col)
+            memcpy(v->c, col + k, 4);
+        else
+            memset(v->c, 1, 4);
+        v->st[0] = stq[2u * k];
+        v->st[1] = stq[2u * k + 1u];
+        v->st[2] = 0;
+        memcpy(p, v->p, 12);
+        for (int a = 0; a < 3; a++) {
+            if (!k || p[a] < lo[a]) lo[a] = p[a];
+            if (!k || p[a] > hi[a]) hi[a] = p[a];
+        }
+    }
+    for (int a = 0; a < 3; a++) {
+        d->box[a] = (lo[a] + hi[a]) * 0.5f;
+        d->box[3 + a] = (hi[a] - lo[a]) * 0.5f;
+    }
+    return cnt;
+}
+
 /* the EE: model data (VcEnt, with the copy only); 1 if queued */
 static int vt_model(const uint8_t *p, uint32_t nbytes)
 {
@@ -3498,15 +3615,23 @@ static int vt_model(const uint8_t *p, uint32_t nbytes)
     if (!e->copy) {
         if (e->seen == VC_NEVER || ++e->seen < VC_LEARN)
             return 0;
-        uint8_t *q = vc_alloc(nbytes);
+        uint32_t cnt = rt.no_vif_models ? 0 :
+            vt_mdl((const uint32_t *)(const void *)p, nbytes / 4u, NULL);
+        uint32_t msize = cnt ? (uint32_t)(sizeof(VtMdl) + cnt * sizeof(VuHleVtx) + 31u) & ~31u : 0;
+        uint8_t *q = vc_alloc(msize + nbytes);
         if (!q)
             return 0;
+        VtMdl *md = cnt ? (VtMdl *)(void *)q : NULL;
+        q += msize;
         uint32_t runs = 0;
         if (vt_copy((uint32_t *)(void *)q, (const uint32_t *)(const void *)p,
                     nbytes, &runs)) {
             e->seen = VC_NEVER;     /* (its place in the arena is lost) */
             return 0;
         }
+        if (md)
+            vt_mdl((const uint32_t *)(const void *)q, nbytes / 4u, md);
+        e->mdl = md;
         e->copy = q;
         e->nseg = runs;
         rt.vc_learnt++;
@@ -3517,6 +3642,7 @@ static int vt_model(const uint8_t *p, uint32_t nbytes)
     r.live = (++e->uses & (VC_CHECK - 1u)) ? NULL : p;
     r.live_n = nbytes;
     r.stale = &e->stale;
+    r.mdl = e->mdl;
     q1_put(R_VIFTREF, nbytes, 0, &r, sizeof r);
     rt_cycles += VT_RUNS(e->nseg) * VU_RUN_CYCLES;
     return 1;
@@ -3666,16 +3792,152 @@ static void vt_run(const uint8_t *p, uint32_t nbytes, uint32_t ee)
             i++;
             continue;
         }
+        tm_dirty = 1;
         vif_exec(v, p + i * 4u, 4, ee + i * 4u);    /* its data: need */
         i++;
     }
     vu_quiet = 0;
 }
 
+/* ---- model batches without their program ----
+ *
+ * Nearly all model data is one batch (vt_mdl) whose program only runs a
+ * chain vu_hle.c takes over. What such a program does is settled by VU1's
+ * code and by the jump lists and constants in qwords 33..89 of its data;
+ * the matrices, lights, fog and viewport are parameters. So when one has
+ * run as a chain, with nothing else kicked and those qwords left as they
+ * were, they are kept (a template), and while they are the same a model
+ * batch goes to the GS stage as the parameters and a pointer to the
+ * vertices made when it was learnt: no UNPACK, no program. VU memory at TOP
+ * is then not written; the next program there unpacks its own. New
+ * microcode forgets the templates. */
+#define TM_MAX 16u
+#define TM_Q0 33u               /* qwords kept: [Q0, P0), [P1, Q1); 32 is
+                                 * the clip stage's buffer, no chain reads it */
+#define TM_P0 44u               /* (44, 45: the viewport) */
+#define TM_P1 46u
+#define TM_Q1 90u
+static struct { VuHleTmpl h; uint32_t call; uint32_t w[(TM_Q1 - TM_Q0) * 4u]; } tm[TM_MAX];
+static uint32_t tm_cur, tm_next;    /* tm_cur: tm_n: none */
+
+static int tm_same(const uint32_t *w)
+{
+    const uint32_t *m = vus[1]->mem.w + TM_Q0 * 4u;
+    return !memcmp(w, m, (TM_P0 - TM_Q0) * 16u) &&
+           !memcmp(w + (TM_P1 - TM_Q0) * 4u, m + (TM_P1 - TM_Q0) * 4u,
+                   (TM_Q1 - TM_P1) * 16u);
+}
+
+static void tm_find(void)
+{
+    tm_dirty = 0;
+    if (tm_cur < tm_n && tm_same(tm[tm_cur].w))
+        return;
+    for (uint32_t i = 0; i < tm_n; i++)
+        if (tm_same(tm[i].w)) {
+            tm_cur = i;
+            return;
+        }
+    tm_cur = TM_MAX;
+}
+
+#ifdef VT_CHECK
+static VuHleBatch *chk_b;
+static uint32_t chk_n, chk_bad;
+static void chk_keep(const VuHleBatch *b)
+{
+    static uint32_t buf[(sizeof(VuHleBatch) + 16u * VU_HLE_MAXS) / 4u];
+    memcpy(buf, b, b->size);
+    chk_b = (VuHleBatch *)(void *)buf;
+}
+static void chk_cmp(const VuHleBatch *b)
+{
+    const VuHleBatch *k = chk_b;
+    chk_n++;
+    if (!k || k->kind != b->kind || k->ns != b->ns || k->nv != b->nv || k->clip != b->clip ||
+        memcmp(&k->vf18w, &b->vf18w, offsetof(VuHleBatch, vx) - offsetof(VuHleBatch, vf18w)) ||
+        memcmp(vu_hle_tags(k), vu_hle_tags(b), 16u * b->ns) ||
+        memcmp(vu_hle_vtx(k), vu_hle_vtx(b), b->nv * sizeof(VuHleVtx)))
+        if (chk_bad++ < 10)
+            printf("MODEL CHECK differs: kind %x/%x\n", k ? k->kind : 0xffffu, b->kind);
+    chk_b = NULL;
+    if (!(chk_n % 100000u))
+        printf("MODEL CHECK %u batches, %u differ\n", chk_n, chk_bad);
+    hle_emit(b);
+}
+#endif
+
+static int vt_fast(Vif *v, const VtMdl *d)
+{
+    if (v->need || v->mode || (v->cycle >> 8 & 0xffu) != (v->cycle & 0xffu))
+        return 0;
+    if (tm_dirty)
+        tm_find();
+    if (tm_cur >= tm_n)
+        return 0;
+    const VuHleTmpl *t = &tm[tm_cur].h;
+    if (tm[tm_cur].call != d->call || t->pos != d->pos || t->nrm != d->nrm || t->stq != d->stq ||
+        (t->kind & VU_HLE_LMAT ? d->col != 0xffffu : d->col != t->col))
+        return 0;
+    vus[1]->top = v->tops;
+#ifdef VT_CHECK
+    void *(*buf)(uint32_t) = vu_hle_buf;
+    VuHleStats st = vu_hle_stats;
+    vu_hle_buf = NULL;
+    vu_hle_emit = chk_keep;
+    chk_b = NULL;
+    if (vu_hle_model(vus[1], t, v->tops, d->n, d->ns, d->cnt, (const VuHleVtx *)(const void *)(d + 1), d->box))
+        vu_hle_emit = chk_cmp;
+    else
+        vu_hle_emit = hle_emit;
+    vu_hle_buf = buf;
+    vu_hle_stats = st;
+    return 0;
+#endif
+    if (!vu_hle_model(vus[1], t, v->tops, d->n, d->ns, d->cnt,
+                      (const VuHleVtx *)(const void *)(d + 1), d->box))
+        return 0;
+    /* what else the tag and its program leave */
+    if (v->mask != d->mask) {
+        v->mask = d->mask;
+        v->u_mkey = 0;
+    }
+    v->dbf ^= 1;
+    v->tops = v->base + (v->dbf ? v->ofst : 0);
+    vu_runs[1]++;
+    rt.vt_models++;
+    return 1;
+}
+
 static void vt_ref(const QHdr *h)
 {
     const VcRef *r = (const VcRef *)(const void *)(h + 1);
-    vt_run(r->copy, h->a, 0);
+    if (!r->mdl) {
+        vt_run(r->copy, h->a, 0);
+    } else if (!vt_fast(&vif[1], r->mdl)) {
+        uint32_t w[(TM_Q1 - TM_Q0) * 4u];
+        uint32_t runs = vu_hle_stats.runs, kicks = kicks_queued;
+        int learn = tm_cur >= tm_n;
+        if (learn)
+            memcpy(w, vus[1]->mem.w + TM_Q0 * 4u, sizeof w);
+        vt_run(r->copy, h->a, 0);
+#ifdef VT_CHECK
+        if (vu_hle_emit == chk_cmp) {
+            vu_hle_emit = hle_emit;
+            if (chk_b)
+                printf("MODEL CHECK: no batch\n");
+        }
+#endif
+        if (learn && vu_hle_stats.runs == runs + 1u && kicks_queued == kicks &&
+            !(vu_hle_last.kind & (VU_HLE_NRM | VU_HLE_TEXMAT)) && tm_same(w)) {
+            uint32_t i = tm_n < TM_MAX ? tm_n++ : tm_next++ % TM_MAX;
+            tm[i].h = vu_hle_last;
+            tm[i].call = r->mdl->call;
+            memcpy(tm[i].w, w, sizeof w);
+            tm_cur = i;
+            rt.vt_tmpls++;
+        }
+    }
     if (r->live && memcmp(r->live, r->copy, r->live_n)) {
         __atomic_store_n(r->stale, 1, __ATOMIC_RELAXED);
         rt.vc_stale++;
@@ -3810,6 +4072,8 @@ static int gs_thread_start(void)
     vif_own = !rt.frameskip && !rt.no_vif_thread;
     vif[1].rec = !vif_own;
     vt_at = vt_end = 1;         /* (no record open) */
+    tm_n = 0;
+    tm_dirty = 1;
     vt_any = 0;
     threaded = 1;
     /* the GS stage's thread first: it only waits for q2 until the VU

@@ -216,10 +216,13 @@ typedef struct Rt {
      * learnt, changed since, found changed by the VU thread, emptied */
     int      no_vif_thread;     /* VIF1 parsed on the EE thread */
     int      no_vif_cache;
+    int      no_vif_models;     /* their programs run each time */
     /* hle_view.c: 1 draws the views no one sees too; views skipped */
     int      draw_hidden;
     uint32_t views_hidden;
     uint32_t vc_hits, vc_learnt, vc_changed, vc_stale, vc_flushes;
+    uint32_t vt_models, vt_tmpls;   /* model batches sent without their
+                                     * program; templates learnt */
     uint32_t q1_bytes, q2_bytes;    /* the queues' sizes asked for (0: default) */
     uint64_t prof_gss_idle;
     /* prof (GS stage thread): its time by q2 record type (gsvu.c R_*),

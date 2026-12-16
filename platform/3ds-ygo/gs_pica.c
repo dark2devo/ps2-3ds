@@ -1027,6 +1027,28 @@ static unsigned hle_codes(const VuHleBatch *b, const float u[HLE_NU][4])
     return any;
 }
 
+/* a box (middle, half extent) against the target, as hle_codes' vertices:
+ * -1 all of it beyond one side, 1 all inside, 0 neither; a little room for
+ * the rounding */
+static int hle_box(const float *b, const float u[HLE_NU][4])
+{
+    const float *X = u[0], *Y = u[1], *W = u[3];
+    const float k = 1.0f / s_hle_band;
+    const float w0 = W[0] * k, w1 = W[1] * k, w2 = W[2] * k, w3 = W[3] * k;
+    u32 in = 0;
+    for (int i = 0; i < 4; i++) {
+        const float *A = i < 2 ? X : Y;
+        const float s = i & 1 ? 1.0f : -1.0f;
+        float g0 = w0 + s * A[0], g1 = w1 + s * A[1], g2 = w2 + s * A[2];
+        float m = w3 + s * A[3] + g0 * b[0] + g1 * b[1] + g2 * b[2];
+        float r = (fabsf(g0) * b[3] + fabsf(g1) * b[4] + fabsf(g2) * b[5]) * 1.001f;
+        if (fword(m + r) >> 31)
+            return -1;
+        in |= fword(m - r);
+    }
+    return !(in >> 31);
+}
+
 /* a polygon vertex: clip x, y, w; its place in the arena, or -1 (new);
  * the inputs as floats, for one of the batch's (src) only made when an
  * edge at it is cut */
@@ -1264,7 +1286,16 @@ static int be_hle(const VuHleBatch *b)
     if (s_hle_clip) {
         if (nv > HC_V)
             goto no;
-        if (hle_codes(b, s_hu)) {
+        const int in = b->box ? hle_box(b->box, s_hu) : 0;
+        if (in < 0) {
+            s_hle_outside++;
+            s_hle_tdrop += (u32)ni / 3u;
+            s_hle_culled++;
+            s_hle_batches++;
+            s_hle_verts += (u64)nv;
+            return 1;
+        }
+        if (!in && hle_codes(b, s_hu)) {
             const uint8_t *c = s_hcode;
             int a = 0;
             for (uint32_t t = 0; t < b->ns; t++) {

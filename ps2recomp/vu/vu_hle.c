@@ -346,6 +346,36 @@ static int cap_vtx(VuHleVtx *d, const uint32_t *p, const uint32_t *nr,
 /* the batch at TOP into cap_buf; 0: declined */
 void *(*vu_hle_buf)(uint32_t max);
 
+/* the parameters, from VU memory */
+static void cap_params(VuHleBatch *b, const uint32_t *m, unsigned kind, uint16_t vi7)
+{
+    uint32_t l;
+    b->vx = NULL;
+    b->box = NULL;
+    for (l = 0; l < 4; l++) {
+        cp4(b->mat[l], m, ((kind & VU_HLE_MV) ? 0u : 4u) + l);
+        cp4(b->mp[l], m, 12u + l);
+        cp4(b->tmat[l], m, 16u + l);
+        cp4(b->tgm[l], m, 20u + l);
+    }
+    for (l = 0; l < 3; l++)
+        cp4(b->nmat[l], m, 8u + l);
+    cp4(b->cscale, m, 29);
+    for (l = 0; l < 3; l++)
+        cp4(b->ldir[l], m, vi7 + l);
+    for (l = 0; l < 4; l++)
+        cp4(b->lcol[l], m, vi7 + 6u + l);
+    cp4(b->amb, m, vi7 + 14u);
+    if (kind & VU_HLE_LMAT)
+        memset(b->emis, 0, 16);
+    else
+        cp4(b->emis, m, vi7 + 15u);
+    cp4(b->ctag, m, 25);
+    cp4(b->fog, m, 31);
+    cp4(b->vscale, m, 44);
+    cp4(b->voff, m, 45);
+}
+
 static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
 {
     const uint32_t *m = vu->mem.w;
@@ -357,7 +387,7 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     uint16_t pos0 = (uint16_t)m[QWI(vi3 + 1u)], nrm0 = (uint16_t)m[QWI(vi3 + 1u) + 1];
     uint16_t col0 = (uint16_t)m[QWI(vi3 + 1u) + 2], stq0 = (uint16_t)m[QWI(vi3 + 1u) + 3];
     uint16_t vi7 = (uint16_t)m[QWI(75) + 2];
-    uint32_t t, j, nv = 0, l;
+    uint32_t t, j, nv = 0;
     int16_t sn = (int16_t)n;
     if (sn < 1 || sn > 1000 || ns < 1 || ns > VU_HLE_MAXS)
         return NULL;
@@ -402,28 +432,7 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     } else {
         b->vf18w = (kind & VU_HLE_LIGHT) && !(kind & VU_HLE_LMAT) ? ONE : vu->vf[18].u[3];
     }
-    for (l = 0; l < 4; l++) {
-        cp4(b->mat[l], m, ((kind & VU_HLE_MV) ? 0u : 4u) + l);
-        cp4(b->mp[l], m, 12u + l);
-        cp4(b->tmat[l], m, 16u + l);
-        cp4(b->tgm[l], m, 20u + l);
-    }
-    for (l = 0; l < 3; l++)
-        cp4(b->nmat[l], m, 8u + l);
-    cp4(b->cscale, m, 29);
-    for (l = 0; l < 3; l++)
-        cp4(b->ldir[l], m, vi7 + l);
-    for (l = 0; l < 4; l++)
-        cp4(b->lcol[l], m, vi7 + 6u + l);
-    cp4(b->amb, m, vi7 + 14u);
-    if (kind & VU_HLE_LMAT)
-        memset(b->emis, 0, 16);
-    else
-        cp4(b->emis, m, vi7 + 15u);
-    cp4(b->ctag, m, 25);
-    cp4(b->fog, m, 31);
-    cp4(b->vscale, m, 44);
-    cp4(b->voff, m, 45);
+    cap_params(b, m, kind, vi7);
     vt = (VuHleVtx *)(void *)(tags + 4 * ns);
     if ((pos0 & 0x3ffu) + nv <= 1024u && (nrm0 & 0x3ffu) + nv <= 1024u &&
             (col0 & 0x3ffu) + nv <= 1024u && (stq0 & 0x3ffu) + nv <= 1024u &&
@@ -613,6 +622,17 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
         vu_hle_stats.declined++;
         return 0;
     }
+    {
+        uint32_t t3 = vu->vi[3];
+        const uint32_t *q = m + QWI(t3 + 1u);
+        vu_hle_last.kind = (uint16_t)kind;
+        vu_hle_last.clip = (uint16_t)clip;
+        vu_hle_last.pos = (uint16_t)((q[0] - t3) & 0x3ffu);
+        vu_hle_last.nrm = (uint16_t)((q[1] - t3) & 0x3ffu);
+        vu_hle_last.col = (uint16_t)((q[2] - t3) & 0x3ffu);
+        vu_hle_last.stq = (uint16_t)((q[3] - t3) & 0x3ffu);
+        vu_hle_last.z31 = m[QWI(31) + 2];
+    }
     vu_hle_stats.kind_runs[kind & 255u]++;
     if (vu_hle_mode == 2) {
         /* the chain runs; its kicks are compared with these at the end */
@@ -633,5 +653,63 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
     /* on at EXECUTE_ENDSTAGE, as VIEWPORT_KICK_END_ARRAY's jr leaves it */
     vu->vi[1] = (uint16_t)(vi1 + end + 1u);
     vu->tpc = (e[end] * 8u) & vu->micro_mask;
+    return 1;
+}
+
+VuHleTmpl vu_hle_last;
+
+int vu_hle_model(VUState *vu, const VuHleTmpl *t, uint32_t top, uint32_t n,
+                 uint32_t ns, uint32_t cnt, const VuHleVtx *vx, const float *box)
+{
+    const uint32_t *m = vu->mem.w;
+    const unsigned kind = t->kind;
+    VuHleBatch *b;
+    uint32_t *tags, nv = 0, j;
+    if (vu_hle_mode != 1 || vu_hle_pending || (kind & (VU_HLE_NRM | VU_HLE_TEXMAT)) ||
+            n < 1 || n > cnt || ns < 1 || ns > 16u || m[QWI(31) + 2] != t->z31)
+        return 0;
+    if (!vu_hle_flat && !(kind & VU_HLE_MV) &&
+            !((m[QWI(4) + 3] | m[QWI(5) + 3] | m[QWI(6) + 3]) & 0x7fffffffu))
+        return 0;
+    b = vu_hle_buf ? (VuHleBatch *)vu_hle_buf((uint32_t)sizeof(VuHleBatch) + 16u * ns) : NULL;
+    if (!b)
+        b = (VuHleBatch *)(void *)cap_buf;
+    tags = (uint32_t *)(void *)(b + 1);
+    for (j = 0; j < ns; j++) {
+        const uint32_t *g = m + QWI(top + t->pos - 16u + j);
+        uint32_t nl = (uint16_t)g[0];
+        if (nl < 1 || nl > 1000)
+            return 0;
+        memcpy(tags + 4 * j, g, 16);
+        if (kind & VU_HLE_CULL) {
+            tags[4 * j + 1] = (m[QWI(25) + 1] & ~(7u << 15)) | 4u << 15;
+            tags[4 * j + 2] = m[QWI(25) + 2];
+            tags[4 * j + 3] = m[QWI(25) + 3];
+        }
+        nv += nl;
+    }
+    if (nv > n)
+        return 0;
+    b->kind = (uint16_t)kind;
+    b->ns = (uint16_t)ns;
+    b->nv = (uint16_t)nv;
+    b->clip = t->clip;
+    b->vf18w = (kind & VU_HLE_LIGHT) && !(kind & VU_HLE_LMAT) ? ONE : vu->vf[18].u[3];
+    cap_params(b, m, kind, (uint16_t)m[QWI(75) + 2]);
+    b->vx = vx;
+    b->box = box;
+    b->size = (uint32_t)sizeof(VuHleBatch) + 16u * ns;
+    if (t->clip && vu_hle_clipcheck)
+        for (j = 0; j < n; j++) {
+            uint32_t r[4];
+            clip_pos(b, vx[j].p, r);
+            if (vu_clipbits(r[0], r[1], r[2], r[3]))
+                return 0;       /* (counted when the program runs) */
+        }
+    vu_hle_stats.kind_runs[kind & 255u]++;
+    vu_hle_stats.runs++;
+    vu_hle_stats.verts += nv;
+    if (vu_hle_emit)
+        vu_hle_emit(b);
     return 1;
 }

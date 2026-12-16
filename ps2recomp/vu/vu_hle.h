@@ -90,7 +90,15 @@ typedef struct VuHleBatch {
     uint32_t tmat[4][4];     /* qwords 16..19: the texture matrix */
     uint32_t tgm[4][4];      /* qwords 20..23: TEXGEN_SPHERICAL's matrix */
     uint32_t ctag[4];        /* VU_HLE_CULL: qword 25, a triangle's GIF tag */
-} VuHleBatch;                 /* 560 bytes */
+    union {
+        struct {
+            const VuHleVtx *vx;     /* the vertices are here, not behind the
+                                       tags (vu_hle_model); else NULL */
+            const float *box;       /* their middle and half extent, x y z */
+        };
+        uint8_t pad[16];
+    };
+} VuHleBatch;                 /* 576 bytes */
 
 static inline const uint32_t *vu_hle_tags(const VuHleBatch *b)
 {
@@ -98,7 +106,7 @@ static inline const uint32_t *vu_hle_tags(const VuHleBatch *b)
 }
 static inline const VuHleVtx *vu_hle_vtx(const VuHleBatch *b)
 {
-    return (const VuHleVtx *)(const void *)(vu_hle_tags(b) + 4u * b->ns);
+    return b->vx ? b->vx : (const VuHleVtx *)(const void *)(vu_hle_tags(b) + 4u * b->ns);
 }
 
 typedef struct VuHleStats {
@@ -131,6 +139,19 @@ extern void *(*vu_hle_buf)(uint32_t max);
 /* vu_exec, entering a block at its start at library offset lib_off:
  * nonzero if the chain was taken over (vu->tpc is where to go on) */
 int vu_hle_try(VUState *vu, uint32_t lib_off);
+/* what the last batch taken over was: its chain and where its arrays were
+ * (from TOP, qwords) */
+typedef struct VuHleTmpl {
+    uint16_t kind, clip;
+    uint16_t pos, nrm, col, stq;
+    uint32_t z31;                   /* qword 31.z, which vu_hle_try reads */
+} VuHleTmpl;
+extern VuHleTmpl vu_hle_last;
+/* a batch whose vertices are known already, sent the same way again with
+ * the parameters now in VU memory: cnt vertices at vx, n and ns as its
+ * header has them. 0: not done (run the program) */
+int vu_hle_model(VUState *vu, const VuHleTmpl *t, uint32_t top, uint32_t n,
+                 uint32_t ns, uint32_t cnt, const VuHleVtx *vx, const float *box);
 /* vu_exec, returning: the check of a chain run in mode 2 */
 extern int vu_hle_pending;
 void vu_hle_end(void);

@@ -2306,3 +2306,27 @@ Azahar, prof=0, same build, `vifthread=0` -> now, vsync/s: Area 1 58.6 ->
 64.3, arena 58.9 -> 65.2, dialogue 57.3 -> 62.8, zoom 38.6 -> 42.8, battle
 54.8 -> 60.4; Select Area 56.3 -> 55.9. In the battle the VU thread is 96 %
 busy in some seconds now (92 % before): the next cut there has to be on both.
+
+**Model batches without their VU1 program (vt_mdl, vt_ref, vu_hle_model).**
+Nearly every kept copy of model data is one batch: STMASK, positions,
+STMASK, normals, colours, S T, the header, MSCAL, all at TOP. Its program
+only runs a chain vu_hle.c takes over. So the vertices as the capture would
+have them, and their box, are made once, when the data is learnt; and once a
+program has run as a chain with nothing else kicked and VU1's code and fixed
+data (qwords 33..89 but the viewport) unchanged, a batch goes to the GS
+stage as its parameters and a pointer to those vertices: no UNPACK, no
+capture, no program. The GS thread tests the box first: wholly beside the
+target, the batch is dropped; wholly inside, no vertex is tested
+(`hle_box`). Texture matrix and normal (texgen) chains still run. `models=0`
+(PC: `--no-vif-models`) turns it off.
+
+Checks on the PC, battle route: `-DVT_CHECK` makes each batch both ways,
+over 900 000 compared, 0 differ; `-DVT_EXACT`, 3273 reference pictures
+identical, 961 489 batches sent this way.
+
+Azahar, prof=0: Select Area 54-56 -> 73.9 vsync/s, Area 1 66.6, arena 66.9,
+dialogue 63.0, zoom 43.5, battle 60.2: but for Select Area the main thread
+is the limit and they are as before. In the zoom the VU thread is 65 % busy
+(79 %), the GS thread 66-70 % (74 %). What the VU thread still does in the
+battle: microcode 40 % (batches that are not such models), the other VIF1
+data 25 %, GIF data 9 %, idle 22 %.

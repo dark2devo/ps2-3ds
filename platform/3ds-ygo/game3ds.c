@@ -1177,6 +1177,8 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                 printf("  vif cache so far: hits %u learnt %u changed %u stale %u flushes %u\n",
                        (unsigned)rt.vc_hits, (unsigned)rt.vc_learnt, (unsigned)rt.vc_changed,
                        (unsigned)rt.vc_stale, (unsigned)rt.vc_flushes);
+                printf("  model batches without their program so far: %u (templates %u)\n",
+                       (unsigned)rt.vt_models, (unsigned)rt.vt_tmpls);
                 printf("  ee waits %s:", what);
                 for (int k = 0; k < 4; k++) {
                     double d = (double)(b->wait_site[k] - a->wait_site[k]);
@@ -1552,7 +1554,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * for, 5-89; default 89 with vucore=1, else 80) and "q1kb=N", "q2kb=N"
      * (the queues' sizes, 256 to 4096, powers of two), "vifcache=0" (model
      * data parsed each time, gsvu.c), "vifthread=0" (VIF1 parsed on the main
-     * thread), "hiddenviews=1" (camera views under
+     * thread), "models=0" (model batches run their VU1 program each time), "hiddenviews=1" (camera views under
      * full panels drawn too, hle_view.c); "texpack=0": no
      * prepared textures (gs/gs_texpack.c; else TEXPACK_FILE if there),
      * "texpack=check": write by pixels too and compare; "texlearn=KB":
@@ -1588,6 +1590,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 cfg.draw_hidden = 1;
             else if (!strncmp(line, "vifthread=0", 11))
                 cfg.no_vif_thread = 1;
+            else if (!strncmp(line, "models=0", 8))
+                cfg.no_vif_models = 1;
             else if (!strncmp(line, "vifcache=0", 10))
                 cfg.no_vif_cache = 1;
             else if (!strncmp(line, "q1kb=", 5))
