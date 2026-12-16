@@ -106,6 +106,56 @@ static uint8_t s_sticks[4] = { 0x80, 0x80, 0x80, 0x80 };
 static uint32_t s_last_flips = ~0u, s_last_steps = ~0u, s_last_present_vsync;
 static uint64_t s_t_readback, s_t_present;
 static unsigned s_presents;
+/* how evenly the pictures come: the time from one present to the next
+ * (the GS thread writes, the once-a-second report reads) */
+#define PACE_N 7
+static const unsigned pace_ms[PACE_N - 1] = { 25, 42, 58, 75, 108, 158 };
+static struct { unsigned n[PACE_N]; u32 max; uint64_t sum, jit; } s_pace;
+
+static void pace_tick(void)
+{
+    static u64 last;
+    static u32 gap0;
+    u64 t = svcGetSystemTick();
+    u64 d = t - last;
+    if (last && d < 2u * SYSCLOCK_ARM11) {
+        u32 gap = (u32)d;
+        unsigned k = 0;
+        while (k < PACE_N - 1 && gap > pace_ms[k] * (SYSCLOCK_ARM11 / 1000u))
+            k++;
+        s_pace.n[k]++;
+        s_pace.sum += gap;
+        s_pace.jit += gap > gap0 ? gap - gap0 : gap0 - gap;
+        if (gap > s_pace.max)
+            s_pace.max = gap;
+        gap0 = gap;
+    }
+    last = t;
+}
+
+static void pace_report(void)
+{
+    static unsigned n0[PACE_N];
+    static uint64_t sum0, jit0;
+    unsigned d[PACE_N], n = 0;
+    uint64_t sum = s_pace.sum, jit = s_pace.jit;
+    for (int k = 0; k < PACE_N; k++) {
+        unsigned x = s_pace.n[k];
+        d[k] = x - n0[k];
+        n0[k] = x;
+        n += d[k];
+    }
+    if (n)
+        printf("  pictures last s: %u, apart avg %.1f ms, max %.1f, change from one to the "
+               "next avg %.1f; <25 ms %u, <42 %u, <58 %u, <75 %u, <108 %u, <158 %u, more %u\n",
+               n, (double)(sum - sum0) * 1000.0 / SYSCLOCK_ARM11 / n,
+               (double)s_pace.max * 1000.0 / SYSCLOCK_ARM11,
+               (double)(jit - jit0) * 1000.0 / SYSCLOCK_ARM11 / n,
+               d[0], d[1], d[2], d[3], d[4], d[5], d[6]);
+    sum0 = sum;
+    jit0 = jit;
+    s_pace.max = 0;
+}
 
 /* the GS on the GPU (gs_pica.c) unless R is held at boot or
  * sdmc:/ygocmc_config.txt says "gs=sw" */
@@ -733,6 +783,7 @@ static void present_hw(void *data)
     if (*shot)
         gs_pica_shot(shot);
     gs_pica_present();
+    pace_tick();
     gfxFlushBuffers();
     s_t_present += svcGetSystemTick() - t0;
     s_presents++;
@@ -1119,8 +1170,10 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                 static const char *const wn[4] = { "kick end", "CSR/SIGLBLID read",
                                                    "VU1 memory", "everything" };
                 double ws = 0;
-                if (what[0] == 'l')
+                if (what[0] == 'l') {
+                    pace_report();
                     ygo_pmu_report(sec, (unsigned)(b->vsync - a->vsync));
+                }
                 printf("  vif cache so far: hits %u learnt %u changed %u stale %u flushes %u\n",
                        (unsigned)rt.vc_hits, (unsigned)rt.vc_learnt, (unsigned)rt.vc_changed,
                        (unsigned)rt.vc_stale, (unsigned)rt.vc_flushes);

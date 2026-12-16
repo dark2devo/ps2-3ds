@@ -2286,3 +2286,7 @@ the box test (00212ec0) also drops a box wholly beside that strip (two
 pixels to spare). Batches a vsync in the zoom 362 -> 349, with one panel 369
 -> 351; Azahar, zoom 38.0 -> 39.0 vsync/s. Pictures matched in time: only
 moving things differ.
+
+The log has a `pictures last s` line now: the time from one picture to the
+next (average, longest, the change from one to the next, how many by
+length), for what a mean over a second hides.
