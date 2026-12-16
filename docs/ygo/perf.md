@@ -2223,3 +2223,18 @@ hit and of the FPU. A vsync costs ~24 M cycles there; 60 a second allows
 Leaving: the limit could not be set to 0 (0xe0e01bf4, still 80 %), so
 Luma's redirection was left off until a reboot, as core1_exit() intends.
 All three logs end with exit (0).
+
+**Run 27 again, by scene.** Played, A and C felt much faster than B and the
+older runs in the attack dialogue and the zoom on the two monsters before
+the white transition. Those scenes alone (seconds at 190 batches a vsync;
+at 500-570), vsync/s:
+
+| | 26 | 26 rerun | A | B | C |
+|---|---|---|---|---|---|
+| dialogue | 37.8 +-1.2 | 39.0 +-0.8 | 40.6 +-0.4 | 37.6 +-2.4 | 40.3 +-0.7 |
+| zoom, the peak | 16.69 +-0.05 | 16.69 +-0.06 | 16.77 +-0.05 | 16.69 +-0.05 | 17.20 +-0.10 |
+
+So "neither helps" above was too strong: the dialogue leans A's and C's way
+(B has 3 seconds of it, some with disc reads), and the small queues give
+3 % at the peak. Averages over a second do not show how evenly the frames
+come, which may be what is felt; the log has no figure for that yet.
