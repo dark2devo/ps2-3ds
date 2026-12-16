@@ -2126,3 +2126,14 @@ now has the loads after it).
 **The 11 s freeze at vsync 15719** was the log: its file grew to 3 MB
 (FSFILE_SetSize, 11.8 s) and a disc read waited behind it. The `run`
 lines are printed every tenth second now, about half the text.
+
+**citro3d's cost of a draw (platform/3ds-ygo/c3d_draw.c).** The battle has
+3 000-3 700 draws a second. At each, citro3d looked at 2 x 96 uniform flags
+one at a time and made 15 calls to write the draw's registers. An altered
+copy of its uniforms.c and drawElements.c looks at four flags at once and
+writes the registers itself; the idea is the OOT 3DS port's (c3d_fast.c),
+the code is made from citro3d 1.7.1. Tied to that version: the copy knows
+the start of C3D_Context. Azahar, one run each: the GS thread's draw part
+24.0 -> 22.3 %, battle 45.9 -> 46.2 vsync/s, the other windows +0 to 1 %
+(near the noise: the VU thread is the limit in the battle). Not measured
+on hardware yet.
