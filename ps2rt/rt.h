@@ -214,6 +214,7 @@ typedef struct Rt {
     int      gs_stage_thread;
     /* VIF1 data parsed once (gsvu.c, VcEnt): tags taken from the cache,
      * learnt, changed since, found changed by the VU thread, emptied */
+    int      no_vif_thread;     /* VIF1 parsed on the EE thread */
     int      no_vif_cache;
     /* hle_view.c: 1 draws the views no one sees too; views skipped */
     int      draw_hidden;

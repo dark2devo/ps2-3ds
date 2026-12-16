@@ -479,6 +479,7 @@ int main(int argc, char **argv)
             vu_native_mode = !strcmp(m, "check") ? 2 : atoi(m) ? 1 : 0;
         }
         else if (!strcmp(a, "--draw-hidden")) cfg.draw_hidden = 1;
+        else if (!strcmp(a, "--no-vif-thread")) cfg.no_vif_thread = 1;
         else if (!strcmp(a, "--no-vif-cache")) cfg.no_vif_cache = 1;
         else if (!strcmp(a, "--q1kb") && v) {
             cfg.q1_bytes = (uint32_t)atoi(v) << 10;

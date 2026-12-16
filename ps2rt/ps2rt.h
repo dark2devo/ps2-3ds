@@ -68,6 +68,7 @@ typedef struct Ps2rtConfig {
      * to 4 MB; else the defaults, gsvu.c) */
     uint32_t    q1_bytes, q2_bytes;
     int         draw_hidden;    /* 1: draw camera views no one sees (hle_view.c) */
+    int         no_vif_thread;  /* 1: VIF1 parsed on the EE thread (gsvu.c) */
     int         no_vif_cache;   /* 1: VIF1 parses model data each time (gsvu.c) */
     /* 1: draw every second picture only (docs/ygo/perf.md, "Frame skip"):
      * VU1 programs that never wrote SIGNAL, FINISH or LABEL are not run

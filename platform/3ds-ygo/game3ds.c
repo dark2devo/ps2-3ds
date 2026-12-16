@@ -1551,7 +1551,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * (the VU thread's core) and "core1limit=N" (the share of core 1 asked
      * for, 5-89; default 89 with vucore=1, else 80) and "q1kb=N", "q2kb=N"
      * (the queues' sizes, 256 to 4096, powers of two), "vifcache=0" (model
-     * data parsed each time, gsvu.c), "hiddenviews=1" (camera views under
+     * data parsed each time, gsvu.c), "vifthread=0" (VIF1 parsed on the main
+     * thread), "hiddenviews=1" (camera views under
      * full panels drawn too, hle_view.c); "texpack=0": no
      * prepared textures (gs/gs_texpack.c; else TEXPACK_FILE if there),
      * "texpack=check": write by pixels too and compare; "texlearn=KB":
@@ -1585,6 +1586,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 s_ev_poll_us = (u32)atoi(line + 7);
             else if (!strncmp(line, "hiddenviews=1", 13))
                 cfg.draw_hidden = 1;
+            else if (!strncmp(line, "vifthread=0", 11))
+                cfg.no_vif_thread = 1;
             else if (!strncmp(line, "vifcache=0", 10))
                 cfg.no_vif_cache = 1;
             else if (!strncmp(line, "q1kb=", 5))

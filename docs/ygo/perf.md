@@ -2290,3 +2290,19 @@ moving things differ.
 The log has a `pictures last s` line now: the time from one picture to the
 next (average, longest, the change from one to the next, how many by
 length), for what a mean over a second hides.
+
+**VIF1 parsed on the VU thread.** The main thread no longer looks into its
+VIF1 packets: it copies each tag to q1 (model data: a pointer to the copy
+kept) and the VU thread parses the stream (`vt_*`, gsvu.c). While copying it
+looks at each word for two things: what may be an MSCAL, for the cycles a VU1
+program is charged with, and what may be an A+D write to SIGNAL, FINISH or
+LABEL, whose interrupts it raises at the kick's end without waiting. The VU
+thread checks that against what its programs raised. A word that only looks
+like an MSCAL is charged too, so the game's time shifts a little and pictures
+differ from `vifthread=0`; built with `-DVT_EXACT` (a true count) the PC's
+battle route gives all 3273 reference pictures, `--draw-hidden`.
+
+Azahar, prof=0, same build, `vifthread=0` -> now, vsync/s: Area 1 58.6 ->
+64.3, arena 58.9 -> 65.2, dialogue 57.3 -> 62.8, zoom 38.6 -> 42.8, battle
+54.8 -> 60.4; Select Area 56.3 -> 55.9. In the battle the VU thread is 96 %
+busy in some seconds now (92 % before): the next cut there has to be on both.

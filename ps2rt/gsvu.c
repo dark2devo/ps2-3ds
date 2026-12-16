@@ -90,6 +90,8 @@ static Vif vif[2];
 /* ---- threaded mode: state on the EE side ----------------------------- */
 
 static int threaded;                /* the GS side runs on its own thread */
+static int vif_own;                 /* threaded: VIF1's parser too, on the VU
+                                     * thread (vif[1] is its; see vt_put) */
 static uint32_t pend_irq;           /* SIGNAL/FINISH raised: by the VU
                                      * thread's register shadow (vs_*) */
 
@@ -244,7 +246,7 @@ static uint32_t raw_words = Q1_SIZE / 16;   /* a raw run is cut after this */
 
 enum { R_PAD, R_UNP, R_MPGMAP, R_MPGCOPY, R_GIF, R_PRIV, R_VSYNC, R_VU1,
        R_CALL, R_QUIT, R_KICK, R_HLE, R_UNPQ, R_VIFRAW, R_TKHINT, R_GIFREF,
-       R_VIFREF };
+       R_VIFREF, R_VIFTAG, R_VIFTREF, R_EXPECT, R_VU1AT };
 
 typedef struct QHdr {
     uint32_t type, size;            /* size: the whole record */
@@ -1208,6 +1210,10 @@ static void hle_emit(const VuHleBatch *b)
 
 static void unp_qapply(const QHdr *h);
 static void vifraw_rec(const QHdr *h);
+static void vt_run(const uint8_t *p, uint32_t nbytes, uint32_t ee);
+static void vt_ref(const QHdr *h);
+static void vt_expect(const QHdr *h);
+static void vt_start(uint32_t addr);
 
 static void gs_thread_main(void *arg)
 {
@@ -1236,6 +1242,10 @@ static void gs_thread_main(void *arg)
         case R_UNPQ: unp_qapply(h); break;
         case R_VIFRAW: vifraw_rec(h); break;
         case R_VIFREF: vifref_apply(h); break;
+        case R_VIFTAG: vt_run(d, h->a, h->b); break;
+        case R_VIFTREF: vt_ref(h); break;
+        case R_EXPECT: vt_expect(h); break;
+        case R_VU1AT: vt_start(h->a); break;
         case R_MPGMAP: {
             uint32_t off;
             memcpy(&off, d, 4);
@@ -1417,6 +1427,7 @@ void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len)
  * (found by the EE's walk of PATH2/PATH3), VU1 starts (whose XGKICK
  * packets the VU thread walks) */
 static int irq_due_sig, irq_due_vu;
+static void vt_kick_end(void);
 
 /* after queueing work that can raise SIGNAL or FINISH: with either
  * unmasked, serial mode would have raised the interrupt by now. Only work
@@ -1428,6 +1439,7 @@ static int irq_due_sig, irq_due_vu;
  * for: serial mode would have raised nothing. */
 static void irq_check(void)
 {
+    vt_kick_end();
     q1_flush();
     int sig = irq_due_sig, vu = irq_due_vu;
     uint32_t pred = ee_pred_irq;
@@ -1442,6 +1454,9 @@ static void irq_check(void)
         return;
     if (sig || vu)
         side_sync(0, RT_WAIT_KICK);
+    else if (vif_own && __atomic_load_n(&pend_irq, __ATOMIC_RELAXED) &&
+             __atomic_exchange_n(&pend_irq, 0, __ATOMIC_SEQ_CST))
+        rt_intc_raise(0);       /* late (vt_expect) */
 }
 
 /* VIF1/GIF data queued since the last rt_gsvu_irq_check */
@@ -1711,6 +1726,10 @@ static void vu_run(int unit, uint32_t addr)
         /* double buffering: the next TOPS is the other half */
         v->dbf ^= 1;
         v->tops = v->base + (v->dbf ? v->ofst : 0);
+        if (vif_own) {
+            vu_go(1, addr == ~0u ? vus[1]->tpc : addr, top, itop);
+            return;
+        }
         /* frame skip: a skipped frame (or MSCNT after a skip) */
         if ((rt.vu_skip || addr == ~0u) && fs_skippable(addr)) {
             fs_last_skipped = 1;
@@ -2579,11 +2598,60 @@ static const uint8_t unp_bits[16] = { 32, 16, 8, 16, 64, 32, 16, 16,
 static Vif vif_vu;                  /* the VU thread's VIF state (masks) */
 static uint32_t vr_tmp[256 * 4];    /* the VU thread's decoded vectors */
 
+/* the VU thread: one whole UNPACK (STMOD 0, WL <= CL), data at s, into VU1
+ * data memory; its words */
+static inline uint32_t vr_unpack(Vif *w, uint32_t code, const uint8_t *s,
+                                 uint32_t tops)
+{
+    uint32_t cmd = (code >> 24) & 0x7f;
+    uint32_t *mem = vus[1]->mem.w, qm = vus[1]->data_mask >> 4;
+    uint32_t num = (code >> 16) & 0xff, imm = code & 0xffff;
+    uint32_t wl = (w->cycle >> 8) & 0xff, cl = w->cycle & 0xff;
+    wl = wl ? wl : 1;
+    cl = cl ? cl : 1;
+    uint32_t n = num ? num : 256;
+    uint32_t words = (n * unp_bits[cmd & 15] + 31) >> 5;
+    uint32_t vl = cmd & 3;
+    uint32_t fmt = vl == 3 ? 12 : ((cmd >> 2) & 3) * 3 + vl;
+    uint32_t msk = (cmd >> 4) & 1, en4;
+    uint32_t qa = imm & 0x3ff;
+    if ((imm >> 15) & 1)
+        qa += tops;
+    UnpQFn fn = unpq_fns[fmt][(imm >> 14) & 1][msk];
+    if (msk) {
+        /* the vertices' texture coordinates and positions: the
+         * two masks the game uses, the same for every row */
+        if (wl == cl && (qa & qm) + n <= qm + 1) {
+            if (fmt == 3 && w->mask == 0xf0f0f0f0u) {
+                unp_v2_32_xy(mem + (qa & qm) * 4, s, n);
+                return words;
+            }
+            if (fmt == 6 && w->mask == 0x40404040u) {
+                unp_v3_32_w(mem + (qa & qm) * 4, s, n, w->row[3]);
+                return words;
+            }
+        }
+        unp_masks(w, fmt);
+        en4 = (uint32_t)w->u_en[0] | (uint32_t)w->u_en[1] << 4 |
+              (uint32_t)w->u_en[2] << 8 | (uint32_t)w->u_en[3] << 12;
+    } else {
+        en4 = fmt >= 6 && fmt <= 8 ? 0x7777u : 0xffffu;
+        if (wl == cl && (qa & qm) + n <= qm + 1) {
+            /* one run in memory: decoded in place (V3 writes
+             * three lanes, as en4 0x7777 says) */
+            fn(w, mem + (qa & qm) * 4, s, n, wl);
+            return words;
+        }
+    }
+    fn(w, vr_tmp, s, n, wl);
+    unp_qput(qa, wl, cl - wl, n, en4, vr_tmp);
+    return words;
+}
+
 static void vifraw_apply(const VrState *st, const uint32_t *c, uint32_t nw)
 {
     Vif *w = &vif_vu;
     uint32_t i = 0, tops = st->tops;
-    uint32_t *mem = vus[1]->mem.w, qm = vus[1]->data_mask >> 4;
     if (w->mask != st->mask || memcmp(w->row, st->row, 16) ||
         memcmp(w->col, st->col, 16)) {
         w->mask = st->mask;
@@ -2595,48 +2663,7 @@ static void vifraw_apply(const VrState *st, const uint32_t *c, uint32_t nw)
     while (i < nw) {
         uint32_t code = c[i++], cmd = (code >> 24) & 0x7f;
         if ((cmd & 0x60) == 0x60) {
-            uint32_t num = (code >> 16) & 0xff, imm = code & 0xffff;
-            uint32_t wl = (w->cycle >> 8) & 0xff, cl = w->cycle & 0xff;
-            wl = wl ? wl : 1;
-            cl = cl ? cl : 1;
-            uint32_t n = num ? num : 256;
-            uint32_t words = (n * unp_bits[cmd & 15] + 31) >> 5;
-            uint32_t vl = cmd & 3;
-            uint32_t fmt = vl == 3 ? 12 : ((cmd >> 2) & 3) * 3 + vl;
-            uint32_t msk = (cmd >> 4) & 1, en4;
-            uint32_t qa = imm & 0x3ff;
-            if ((imm >> 15) & 1)
-                qa += tops;
-            const uint8_t *s = (const uint8_t *)(c + i);
-            UnpQFn fn = unpq_fns[fmt][(imm >> 14) & 1][msk];
-            i += words;
-            if (msk) {
-                /* the vertices' texture coordinates and positions: the
-                 * two masks the game uses, the same for every row */
-                if (wl == cl && (qa & qm) + n <= qm + 1) {
-                    if (fmt == 3 && w->mask == 0xf0f0f0f0u) {
-                        unp_v2_32_xy(mem + (qa & qm) * 4, s, n);
-                        continue;
-                    }
-                    if (fmt == 6 && w->mask == 0x40404040u) {
-                        unp_v3_32_w(mem + (qa & qm) * 4, s, n, w->row[3]);
-                        continue;
-                    }
-                }
-                unp_masks(w, fmt);
-                en4 = (uint32_t)w->u_en[0] | (uint32_t)w->u_en[1] << 4 |
-                      (uint32_t)w->u_en[2] << 8 | (uint32_t)w->u_en[3] << 12;
-            } else {
-                en4 = fmt >= 6 && fmt <= 8 ? 0x7777u : 0xffffu;
-                if (wl == cl && (qa & qm) + n <= qm + 1) {
-                    /* one run in memory: decoded in place (V3 writes
-                     * three lanes, as en4 0x7777 says) */
-                    fn(w, mem + (qa & qm) * 4, s, n, wl);
-                    continue;
-                }
-            }
-            fn(w, vr_tmp, s, n, wl);
-            unp_qput(qa, wl, cl - wl, n, en4, vr_tmp);
+            i += vr_unpack(w, code, (const uint8_t *)(c + i), tops);
             continue;
         }
         switch (cmd) {
@@ -2791,6 +2818,25 @@ static void mpg_data(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
     }
 }
 
+/* the VU thread: DIRECT data, as an R_GIF of path 2 */
+static void vt_direct(const uint8_t *p, uint32_t nqw)
+{
+    while (nqw) {
+        uint32_t k = nqw < 1024u ? nqw : 1024u, size = 16u + k * 16u;
+        gif_data_apply(2, p, k, ~0u);
+        uint8_t *q = q2_reserve(size);
+        QHdr *h = (QHdr *)(void *)q;
+        h->type = R_GIF;
+        h->size = size;
+        h->a = 2;
+        h->b = k;
+        qcpy(q + 16, p, k * 16u);
+        q2_commit(size);
+        p += k * 16u;
+        nqw -= k;
+    }
+}
+
 static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 {
     int unit = v->unit;
@@ -2811,7 +2857,10 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
                 /* whole qwords to PATH2 (DIRECT data is qword aligned);
                  * threaded, VIF1's go through q1 like GIF data */
                 EE_PROF_TAG_BEGIN(EE_TAG_DIRECT);
-                rt_gif(2, d, k / 4);
+                if (vif_own && unit == 1)
+                    vt_direct(d, k / 4);
+                else
+                    rt_gif(2, d, k / 4);
                 EE_PROF_TAG_END();
             } else if ((cmd & 0x60) == 0x60) {
                 EE_PROF_TAG_BEGIN(EE_TAG_UNP);
@@ -2908,14 +2957,16 @@ static void vif_exec(Vif *v, const uint8_t *p, uint32_t nbytes, uint32_t ee)
         case 0x06: break;                                   /* MSKPATH3 */
         case 0x07:                                          /* MARK */
             v->mark = imm;
-            rt.vif_mark[unit] = imm;
+            if (!(vif_own && unit == 1))
+                rt.vif_mark[unit] = imm;
             break;
         case 0x10: case 0x11: case 0x13: break;             /* FLUSH* */
         case 0x14: case 0x15:                               /* MSCAL(F) */
         case 0x17: {                                        /* MSCNT */
             EE_PROF_TAG_BEGIN(EE_TAG_MSCAL);
             vu_run(unit, cmd == 0x17 ? ~0u : imm * 8u);
-            rt_cycles += VU_RUN_CYCLES;
+            if (!(vif_own && unit == 1))    /* (else vt_put has counted it) */
+                rt_cycles += VU_RUN_CYCLES;
             EE_PROF_TAG_END();
             break;
         }
@@ -3094,13 +3145,10 @@ static int vc_parse(VcEnt *e, const uint8_t *p, uint32_t nbytes, uint32_t cycle)
     return i == nw && e->nseg && !use;
 }
 
-/* the EE: a tag's data (whole commands from here on, v->rec); 1 if it went
- * through the cache */
-static int vc_try(Vif *v, const uint8_t *p, uint32_t nbytes)
+/* the EE: the tag's entry if it is as it was; NULL if new or changed (then
+ * noted) */
+static VcEnt *vc_find(const uint8_t *p, uint32_t nbytes)
 {
-    if (!vc_tab || nbytes > VC_MAX || (nbytes & 15u) || v->need || v->mode ||
-        p < rt.ram || p + nbytes > rt.ram + EE_RAM_SIZE || ((uintptr_t)p & 3u))
-        return 0;
     uint32_t k = ((uint32_t)(p - rt.ram) >> 4) * 2654435761u >> 19;
     VcEnt *e = NULL, *old = NULL;
     for (uint32_t i = 0; i < VC_PROBE; i++) {
@@ -3127,9 +3175,38 @@ static int vc_try(Vif *v, const uint8_t *p, uint32_t nbytes)
         __atomic_store_n(&e->stale, 0, __ATOMIC_RELAXED);
         for (uint32_t i = 0; i < VC_SAMPLES; i++)
             memcpy(e->samp[i], p + vc_at(nbytes, i), 16);
-        return 0;
+        return NULL;
     }
     e->used_at = rt.vsync_count;
+    return e;
+}
+
+/* room for a copy; NULL: full, all is learnt again */
+static uint8_t *vc_alloc(uint32_t nbytes)
+{
+    uint32_t n = (nbytes + 31u) & ~31u;
+    if (vc_used + n > VC_ARENA) {
+        /* once nothing queued points there */
+        ee_wait(q1w, 0);
+        memset(vc_tab, 0, VC_SLOTS * sizeof *vc_tab);
+        vc_used = 0;
+        rt.vc_flushes++;
+        return NULL;
+    }
+    vc_used += n;
+    return vc_arena + vc_used - n;
+}
+
+/* the EE: a tag's data (whole commands from here on, v->rec); 1 if it went
+ * through the cache */
+static int vc_try(Vif *v, const uint8_t *p, uint32_t nbytes)
+{
+    if (!vc_tab || nbytes > VC_MAX || (nbytes & 15u) || v->need || v->mode ||
+        p < rt.ram || p + nbytes > rt.ram + EE_RAM_SIZE || ((uintptr_t)p & 3u))
+        return 0;
+    VcEnt *e = vc_find(p, nbytes);
+    if (!e)
+        return 0;
     if (!e->copy || e->cycle != v->cycle) {
         if (e->seen == VC_NEVER || ++e->seen < VC_LEARN)
             return 0;
@@ -3138,18 +3215,11 @@ static int vc_try(Vif *v, const uint8_t *p, uint32_t nbytes)
             return 0;
         }
         if (!e->copy) {
-            uint32_t n = (nbytes + 31u) & ~31u;
-            if (vc_used + n > VC_ARENA) {
-                /* full: all learnt again, once nothing queued points there */
-                ee_wait(q1w, 0);
-                memset(vc_tab, 0, VC_SLOTS * sizeof *vc_tab);
-                vc_used = 0;
-                rt.vc_flushes++;
+            uint8_t *q = vc_alloc(nbytes);
+            if (!q)
                 return 0;
-            }
-            memcpy(vc_arena + vc_used, p, nbytes);
-            e->copy = vc_arena + vc_used;
-            vc_used += n;
+            memcpy(q, p, nbytes);
+            e->copy = q;
             rt.vc_learnt++;
         }
     }
@@ -3297,9 +3367,351 @@ static void vifref_apply(const QHdr *h)
     }
 }
 
+/* ---- VIF1's parser on the VU thread (vif_own) ----------------------------
+ *
+ * The EE does not look into its VIF1 packets: it copies each DMA tag's data
+ * to q1 as it is (tags one after another in an R_VIFTAG; model data as a
+ * pointer to its copy, R_VIFTREF) and the VU thread parses the stream. Two
+ * things the EE needs to know at once are found by a look at each word as
+ * it is copied:
+ *   MSCALs, for the EE cycles a VU1 program is charged with (a word that
+ *     looks like one counts as one: it only moves the game's time);
+ *   words 0x60..0x63, which an A+D write to SIGNAL, FINISH or LABEL has.
+ * A tag with such a word is looked at (vt_signal): if it is in a GIF packet
+ * a V4-32 UNPACK of the tag carries whole, the packet is taken to be kicked
+ * (the game's fences are) and its interrupts raised at the kick's end
+ * without waiting, as ee_kick_irq did. If it is anything else that might
+ * be such a write, the EE waits for the VU thread at the kick's end. The
+ * VU thread gathers what its programs and DIRECT data raise and compares
+ * it at the kick's end (R_EXPECT): what was not foreseen is raised late
+ * and counted (rt.vu_sig_late).
+ */
+#define VT_REC (16u << 10)          /* an R_VIFTAG grows to this */
+#ifdef VT_EXACT
+#define VT_RUNS(x) 0u
+#else
+#define VT_RUNS(x) (x)
+#endif
+static uint32_t vt_at, vt_end;      /* the open R_VIFTAG: positions in q1 */
+static int vt_any;                  /* tags since the last R_EXPECT */
+
+/* copies n bytes (of 16) and looks at the words: bit 0 a possible register
+ * write; *runs: MSCALs */
+static int vt_copy(uint32_t *restrict d, const uint32_t *restrict s, uint32_t n,
+                   uint32_t *runs)
+{
+    uint32_t r = 0, hit = 0;
+    for (const uint32_t *e = s + n / 4u; s != e; s += 4, d += 4) {
+        uint32_t a = s[0], b = s[1], c = s[2], f = s[3];
+        d[0] = a;
+        d[1] = b;
+        d[2] = c;
+        d[3] = f;
+        /* an MSCAL(F): 0x14/0x15 and an address below 0x800 */
+        if (!((a ^ 0x14000000u) & 0xfefff800u)) r++;
+        if (!((b ^ 0x14000000u) & 0xfefff800u)) r++;
+        if (!((c ^ 0x14000000u) & 0xfefff800u)) r++;
+        if (!((f ^ 0x14000000u) & 0xfefff800u)) r++;
+        if ((a & ~3u) == 0x60u || (b & ~3u) == 0x60u || (c & ~3u) == 0x60u ||
+            (f & ~3u) == 0x60u)
+            hit = 1;
+    }
+    *runs += r;
+    return (int)hit;
+}
+
+/* a tag with a word that may be A+D's SIGNAL, FINISH or LABEL address */
+static void vt_signal(const uint8_t *p, uint32_t nbytes)
+{
+    const uint32_t *c = (const uint32_t *)(const void *)p;
+    uint32_t nw = nbytes / 4u, i = 0, imr = (uint32_t)sh_priv[GS_IMR >> 4];
+    while (i < nw) {
+        uint32_t code = c[i++], cmd = (code >> 24) & 0x7f;
+        uint32_t num = (code >> 16) & 0xff, words = 0;
+        if ((cmd & 0x60) == 0x60)
+            words = ((num ? num : 256u) * unp_bits[cmd & 15] + 31u) >> 5;
+        else if (cmd == 0x20)
+            words = 1;
+        else if (cmd == 0x30 || cmd == 0x31)
+            words = 4;
+        else if (cmd == 0x50 || cmd == 0x51 || cmd == 0x4a || cmd == 0x17 ||
+                 (cmd > 0x07 && cmd != 0x10 && cmd != 0x11 && cmd != 0x13 &&
+                  cmd != 0x14 && cmd != 0x15))
+            goto unknown;           /* DIRECT; MPG; or data of a command in
+                                     * the tag before */
+        if (words > nw - i)
+            goto unknown;
+        int hit = 0;
+        for (uint32_t k = 0; k < words; k++)
+            hit |= (c[i + k] & ~3u) == 0x60u;
+        if (hit && (cmd & 0x6f) == 0x6c) {
+            /* V4-32: a packet from its first vector on */
+            const uint8_t *d = p + i * 4u;
+            uint32_t n = words / 4u, q = 0, last = 0;
+            GifWalk w;
+            int sig = 0;
+            memset(&w, 0, sizeof w);
+            while (q < n) {
+                if (w.active && w.ad && w.flg == 0 &&
+                    ((w.regs >> (4 * w.reg)) & 15) == 0xe) {
+                    uint8_t a = d[q * 16u + 8];
+                    if (a == GS_SIGNAL && !(imr & (1u << 8)))
+                        ee_pred_irq |= GS_CSR_SIGNAL;
+                    if (a == GS_FINISH && !(imr & (1u << 9)))
+                        ee_pred_irq |= GS_CSR_FINISH;
+                    if (a == GS_SIGNAL || a == GS_FINISH || a == GS_LABEL) {
+                        uint64_t val;
+                        memcpy(&val, d + q * 16u, 8);
+                        ee_reg(a, val);
+                    }
+                }
+                q += gif_walk_step(&w, d, ~0u, q, 1, &sig, 0);
+                if (!w.active && w.eop) {
+                    last = q;
+                    break;
+                }
+            }
+            /* not a whole packet, or more behind it */
+            if (!last)
+                goto unknown;
+            for (uint32_t k = last * 4u; k < words; k++)
+                if ((c[i + k] & ~3u) == 0x60u)
+                    goto unknown;
+        }
+        i += words;
+    }
+    return;
+unknown:
+    irq_due_vu = 1;
+    ee_csr_ok = 0;
+}
+
+/* the EE: model data (VcEnt, with the copy only); 1 if queued */
+static int vt_model(const uint8_t *p, uint32_t nbytes)
+{
+    if (!vc_tab || nbytes > VC_MAX || p < rt.ram ||
+        p + nbytes > rt.ram + EE_RAM_SIZE)
+        return 0;
+    VcEnt *e = vc_find(p, nbytes);
+    if (!e)
+        return 0;
+    if (!e->copy) {
+        if (e->seen == VC_NEVER || ++e->seen < VC_LEARN)
+            return 0;
+        uint8_t *q = vc_alloc(nbytes);
+        if (!q)
+            return 0;
+        uint32_t runs = 0;
+        if (vt_copy((uint32_t *)(void *)q, (const uint32_t *)(const void *)p,
+                    nbytes, &runs)) {
+            e->seen = VC_NEVER;     /* (its place in the arena is lost) */
+            return 0;
+        }
+        e->copy = q;
+        e->nseg = runs;
+        rt.vc_learnt++;
+    }
+    rt.vc_hits++;
+    VcRef r;
+    r.copy = e->copy;
+    r.live = (++e->uses & (VC_CHECK - 1u)) ? NULL : p;
+    r.live_n = nbytes;
+    r.stale = &e->stale;
+    q1_put(R_VIFTREF, nbytes, 0, &r, sizeof r);
+    rt_cycles += VT_RUNS(e->nseg) * VU_RUN_CYCLES;
+    return 1;
+}
+
+#ifdef VT_EXACT
+/* (to check the rest of this: the MSCALs counted by a real walk, so that
+ * the game's time is as with vifthread=0) */
+static uint32_t vt_walk(const uint8_t *p, uint32_t nbytes)
+{
+    static uint32_t need;
+    const uint32_t *c = (const uint32_t *)(const void *)p;
+    uint32_t nw = nbytes / 4u, i = 0, n = 0;
+    while (i < nw) {
+        if (need) {
+            uint32_t k = need < nw - i ? need : nw - i;
+            need -= k;
+            i += k;
+            continue;
+        }
+        uint32_t code = c[i++], cmd = (code >> 24) & 0x7f;
+        uint32_t num = (code >> 16) & 0xff, imm = code & 0xffff;
+        if ((cmd & 0x60) == 0x60)
+            need = ((num ? num : 256u) * unp_bits[cmd & 15] + 31u) >> 5;
+        else if (cmd == 0x20)
+            need = 1;
+        else if (cmd == 0x30 || cmd == 0x31)
+            need = 4;
+        else if (cmd == 0x4a)
+            need = (num ? num : 256u) * 2u;
+        else if (cmd == 0x50 || cmd == 0x51)
+            need = (imm ? imm : 65536u) * 4u;
+        else if (cmd == 0x14 || cmd == 0x15 || cmd == 0x17)
+            n++;
+    }
+    return n;
+}
+#endif
+
+static void vt_put(const uint8_t *p, uint32_t nbytes, uint32_t ee)
+{
+#ifdef VT_EXACT
+    rt_cycles += vt_walk(p, nbytes) * VU_RUN_CYCLES;
+#endif
+    /* microcode is known by where it comes from: a record of its own */
+    int lib = ee >= VU_LIB_ADDR && ee < VU_LIB_ADDR + VU_LIB_SIZE;
+    vt_any = 1;
+    if (!lib && nbytes >= VC_MIN && !(nbytes & 15u) && vt_model(p, nbytes))
+        return;
+    while (nbytes) {
+        uint32_t n = nbytes < VT_REC ? nbytes : VT_REC, runs = 0;
+        uint32_t m = (n + 15u) & ~15u, size = 16u + m;
+        uint8_t *q;
+        QHdr *h;
+        if (!lib && vt_end == q1w && (int32_t)(q1.head - vt_at) <= 0 &&
+            !(n & 15u) && vt_end - vt_at + m <= VT_REC &&
+            (vt_at & (q1.size - 1)) + (vt_end - vt_at) + m <= q1.size &&
+            reached(&q1, q1w + m - q1.size)) {
+            /* on to the last record, which the VU thread does not see yet */
+            h = (QHdr *)(void *)(q1.buf + (vt_at & (q1.size - 1)));
+            q = q1.buf + (vt_at & (q1.size - 1)) + (vt_end - vt_at);
+            h->size += m;
+            h->a += n;
+            size = m;
+        } else {
+            uint8_t *b = q1_reserve(size);
+            h = (QHdr *)(void *)b;
+            h->type = R_VIFTAG;
+            h->size = size;
+            h->a = n;
+            h->b = ee;
+            q = b + 16;
+            /* (0: not to be added to) */
+            vt_at = lib || (n & 15u) ? q1w - 1u : q1w;
+        }
+        int hit;
+        if (n & 15u) {
+            uint32_t t[4] = { 0 };
+            uint32_t k = n & ~15u;
+            hit = vt_copy((uint32_t *)(void *)q, (const uint32_t *)(const void *)p, k, &runs);
+            memcpy(t, p + k, n - k);
+            hit |= vt_copy((uint32_t *)(void *)(q + k), t, 16, &runs);
+        } else {
+            hit = vt_copy((uint32_t *)(void *)q, (const uint32_t *)(const void *)p, n, &runs);
+        }
+        if (!lib) {
+            if (hit)
+                vt_signal(p, n);
+            rt_cycles += VT_RUNS(runs) * VU_RUN_CYCLES;
+        }
+        uint32_t end = q1w + size;
+        vt_end = lib || (n & 15u) ? end - 1u : end;
+        q1_publish(end);
+        p += n;
+        nbytes -= n;
+        ee += n;
+    }
+}
+
+/* the EE, at a kick's end: what the VU thread should find raised since the
+ * last one; b 1: it raises them itself (the EE waits) */
+static void vt_kick_end(void)
+{
+    if (!vt_any)
+        return;
+    vt_any = 0;
+    q1_put(R_EXPECT, ee_pred_irq, (uint32_t)(irq_due_sig | irq_due_vu), NULL, 0);
+}
+
+/* the VU thread: the stream's next bytes */
+static void vt_run(const uint8_t *p, uint32_t nbytes, uint32_t ee)
+{
+    Vif *v = &vif[1];
+    const uint32_t *c = (const uint32_t *)(const void *)p;
+    uint32_t nw = nbytes / 4u, i = 0;
+    vu_quiet = 1;
+    while (i < nw) {
+        if (v->need) {
+            uint32_t k = v->need < nw - i ? v->need : nw - i;
+            vif_exec(v, p + i * 4u, k * 4u, ee + i * 4u);
+            i += k;
+            continue;
+        }
+        uint32_t code = c[i], cmd = (code >> 24) & 0x7f;
+        if ((cmd & 0x60) == 0x60) {
+            uint32_t num = (code >> 16) & 0xff;
+            uint32_t wl = (v->cycle >> 8) & 0xff, cl = v->cycle & 0xff;
+            uint32_t words = ((num ? num : 256u) * unp_bits[cmd & 15] + 31u) >> 5;
+            if (v->mode == 0 && (wl ? wl : 1) <= (cl ? cl : 1) && words < nw - i) {
+                vr_unpack(v, code, (const uint8_t *)(c + i + 1), v->tops);
+                i += 1 + words;
+                continue;
+            }
+        } else if (cmd == 0x00 || cmd == 0x07 || cmd == 0x10 || cmd == 0x11 ||
+                   cmd == 0x13) {
+            i++;
+            continue;
+        } else if (cmd == 0x20 && i + 1 < nw) {
+            if (v->mask != c[i + 1]) {
+                v->mask = c[i + 1];
+                v->u_mkey = 0;
+            }
+            i += 2;
+            continue;
+        } else if (cmd == 0x14 || cmd == 0x15) {
+            vu_run(1, (code & 0xffff) * 8u);
+            i++;
+            continue;
+        }
+        vif_exec(v, p + i * 4u, 4, ee + i * 4u);    /* its data: need */
+        i++;
+    }
+    vu_quiet = 0;
+}
+
+static void vt_ref(const QHdr *h)
+{
+    const VcRef *r = (const VcRef *)(const void *)(h + 1);
+    vt_run(r->copy, h->a, 0);
+    if (r->live && memcmp(r->live, r->copy, r->live_n)) {
+        __atomic_store_n(r->stale, 1, __ATOMIC_RELAXED);
+        rt.vc_stale++;
+    }
+}
+
+static void vt_start(uint32_t addr)
+{
+    vu_quiet = 1;
+    vu_run(1, addr);
+    vu_quiet = 0;
+}
+
+static void vt_expect(const QHdr *h)
+{
+    uint32_t got = vu_quiet_fired;
+    vu_quiet_fired = 0;
+    if (!h->b) {
+        if (got == h->a)
+            return;
+        __atomic_fetch_add(&rt.vu_sig_late, 1u, __ATOMIC_SEQ_CST);
+    }
+    got &= ~h->a;
+    if (got)
+        __atomic_fetch_or(&pend_irq, got, __ATOMIC_SEQ_CST);
+}
+
 void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 {
     EE_PROF_TAG_BEGIN(unit == 1 ? EE_TAG_VIF1 : ee_prof_tag);
+    if (unit == 1 && vif_own) {
+        vt_put(p, nbytes, ee);
+        irq_check_due = 1;
+        EE_PROF_TAG_END();
+        return;
+    }
     if (!vif[unit].rec) {
         vif_exec(&vif[unit], p, nbytes, ee);
     } else if (nbytes < VC_MIN || !vc_try(&vif[unit], p, nbytes)) {
@@ -3320,7 +3732,14 @@ void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 void rt_vu1_start(uint32_t addr)
 {
     rt_cycles += VU_RUN_CYCLES;
-    vu_run(1, addr);
+    if (vif_own) {
+        q1_put(R_VU1AT, addr, 0, NULL, 0);
+        vt_any = 1;
+        irq_due_vu = 1;
+        ee_csr_ok = 0;
+    } else {
+        vu_run(1, addr);
+    }
     if (threaded)
         irq_check();
 }
@@ -3388,7 +3807,10 @@ static int gs_thread_start(void)
     memset(sh_priv, 0, sizeof sh_priv);
     for (uint32_t off = 0; off <= GS_SIGLBLID; off += 0x10)
         sh_priv[off >> 4] = gs_read_priv(off);
-    vif[1].rec = 1;
+    vif_own = !rt.frameskip && !rt.no_vif_thread;
+    vif[1].rec = !vif_own;
+    vt_at = vt_end = 1;         /* (no record open) */
+    vt_any = 0;
     threaded = 1;
     /* the GS stage's thread first: it only waits for q2 until the VU
      * thread runs */
@@ -3415,6 +3837,7 @@ static int gs_thread_start(void)
         }
         threaded = 0;
         vif[1].rec = 0;
+        vif_own = 0;
         return 0;
     }
     return 1;
@@ -3470,6 +3893,7 @@ void rt_gsvu_close(void)
         gs_own = 0;
         threaded = 0;
         vif[1].rec = 0;
+        vif_own = 0;
         rt_log("GS side: the EE waited for it %u times; interrupts not as "
                "foreseen %u\n", rt.gs_syncs, rt.vu_sig_late);
     }
