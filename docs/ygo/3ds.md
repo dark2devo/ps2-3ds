@@ -514,6 +514,16 @@ once-a-minute line gives `file N KB (N KB reserved)`. Run 10's one long
 stall (a 1.8 KB log write of 9978 ms while a disc read took 9597 ms) was
 the card itself stalling, not the log's file growing.
 
+**Leaving core 1 (run 26).** A rerun of run 26 ended in an exception after
+`exit (0)`: a kernel panic (BKPT fffe in SVC mode, core 1, the `mcu` module
+the process at the time), not in our code. What the exit did wrong: it put
+Luma3DS's thread redirection back with the 80 % time limit still set, and
+with the redirection on Luma's pm ignores every change of the limit, its own
+reset before the next application too. Now the limit is set to 0 first, and
+the redirection put back only if it reads back 0 (else it stays off until a
+reboot). The log says which (`core 1: at exit ...`). That this was the cause
+is likely, not shown: runs 24 to 26 left the same way without a panic.
+
 **Stall watchdog.** A thread above the main thread on core 0 wakes every
 250 ms. When there has been no vsync for 1.5 s (outside `aptMainLoop`) it
 has ps2rt count every recompiled function entry for one 250 ms period

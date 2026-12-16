@@ -119,6 +119,13 @@ $(OUT)/$(VUDIR)/%.o: $(VUGEN)/%.c $(ROOT)/ps2recomp/vu/vu_state.h \
 # the native VU modules: float ops exactly as written (no contraction)
 $(OUT)/ps2recomp/vu/vu_native.o $(OUT)/ps2recomp/vu/vu_hle.o: CFLAGS += -ffp-contract=off -fno-math-errno
 
+# the log's build time and commit: made afresh at every make, whatever
+# else changed (run 26's log gave the time of an earlier build)
+$(OUT)/platform/3ds-ygo/game3ds.o: FORCE
+$(OUT)/platform/3ds-ygo/game3ds.o: CFLAGS += \
+    -DYGO_REV='"$(shell git -C $(ROOT) describe --always --dirty --exclude=* 2>/dev/null)"'
+FORCE:
+
 $(OUT)/%.o: $(ROOT)/%.c $(RT_HDR)
 	@mkdir -p $(dir $@)
 	@echo $(notdir $<)
@@ -145,4 +152,4 @@ $(OUT)/platform/3ds-ygo/gs_pica.shbin.o: $(ROOT)/platform/3ds-ygo/gs_pica.v.pica
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all gen-objs clean
+.PHONY: all gen-objs clean FORCE

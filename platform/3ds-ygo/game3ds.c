@@ -123,6 +123,10 @@ static void *s_gs_arg;
 
 static void set_fpscr(void);
 
+#ifndef YGO_REV
+#define YGO_REV "unknown revision"     /* the Makefile's: the git commit */
+#endif
+
 /* for stall reports: which event each thread waits for (0 main, 1 VU
  * thread, 2 GS thread, 3 sound thread), and how many waits it has done */
 static __thread int t_slot;
@@ -144,13 +148,38 @@ static int s_core1_want, s_core1_set;
  * the CPU time limit (it reads back 0): the VU, GS and sound threads then
  * all share core 2 (run 23). Luma lets an application opt out: kernel
  * state 0x10080, read back as system info 0x10000/0x181. It is global
- * until a reboot, so the state found is put back at exit.
+ * until a reboot. At exit (core1_exit) the time limit goes back to 0 first:
+ * with the redirection on, Luma's pm ignores every change of the limit, its
+ * own reset before the next application included (setAppCpuTimeLimit in
+ * sysmodules/pm), and core 1 would stay time-shared with no application
+ * (run 26: a kernel panic on core 1 as the game closed). Where the limit
+ * does not read back 0 the switch stays as the game set it: pm then resets
+ * the limit itself, and Luma's option is back after a reboot.
  * "core1redirect=1" leaves Luma's option alone */
 static int s_keep_redirect;
 
-static void core1_redirect_restore(void)
+static int s_unredirected;              /* the switch is ours to put back */
+
+/* the run's end (no thread of ours is on core 1 any more: the GS thread is
+ * joined), and at exit for a fatal error; once */
+static void core1_exit(void)
 {
-    svcKernelSetState(0x10080, 0, 0, 0);
+    static int done;
+    if (!s_core1_set || done)
+        return;
+    done = 1;
+    u32 left = ~0u;
+    Result r = APT_SetAppCpuTimeLimit(0);
+    Result g = APT_GetAppCpuTimeLimit(&left);
+    svcSleepThread(20000000);           /* a period or more of the time share */
+    int back = s_unredirected && R_SUCCEEDED(g) && left == 0;
+    if (back)
+        svcKernelSetState(0x10080, 0, 0, 0);
+    printf("core 1: at exit the time limit set to 0 (0x%08lx), now %ld %%; "
+           "Luma3DS thread redirection %s\n", (unsigned long)r, (long)left,
+           back ? "put back" : s_unredirected ? "left off until a reboot"
+                                              : "untouched");
+    fflush(stdout);
 }
 
 static void core1_unredirect(void)
@@ -169,7 +198,7 @@ static void core1_unredirect(void)
     }
     Result r = svcKernelSetState(0x10080, 1, 0, 0);
     if (R_SUCCEEDED(r))
-        atexit(core1_redirect_restore);
+        s_unredirected = 1;
     s64 now = 0;
     svcGetSystemInfo(&now, 0x10000, 0x181);
     printf("core 1: Luma3DS thread redirection to core 2 %s (0x%08lx)\n",
@@ -190,6 +219,8 @@ static void core1_limit(void)
         want = 80;
         r = APT_SetAppCpuTimeLimit(want);
     }
+    if (R_SUCCEEDED(r) || s_unredirected)
+        atexit(core1_exit);
     u32 got = 0;
     if (R_FAILED(APT_GetAppCpuTimeLimit(&got)))
         got = R_SUCCEEDED(r) ? want : 0;
@@ -1576,7 +1607,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
          * in gs_pica_init): until then vramSpaceFree() says 0 */
         vramFree(vramAlloc(16));
         printf("hw: %s, app memory free %lu KB, linear free %lu KB, "
-               "VRAM free %lu KB, build %s %s\n",
+               "VRAM free %lu KB, build %s %s, " YGO_REV "\n",
                n3ds ? "New 3DS" : "Old 3DS",
                (unsigned long)(osGetMemRegionFree(MEMREGION_APPLICATION) >> 10),
                (unsigned long)(linearSpaceFree() >> 10),
@@ -1696,6 +1727,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         gs_pica_exit();
     }
     ygo_game_report_memory("after the run");
+    core1_exit();
     printf("ps2rt stopped: exit code %d\n", rc);
     fflush(stdout);
     return rt.quit && rc == 0 ? 0 : rc;
