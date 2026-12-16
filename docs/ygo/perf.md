@@ -2255,3 +2255,13 @@ cache, 1 338 learnt). Azahar: zoom 23.6 -> 24.9 vsync/s,
 dialogue 53.6 -> 56.6, arena 56.6 -> 59.0, battle 48.9 -> 50.1; VIF1 27 ->
 19 % of the main thread at the end of the run. The console should gain more:
 the EE no longer pulls ~880 KB a vsync from memory there.
+
+**VIF1's small tags; q1 published in batches.** The other ~1 650 tags a
+vsync go through a small parser (vif1_small) for the commands nearly all of
+them have; the general one, full of spills, takes over at anything else.
+Records are published 16 KB at a time, at the end of each kick, at vsyncs
+and before waits, not one by one. Same frames (3 273). Azahar, `prof=0`
+(prof=1's clock reads cost the GS thread ~11 % there, under 2 % on the
+console, so the bench takes PROF=0 now): zoom 25.7 -> 26.4, battle 53.8 ->
+55.4, arena 58.4 -> 61.4, dialogue 56.5 -> 57.6, Area 1 58.0 -> 58.5. In the
+zoom the main thread alone is the limit: VU and GS thread ~35 % idle.

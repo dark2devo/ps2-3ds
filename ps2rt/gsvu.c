@@ -239,6 +239,7 @@ void vu_xgkick(VUState *vu, uint16_t addr)
 #define GIF_CHUNK (512u << 10)
 static uint32_t gif_chunk = GIF_CHUNK;  /* (less with small queues) */
 static uint32_t raw_words = Q1_SIZE / 16;   /* a raw run is cut after this */
+#define Q1_BATCH (16u << 10)        /* as Q2_BATCH, for q1 */
 #define Q2_BATCH (8u << 10)         /* q2 data published at least this often */
 
 enum { R_PAD, R_UNP, R_MPGMAP, R_MPGCOPY, R_GIF, R_PRIV, R_VSYNC, R_VU1,
@@ -262,6 +263,8 @@ typedef struct Queue {
 typedef void (*gs_call_fn)(void *data);
 
 static Queue q1, q2;
+static uint32_t q1w;                /* q1's head as the EE fills it (q1.head:
+                                     * what it has published) */
 static uint32_t q2_head;            /* q2's head as the VU thread fills it
                                      * (q2.head: what it has published) */
 static void *ev_work, *ev_done, *ev_space;
@@ -364,6 +367,8 @@ static void vs_priv(uint32_t off, uint64_t v)
 static void vifref_apply(const QHdr *h);
 static void vu_go(int unit, uint32_t addr, uint32_t top, uint32_t itop);
 static void unp_apply(const QHdr *h);
+
+static void q1_flush(void);
 
 static int reached(const Queue *q, uint32_t target)
 {
@@ -510,6 +515,7 @@ static void ee_wait(uint32_t target, int full)
 {
     if (!full && reached(&q1, target))
         return;
+    q1_flush();
     if (gs_own) {
         ee_wait_own(target, full);
         return;
@@ -546,9 +552,11 @@ static void ee_wait(uint32_t target, int full)
 
 /* ---- q1 (EE thread -> VU thread) ---- */
 
-static void q1_publish(uint32_t head)
+static void q1_flush(void)
 {
-    __atomic_store_n(&q1.head, head, __ATOMIC_SEQ_CST);
+    if (q1.head == q1w)
+        return;
+    __atomic_store_n(&q1.head, q1w, __ATOMIC_SEQ_CST);
     /* one signal a sleep: the VU thread takes a while to wake, and each
      * record published meanwhile would signal again (a kernel call) */
     if (__atomic_load_n(&vu_sleeping, __ATOMIC_SEQ_CST) &&
@@ -557,6 +565,17 @@ static void q1_publish(uint32_t head)
         rt.gs_thread->event_signal(ev_work);
         EE_PROF_TAG_END();
     }
+}
+
+/* the EE's records up to head are written: the VU thread sees them Q1_BATCH
+ * bytes at a time, at the end of each DMA kick, at a vsync and before the
+ * EE waits (a record costs two barriers when published alone, and there
+ * are ~3 000 a vsync) */
+static void q1_publish(uint32_t head)
+{
+    q1w = head;
+    if (head - q1.head >= Q1_BATCH)
+        q1_flush();
 }
 
 /* a full queue: the producer waits until a quarter of it is free (at
@@ -576,17 +595,17 @@ static uint32_t room_target(const Queue *q, uint32_t need, uint32_t head)
  * published with q1_publish(q1.head + its size)) */
 static uint8_t *q1_reserve(uint32_t size)
 {
-    uint32_t off = q1.head & (q1.size - 1);
+    uint32_t off = q1w & (q1.size - 1);
     if (off + size > q1.size) {
         uint32_t pad = q1.size - off;
         QHdr *h = (QHdr *)(void *)(q1.buf + off);
-        ee_wait(q1.head + pad - q1.size, 0);
+        ee_wait(q1w + pad - q1.size, 0);
         h->type = R_PAD;
         h->size = pad;
-        q1_publish(q1.head + pad);
+        q1_publish(q1w + pad);
     }
-    ee_wait(room_target(&q1, q1.head + size - q1.size, q1.head), 0);
-    return q1.buf + (q1.head & (q1.size - 1));
+    ee_wait(room_target(&q1, q1w + size - q1.size, q1w), 0);
+    return q1.buf + (q1w & (q1.size - 1));
 }
 
 static void q1_put(uint32_t type, uint32_t a, uint32_t b, const void *d,
@@ -601,7 +620,7 @@ static void q1_put(uint32_t type, uint32_t a, uint32_t b, const void *d,
     h->b = b;
     if (n)
         qcpy(p + 16, d, n);
-    q1_publish(q1.head + size);
+    q1_publish(q1w + size);
 }
 
 /* ---- q2 (VU thread -> GS stage) ---- */
@@ -1330,7 +1349,7 @@ static void side_sync(int full, int site)
 {
     uint64_t w0 = rt.prof_wait;
     rt.gs_syncs++;
-    ee_wait(q1.head, full);
+    ee_wait(q1w, full);
     /* the VU thread has run everything queued: its shadow is current */
     ee_csr = vs_csr;
     ee_siglblid = vs_siglblid;
@@ -1390,7 +1409,8 @@ void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len)
     memcpy(p + 16, &fn, sizeof fn);
     if (len)
         memcpy(p + 32, data, len);
-    q1_publish(q1.head + size);
+    q1_publish(q1w + size);
+    q1_flush();
 }
 
 /* queued since the last irq_check: GIF data that writes SIGNAL or FINISH
@@ -1408,6 +1428,7 @@ static int irq_due_sig, irq_due_vu;
  * for: serial mode would have raised nothing. */
 static void irq_check(void)
 {
+    q1_flush();
     int sig = irq_due_sig, vu = irq_due_vu;
     uint32_t pred = ee_pred_irq;
     irq_due_sig = irq_due_vu = 0;
@@ -1435,6 +1456,7 @@ static int irq_check_due;
  * in the campaign, which leaves SIGNAL unmasked). */
 void rt_gsvu_irq_check(void)
 {
+    q1_flush();
     if (!irq_check_due)
         return;
     irq_check_due = 0;
@@ -1553,6 +1575,7 @@ void rt_gs_vsync(void)
         return;
     }
     q1_put(R_VSYNC, 0, 0, NULL, 0);
+    q1_flush();
     ee_csr ^= GS_CSR_FIELD;             /* as the VU thread's R_VSYNC */
     ee_csr |= GS_CSR_VSINT;
     if (!(sh_priv[GS_IMR >> 4] & (1u << 11))) {
@@ -1849,7 +1872,7 @@ static void ur_close(void)
         h->size = size;
         h->a = ur_n;
         h->b = 0;
-        q1_publish(q1.head + size);
+        q1_publish(q1w + size);
     }
     ur_base = NULL;
 }
@@ -2440,7 +2463,7 @@ static uint32_t unp_quick(Vif *v, uint32_t code, const uint8_t *s,
     r->skip = cl - wl;
     unpq_fns[fmt][(imm >> 14) & 1][msk](v, (uint32_t *)(void *)(p + 32), s,
                                         n, wl);
-    q1_publish(q1.head + size);
+    q1_publish(q1w + size);
     /* the EE's copy (ee_kick_irq): V4-32 kept, anything else forgotten */
     if (fmt == 9 && !msk) {
         const uint32_t *d = (const uint32_t *)(const void *)(p + 32);
@@ -2656,7 +2679,7 @@ static void vifraw_put(const VrState *st, const uint8_t *p, uint32_t nbytes)
     h->b = 0;
     memcpy(q + 16, st, sizeof *st);
     qcpy(q + 16 + sizeof *st, p, nbytes);
-    q1_publish(q1.head + size);
+    q1_publish(q1w + size);
     EE_PROF_TAG_END();
 }
 
@@ -3118,7 +3141,7 @@ static int vc_try(Vif *v, const uint8_t *p, uint32_t nbytes)
             uint32_t n = (nbytes + 31u) & ~31u;
             if (vc_used + n > VC_ARENA) {
                 /* full: all learnt again, once nothing queued points there */
-                ee_wait(q1.head, 0);
+                ee_wait(q1w, 0);
                 memset(vc_tab, 0, VC_SLOTS * sizeof *vc_tab);
                 vc_used = 0;
                 rt.vc_flushes++;
@@ -3156,7 +3179,7 @@ static int vc_try(Vif *v, const uint8_t *p, uint32_t nbytes)
             r->live = live ? live + e->seg[i].off : NULL;
             r->live_n = e->seg[i].len;
             r->stale = &e->stale;
-            q1_publish(q1.head + size);
+            q1_publish(q1w + size);
         }
         if (e->seg[i].has_mask && v->mask != e->seg[i].mask) {
             v->mask = e->seg[i].mask;
@@ -3182,6 +3205,85 @@ static void vifraw_rec(const QHdr *h)
     vifraw_apply(st, (const uint32_t *)(const void *)(st + 1), h->a / 4);
 }
 
+/* vif_exec for threaded VIF1 and the commands that make up nearly all of a
+ * 3D scene's small tags (NOP, FLUSH*, MARK, STMASK, MSCAL, the UNPACKs of
+ * a raw run), whole ones: from word i on; the word it stops at, for
+ * vif_exec. Same records, less what a run has before its first and after
+ * its last command with an effect */
+static uint32_t vif1_small(Vif *v, const uint8_t *p, uint32_t nw)
+{
+    const uint32_t *c = (const uint32_t *)(const void *)p;
+    uint32_t i = 0, mask = v->mask, last = v->code;
+    uint32_t s0 = ~0u, s1 = 0;      /* the run so far, words [s0, s1) */
+    VrState st;
+    const uint32_t cycle = v->cycle;
+    while (i < nw) {
+        uint32_t code = c[i], cmd = (code >> 24) & 0x7f, used;
+        if ((cmd & 0x60) == 0x60) {
+            EE_PROF_TAG_BEGIN(EE_TAG_SCAN);
+            used = unp_scan(v, code, (const uint8_t *)(c + i + 1), nw - i - 1);
+            EE_PROF_TAG_END();
+            if (used == ~0u)
+                break;
+            if (s0 == ~0u) {
+                s0 = i;
+                st.mask = mask;
+            }
+            i += 1 + used;
+            s1 = i;
+        } else if (cmd == 0x20) {
+            if (i + 1 >= nw)
+                break;
+            if (s0 == ~0u) {
+                s0 = i;
+                st.mask = mask;
+            }
+            mask = c[i + 1];
+            i += 2;
+            s1 = i;
+        } else if (cmd == 0x14 || cmd == 0x15) {
+            if (s0 != ~0u) {
+                st.cycle = cycle;
+                st.tops = v->tops;
+                st.pad = 0;
+                memcpy(st.row, v->row, 16);
+                memcpy(st.col, v->col, 16);
+                vifraw_put(&st, p + s0 * 4, (s1 - s0) * 4);
+                s0 = ~0u;
+            }
+            EE_PROF_TAG_BEGIN(EE_TAG_MSCAL);
+            vu_run(1, (code & 0xffff) * 8u);
+            rt_cycles += VU_RUN_CYCLES;
+            EE_PROF_TAG_END();
+            i++;
+        } else if (cmd == 0x00 || cmd == 0x10 || cmd == 0x11 || cmd == 0x13) {
+            i++;
+        } else if (cmd == 0x07) {
+            v->mark = code & 0xffff;
+            rt.vif_mark[1] = v->mark;
+            i++;
+        } else {
+            break;
+        }
+        last = code;
+    }
+    if (s0 != ~0u) {
+        st.cycle = cycle;
+        st.tops = v->tops;
+        st.pad = 0;
+        memcpy(st.row, v->row, 16);
+        memcpy(st.col, v->col, 16);
+        vifraw_put(&st, p + s0 * 4, (s1 - s0) * 4);
+    }
+    if (mask != v->mask) {
+        v->mask = mask;
+        v->u_mkey = 0;
+    }
+    v->code = last;
+    v->got = 0;
+    return i;
+}
+
 /* the VU thread: a raw run from the cache, compared with the game's memory
  * now and then */
 static void vifref_apply(const QHdr *h)
@@ -3198,8 +3300,15 @@ static void vifref_apply(const QHdr *h)
 void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee)
 {
     EE_PROF_TAG_BEGIN(unit == 1 ? EE_TAG_VIF1 : ee_prof_tag);
-    if (nbytes < VC_MIN || !vif[unit].rec || !vc_try(&vif[unit], p, nbytes))
+    if (!vif[unit].rec) {
         vif_exec(&vif[unit], p, nbytes, ee);
+    } else if (nbytes < VC_MIN || !vc_try(&vif[unit], p, nbytes)) {
+        uint32_t k = 0;
+        if (!vif[unit].need && nbytes <= raw_words * 4u)
+            k = vif1_small(&vif[unit], p, nbytes / 4u) * 4u;
+        if (k < nbytes)
+            vif_exec(&vif[unit], p + k, nbytes - k, ee + k);
+    }
     if (unit == 1 && threaded) {
         ur_close();         /* an UNPACK that goes on in the next chunk */
         irq_check_due = 1;
@@ -3249,6 +3358,7 @@ static int gs_thread_start(void)
     if (s1 != Q1_SIZE || s2 != Q2_SIZE)
         printf("GS side: queues of %u and %u KB\n", (unsigned)(s1 >> 10), (unsigned)(s2 >> 10));
     vc_init();
+    q1w = 0;
     q2_head = 0;
     memset(&p1s, 0, sizeof p1s);
     memset(&p2s, 0, sizeof p2s);
@@ -3353,7 +3463,7 @@ void rt_gsvu_close(void)
 {
     if (threaded) {
         q1_put(R_QUIT, 0, 0, NULL, 0);
-        ee_wait(q1.head, 1);
+        ee_wait(q1w, 1);
         rt.gs_thread->join();
         if (gs_own)
             rt.gs_thread->join_gs();

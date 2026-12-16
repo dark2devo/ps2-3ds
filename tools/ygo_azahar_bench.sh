@@ -76,7 +76,7 @@ done
 mv "$SD/ygocmc_save" "$ASIDE/ygocmc_save"
 cp -r "$ASIDE/ygocmc_save" "$SD/ygocmc_save"
 
-{ echo threads=2; echo prof=1; echo "vsyncs=$vsyncs"; for l in "$@"; do echo "$l"; done; } \
+{ echo threads=2; echo "prof=${PROF:-1}"; echo "vsyncs=$vsyncs"; for l in "$@"; do echo "$l"; done; } \
     > "$SD/ygocmc_config.txt"
 cp platform/pc-ygo/scripts/freebattle_psv.txt "$SD/ygocmc_input.txt"
 # the duel: CROSS through the dialogue and the order cards (to ~9400), then
