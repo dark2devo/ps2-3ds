@@ -2153,3 +2153,13 @@ vsync 9800 with --threads 2: 3 273 frames identical (the C loops). Azahar:
 battle 46.2 -> 48.1 vsync/s, Select Area 36.7 -> 45.1, Area 1 49.2 -> 50.0,
 arena 56.9 -> 57.2; the VU thread in the battle 0 % -> 19-37 % idle. The GS
 thread is the limit there now (under prof=1, whose clock reads it pays).
+
+**The clipper of the HLE batches (hle_clip_tri).** Sampled the same way, the
+GS thread in the battle: XGKICKs 30 % (62 000 of 119 000 only set
+registers), the outcodes 11 %, cut triangles 8 % (~17 000 a second, ~1 250
+ticks each), between records 14 % (mostly prof=1's clock). The polygon is a
+list of pointers now, no vertex is copied from plane to plane, and a
+vertex's inputs are converted only when an edge at it is cut. The same
+bits as before: 1 461 709 random triangles on the PC, 0 differ. Azahar,
+battle 48.1 -> 49.4 vsync/s, Area 1 50.0 -> 51.2; one run each, and runs
+spread by about 1. The main and the GS thread are both nearly full there.

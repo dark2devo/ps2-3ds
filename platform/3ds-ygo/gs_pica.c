@@ -1027,78 +1027,93 @@ static unsigned hle_codes(const VuHleBatch *b, const float u[HLE_NU][4])
     return any;
 }
 
-/* a polygon vertex: clip x, y, w, then the inputs as floats */
-typedef struct HCV { float x, y, w, f[13]; int ix; } HCV;
+/* a polygon vertex: clip x, y, w; its place in the arena, or -1 (new);
+ * the inputs as floats, for one of the batch's (src) only made when an
+ * edge at it is cut */
+typedef struct HCV {
+    float x, y, w;
+    int ix;
+    const VuHleVtx *src;
+    float f[13];
+} HCV;
 
 static void hcv_from(HCV *o, const VuHleVtx *v, int ix)
 {
     float q[3];
     hle_pos(v, s_hcu, 1.0f / s_hle_band, q);
     o->x = q[0]; o->y = q[1]; o->w = q[2];
-    for (int k = 0; k < 3; k++) {
-        o->f[k] = fbits(v->p[k]);
-        o->f[3 + k] = fbits(v->n[k]);
-        o->f[10 + k] = fbits(v->st[k]);
-    }
-    for (int k = 0; k < 4; k++)
-        o->f[6 + k] = (float)v->c[k];
     o->ix = ix;
+    o->src = v;
 }
 
-static float hcv_d(const HCV *p, int k)
+static void hcv_load(HCV *o)
 {
-    switch (k) {
-    case 0: return p->w - p->x;
-    case 1: return p->w + p->x;
-    case 2: return p->w - p->y;
-    default: return p->w + p->y;
-    }
+    const VuHleVtx *v = o->src;
+    memcpy(&o->f[0], v->p, 12);
+    memcpy(&o->f[3], v->n, 12);
+    for (int k = 0; k < 4; k++)
+        o->f[6 + k] = (float)v->c[k];
+    memcpy(&o->f[10], v->st, 12);
+    o->src = NULL;
 }
 
 static void hcv_store(VuHleVtx *o, const HCV *p)
 {
-    for (int k = 0; k < 3; k++) {
-        memcpy(&o->p[k], &p->f[k], 4);
-        memcpy(&o->n[k], &p->f[3 + k], 4);
-        memcpy(&o->st[k], &p->f[10 + k], 4);
-    }
-    for (int k = 0; k < 4; k++) {
-        float c = p->f[6 + k] + 0.5f;
-        o->c[k] = (u8)(c < 0.0f ? 0.0f : c > 255.0f ? 255.0f : c);
-    }
+    memcpy(o->p, &p->f[0], 12);
+    memcpy(o->n, &p->f[3], 12);
+    memcpy(o->st, &p->f[10], 12);
+    /* between two colours 0..255 */
+    for (int k = 0; k < 4; k++)
+        o->c[k] = (u8)(int)(p->f[6 + k] + 0.5f);
 }
 
 /* triangle (a, b, c) of the batch (its vertex indices; the arena's from
- * base), crossing the target's edge, into ix, clipped; new vertices at s_harena[*nv]; the indices
- * written */
+ * base), crossing the target's edge, into ix, clipped; new vertices at
+ * s_harena[*nv]; the indices written. The polygon is a list of pointers:
+ * a plane makes at most two new vertices and moves none. */
 static int hle_clip_tri(const VuHleVtx *v, int a, int b, int c, int base, int *nv, u16 *ix)
 {
-    unsigned ca = s_hcode[a], cb = s_hcode[b], cc = s_hcode[c];
-    HCV pa[8], pb[8], *in = pa, *out = pb, *sw;
-    unsigned all = ca | cb | cc;
-    int n = 3;
-    hcv_from(&pa[0], &v[a], base + a);
-    hcv_from(&pa[1], &v[b], base + b);
-    hcv_from(&pa[2], &v[c], base + c);
+    HCV pool[3 + 8], *la[8], *lb[8], **in = la, **out = lb, **sw;
+    unsigned all = s_hcode[a] | s_hcode[b] | s_hcode[c];
+    int n = 3, np = 3;
+    hcv_from(&pool[0], &v[a], base + a);
+    hcv_from(&pool[1], &v[b], base + b);
+    hcv_from(&pool[2], &v[c], base + c);
+    la[0] = &pool[0]; la[1] = &pool[1]; la[2] = &pool[2];
     for (int k = 0; k < 4 && n >= 3; k++) {
         if (!(all >> k & 1))
             continue;
+        float d[9];
         int m = 0;
+        switch (k) {
+        case 0: for (int j = 0; j < n; j++) d[j] = in[j]->w - in[j]->x; break;
+        case 1: for (int j = 0; j < n; j++) d[j] = in[j]->w + in[j]->x; break;
+        case 2: for (int j = 0; j < n; j++) d[j] = in[j]->w - in[j]->y; break;
+        default: for (int j = 0; j < n; j++) d[j] = in[j]->w + in[j]->y; break;
+        }
+        d[n] = d[0];
+        int ip = d[0] >= 0.0f;
         for (int j = 0; j < n; j++) {
-            const HCV *p = &in[j], *q = &in[(j + 1) % n];
-            float dp = hcv_d(p, k), dq = hcv_d(q, k);
-            if (dp >= 0.0f)
-                out[m++] = *p;
-            if ((dp >= 0.0f) != (dq >= 0.0f)) {
-                float t = dp / (dp - dq);
-                HCV *o = &out[m++];
+            int iq = j + 1 < n ? d[j + 1] >= 0.0f : d[0] >= 0.0f;
+            if (ip)
+                out[m++] = in[j];
+            if (ip != iq) {
+                HCV *p = in[j], *q = in[j + 1 < n ? j + 1 : 0], *o = &pool[np++];
+                float t = d[j] / (d[j] - d[j + 1]);
+                if (p->src)
+                    hcv_load(p);
+                if (q->src)
+                    hcv_load(q);
                 o->x = p->x + t * (q->x - p->x);
                 o->y = p->y + t * (q->y - p->y);
                 o->w = p->w + t * (q->w - p->w);
                 for (int f = 0; f < 13; f++)
                     o->f[f] = p->f[f] + t * (q->f[f] - p->f[f]);
                 o->ix = -1;
+                o->src = NULL;
+                out[m++] = o;
             }
+            ip = iq;
         }
         sw = in; in = out; out = sw;
         n = m;
@@ -1108,15 +1123,15 @@ static int hle_clip_tri(const VuHleVtx *v, int a, int b, int c, int base, int *n
         return 0;
     }
     for (int k = 0; k < n; k++)
-        if (in[k].ix < 0) {
-            hcv_store(&s_harena[*nv], &in[k]);
-            in[k].ix = (*nv)++;
+        if (in[k]->ix < 0) {
+            hcv_store(&s_harena[*nv], in[k]);
+            in[k]->ix = (*nv)++;
         }
     int no = 0;
     for (int k = 1; k + 1 < n; k++) {
-        ix[no++] = (u16)in[0].ix;
-        ix[no++] = (u16)in[k].ix;
-        ix[no++] = (u16)in[k + 1].ix;
+        ix[no++] = (u16)in[0]->ix;
+        ix[no++] = (u16)in[k]->ix;
+        ix[no++] = (u16)in[k + 1]->ix;
     }
     s_hle_tclip++;
     return no;
