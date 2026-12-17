@@ -19,7 +19,9 @@ console, [AZ] in Azahar only. Details: `docs/ygo/perf.md`, `3ds.md`, `gs.md`,
   predict speed.
 - **Luma can move core 1 threads to core 2** ("Redirect app. syscore
   threads"). Check `svcGetProcessorID()`, not the core you asked for.
-- Core 1 needs `APT_SetAppCpuTimeLimit` (89 % at most, may be refused).
+- Core 1 needs a CPU time limit, 89 % at most. APT refuses more than 80 [HW]:
+  set `MaxCpu: 0xD9` in the rsf (bit 7: the working scheduling mode) and ask
+  `pm:app` (the result on the console is still to be seen).
 - **SD card**: can stall ~10 s; growing a file took 12 s. Write logs from a
   thread of their own into a file reserved at boot. Disc reads wait behind
   log writes.

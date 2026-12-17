@@ -2489,3 +2489,26 @@ threads ~20 and ~10 % idle), and the console is bound by its caches, which
 Azahar does not show. In the battle's first part the VU thread is the limit.
 Half of the main thread is spread over ~375 recompiled functions, none above
 2.2 %.
+
+### Run 29 (hardware): the GS thread is the limit; core 1's 80 %
+
+Against run 28A, at the same batches a vsync, vsync/s (medians): 180-200
+38.9 -> 41.8, 200-250 34.9 -> 35.5, 300-400 30.0 -> 32.6; battle seconds
+under 22: 33 of 960 -> 8 of 1311. In battle the GS thread is never idle (28
+ms a vsync: "other" 7.5, draw 7.1, gif 3.5, tex 3.4, vertex 2.6, upload 1.1),
+the main thread waits 11-22 %, the VU thread is 16-24 % idle, the GPU ~70 %.
+So what the main thread gained in Azahar does not show.
+
+The console refused 89 % of core 1 in every run, and Azahar does not. Two
+causes:
+
+* app.rsf had `MaxCpu: 80`. pm reads that byte at launch: the low 7 bits are
+  the maximum, and bit 7 the scheduling mode. Without bit 7 core 1 is shared
+  in the mode 3dbrew's KResourceLimit calls borked (12.5 ms slices) instead of
+  the usual one (2 ms periods). Now 0xD9 = 0x80 | 89.
+* APT refuses by itself: 89 and 0 both give 0xe0e01bf4, while pm's refusal is
+  0xd8e05bf4. After an APT refusal the game now asks pm directly (`pm:app`,
+  PMAPP_SetAppResourceLimit), then 80 if that fails too.
+
+Not yet run on the console. Sources: Luma3DS sysmodules/pm/source/reslimit.c;
+3dbrew NCCH/Extended Header, KResourceLimit, PMApp:SetAppResourceLimit.

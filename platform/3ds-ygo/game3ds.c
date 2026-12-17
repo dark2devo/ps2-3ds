@@ -264,6 +264,19 @@ static void core1_limit(void)
     core1_unredirect();
     u32 want = (u32)s_core1_want;
     Result r = APT_SetAppCpuTimeLimit(want);
+    if (R_FAILED(r) && want > 80) {
+        /* APT refuses more than 80 by itself (0xe0e01bf4; pm's own refusal
+         * is 0xd8e05bf4); pm takes up to the exheader's MaxCpu (app.rsf) */
+        Result a = r;
+        r = pmAppInit();
+        if (R_SUCCEEDED(r)) {
+            r = PMAPP_SetAppResourceLimit(want);
+            pmAppExit();
+        }
+        printf("core 1: %lu %%: APT refused (0x%08lx), pm:app %s (0x%08lx)\n",
+               (unsigned long)want, (unsigned long)a,
+               R_SUCCEEDED(r) ? "accepted" : "refused", (unsigned long)r);
+    }
     if (R_FAILED(r) && want != 80) {
         printf("core 1: APT_SetAppCpuTimeLimit(%lu) refused (0x%08lx), asking for 80\n",
                (unsigned long)want, (unsigned long)r);
@@ -275,7 +288,7 @@ static void core1_limit(void)
     u32 got = 0;
     if (R_FAILED(APT_GetAppCpuTimeLimit(&got)))
         got = R_SUCCEEDED(r) ? want : 0;
-    printf("core 1: APT_SetAppCpuTimeLimit(%lu) %s (0x%08lx), limit now %lu %%\n",
+    printf("core 1: limit %lu %% %s (0x%08lx), now %lu %%\n",
            (unsigned long)want, R_SUCCEEDED(r) ? "accepted" : "refused", (unsigned long)r,
            (unsigned long)got);
 }
