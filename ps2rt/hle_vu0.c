@@ -419,6 +419,9 @@ void hle_001d9a20(EECtx *ctx)
     }
     unit_1d9a20(ctx);
 }
+/* (words: the compiler copies them with LDM and STM, without a call) */
+typedef struct { uint32_t w[16]; } Mat;
+
 static void unit_1d9a20(EECtx *ctx)
 {
     uint32_t a = ctx->r[4].w[0];
@@ -426,11 +429,22 @@ static void unit_1d9a20(EECtx *ctx)
         orig_001d9a20(ctx);
         return;
     }
-    static const uint32_t id[16] = {
+    static const Mat id = { {
         0x3f800000u, 0, 0, 0, 0, 0x3f800000u, 0, 0,
-        0, 0, 0x3f800000u, 0, 0, 0, 0, 0x3f800000u };
-    memcpy(ctx->ram + a, id, 64);
+        0, 0, 0x3f800000u, 0, 0, 0, 0, 0x3f800000u } };
+    *(Mat *)(void *)(ctx->ram + a) = id;
     ctx->r[3].d[0] = 0x3f800000u;
+}
+
+/* 001d9f90: a matrix copied (its FPR and registers are scratch) */
+void hle_001d9f90(EECtx *ctx)
+{
+    uint32_t d = ctx->r[4].w[0], a = ctx->r[5].w[0];
+    if (d >= EE_RAM_SIZE - 64u || a >= EE_RAM_SIZE - 64u || ((d | a) & 3u)) {
+        orig_001d9f90(ctx);
+        return;
+    }
+    *(Mat *)(void *)(ctx->ram + d) = *(const Mat *)(const void *)(ctx->ram + a);
 }
 
 /* 001dbe00: unit quaternion (x, y, z, w) at a0 to a rotation matrix at

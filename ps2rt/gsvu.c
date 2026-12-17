@@ -3748,13 +3748,19 @@ static int vt_model(const uint8_t *p, uint32_t nbytes)
         rt.vc_learnt++;
     }
     rt.vc_hits++;
-    VcRef r;
-    r.copy = e->copy;
-    r.live = (++e->uses & (VC_CHECK - 1u)) ? NULL : p;
-    r.live_n = nbytes;
-    r.stale = &e->stale;
-    r.mdl = e->mdl;
-    q1_put(R_VIFTREF, nbytes, 0, &r, sizeof r);
+    uint32_t size = (16u + (uint32_t)sizeof(VcRef) + 15u) & ~15u;
+    QHdr *h = (QHdr *)(void *)q1_reserve(size);
+    VcRef *r = (VcRef *)(void *)(h + 1);
+    h->type = R_VIFTREF;
+    h->size = size;
+    h->a = nbytes;
+    h->b = 0;
+    r->copy = e->copy;
+    r->live = (++e->uses & (VC_CHECK - 1u)) ? NULL : p;
+    r->live_n = nbytes;
+    r->stale = &e->stale;
+    r->mdl = e->mdl;
+    q1_publish(q1w + size);
     rt_cycles += VT_RUNS(e->nseg) * VU_RUN_CYCLES;
     return 1;
 }
@@ -3862,17 +3868,31 @@ int rt_vif1_own(void)
 
 void rt_vif1_put(const uint8_t *p, uint32_t nbytes, uint32_t ee)
 {
-    /* most tags (2 200 a vsync in the zoom, 68 bytes each) are short and go
-     * on to the open record: vt_put's way for them, without its other ones */
-    uint32_t off = q1w - vt_at, at = vt_at & (q1.size - 1u);
-    if (nbytes < VC_MIN && !(nbytes & 15u) && vt_end == q1w &&
-        (int32_t)(q1.head - vt_at) <= 0 && off + nbytes <= VT_REC &&
-        at + off + nbytes <= q1.size && ee - VU_LIB_ADDR >= VU_LIB_SIZE &&
+    /* most tags (2 200 a vsync in the zoom, 68 bytes each) are short: they
+     * go on to the open record, or into a new one of their own, without
+     * vt_put's other ways */
+    uint32_t mask = q1.size - 1u, head = q1w, at = head & mask;
+    if (nbytes && nbytes < VC_MIN && !(nbytes & 15u) &&
+        ee - VU_LIB_ADDR >= VU_LIB_SIZE && at + 16u + nbytes <= q1.size &&
         (int32_t)(__atomic_load_n(&q1.tail, __ATOMIC_RELAXED) -
-                  (q1w + nbytes - q1.size)) >= 0) {
-        QHdr *h = (QHdr *)(void *)(q1.buf + at);
-        uint32_t *d = (uint32_t *)(void *)(q1.buf + at + off);
+                  (head + 16u + nbytes - q1.size)) >= 0) {
+        uint32_t *d = (uint32_t *)(void *)(q1.buf + at);
         const uint32_t *f = (const uint32_t *)(const void *)p;
+        if (vt_end == head && (int32_t)(q1.head - vt_at) <= 0 && at &&
+            head - vt_at + nbytes <= VT_REC) {
+            QHdr *h = (QHdr *)(void *)(q1.buf + (vt_at & mask));
+            h->size += nbytes;
+            h->a += nbytes;
+        } else {
+            QHdr *h = (QHdr *)(void *)d;
+            h->type = R_VIFTAG;
+            h->size = 16u + nbytes;
+            h->a = nbytes;
+            h->b = ee;
+            vt_at = head;
+            head += 16u;
+            d += 4;
+        }
 #if defined(__arm__) && !defined(__thumb__)
         uint32_t left = vt_copyq(d, f, nbytes >> 4) * 16u;
 #else
@@ -3888,9 +3908,7 @@ void rt_vif1_put(const uint8_t *p, uint32_t nbytes, uint32_t ee)
         rt_cycles += vt_walk(p, nbytes) * VU_RUN_CYCLES;
 #endif
         vt_any = 1;
-        h->size += nbytes;
-        h->a += nbytes;
-        vt_end = q1w + nbytes;
+        vt_end = head + nbytes;
         q1_publish(vt_end);
         return;
     }

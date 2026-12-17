@@ -63,3 +63,4 @@
 0023cbf0  # the keys around a time (hle_anim.c)
 0023d600  # a colour between two keys (hle_anim.c)
 0022d8e0  # a keyframe path's matrix, kept (hle_anim.c)
+001d9f90  # a matrix copied (hle_vu0.c)

@@ -2449,7 +2449,43 @@ Learnt: straight-line functions gain nothing from C (the matrix and the
 material take as many samples as before); loops and chains of calls do. In
 the battle's first part (9500-9850) the VU thread is the limit (0 % idle).
 
-Next: the scene walk, 14 % of the zoom's main thread. A picture there is
-three views of four passes over the scene each, ~2 380 nodes visited; the
-pass of traverser 00b06a68 visits ~340 nodes a view (43 % of all) and tests
-only 2-4 boxes. What it draws, and whether it could be cut short, is open.
+## Azahar, 2026-12-17: the zoom at 60
+
+| vsync/s (`prof=0`, `pace=0`) | before | now |
+|---|---|---|
+| menus | 178.1 | 197.6 |
+| Select Area | 74.5 | 74.1 |
+| Area 1 | 73.6 | 83.4 |
+| duel arena | 81.3 | 90.2 |
+| dialogue | 78.5 | 88.0 |
+| zoom | 53.2 | 59.7 |
+| battle | 66.1 | 65.3 |
+
+One run each; the same build varies by about 1. PC, 9800 vsyncs (a
+battle): 0 of 3273 pictures differ, the same end cycle.
+
+Counted in the zoom, a vsync: 1 190 nodes visited, 1 500 states pushed and
+popped, 531 matrix products and 230 box tests in the walk. The walk's own
+time was mostly the last two, which left VU0's registers as the originals
+do; nothing reads them.
+
+- Matrix products and box corners use the VFP's short vectors (FPSCR's LEN
+  4): 45 and 60 instructions (hle_vu0.c). Against plain C under qemu-arm:
+  20 000 random cases, the same bits.
+- A pushed state is popped by its place; an object's type is known by its
+  class's table; the traverser's time is read directly (hle_scene.c).
+- Keyframe paths (0022d8e0): the last answer is kept, for the next view at
+  the same time (hle_anim.c). Fewer than half of the asks in the zoom are
+  such repeats.
+- VIF1's tags below 512 bytes go straight on to the open record, or into a
+  new one (gsvu.c, `rt_vif1_put`).
+- Matrix copy and identity with LDM and STM.
+
+A build with `-DPATH_CHECK` compares each kept path and each box answer with
+the original's: 300 000 and 540 000 in the run, none different.
+
+Open: the zoom has no reserve (main thread 99.6 % busy, the VU and GS
+threads ~20 and ~10 % idle), and the console is bound by its caches, which
+Azahar does not show. In the battle's first part the VU thread is the limit.
+Half of the main thread is spread over ~375 recompiled functions, none above
+2.2 %.
