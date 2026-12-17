@@ -3466,31 +3466,77 @@ static void vifref_apply(const QHdr *h)
 static uint32_t vt_at, vt_end;      /* the open R_VIFTAG: positions in q1 */
 static int vt_any;                  /* tags since the last R_EXPECT */
 
+#if defined(__arm__) && !defined(__thumb__)
+/* vt_copy's bulk: copies blocks of 8 words up to the first with one of the
+ * words looked for; returns the blocks left. ~19 instructions a quadword;
+ * the zoom copies 9 200 of them a vsync, and GS register numbers (small
+ * words) make a quicker test that only excludes most words useless. */
+uint32_t vt_copy8(uint32_t *d, const uint32_t *s, uint32_t blocks);
+__asm__(".text\n\t.align 2\n\t.arm\n"
+        "\t.type vt_copy8, %function\n"
+        "vt_copy8:\n"
+        "\tpush {r4-r11, lr}\n"
+        "\tldr r3, =0xfefff800\n"
+        "\tcmp r2, #0\n"
+        "\tbeq 2f\n"
+        "1:\tldmia r1!, {r4-r11}\n"
+        "\tand ip, r4, r3\n" "\tcmp ip, #0x14000000\n"
+        "\tbicne ip, r4, #3\n" "\tcmpne ip, #0x60\n"
+        "\tandne ip, r5, r3\n" "\tcmpne ip, #0x14000000\n"
+        "\tbicne ip, r5, #3\n" "\tcmpne ip, #0x60\n"
+        "\tandne ip, r6, r3\n" "\tcmpne ip, #0x14000000\n"
+        "\tbicne ip, r6, #3\n" "\tcmpne ip, #0x60\n"
+        "\tandne ip, r7, r3\n" "\tcmpne ip, #0x14000000\n"
+        "\tbicne ip, r7, #3\n" "\tcmpne ip, #0x60\n"
+        "\tandne ip, r8, r3\n" "\tcmpne ip, #0x14000000\n"
+        "\tbicne ip, r8, #3\n" "\tcmpne ip, #0x60\n"
+        "\tandne ip, r9, r3\n" "\tcmpne ip, #0x14000000\n"
+        "\tbicne ip, r9, #3\n" "\tcmpne ip, #0x60\n"
+        "\tandne ip, r10, r3\n" "\tcmpne ip, #0x14000000\n"
+        "\tbicne ip, r10, #3\n" "\tcmpne ip, #0x60\n"
+        "\tandne ip, r11, r3\n" "\tcmpne ip, #0x14000000\n"
+        "\tbicne ip, r11, #3\n" "\tcmpne ip, #0x60\n"
+        "\tbeq 2f\n"
+        "\tstmia r0!, {r4-r11}\n"
+        "\tsubs r2, r2, #1\n"
+        "\tbne 1b\n"
+        "2:\tmov r0, r2\n"
+        "\tpop {r4-r11, pc}\n"
+        "\t.ltorg\n"
+        "\t.size vt_copy8, .-vt_copy8\n");
+#endif
+
 /* copies n bytes (of 16) and looks at the words: bit 0 a possible register
  * write; *runs: MSCALs */
 static int vt_copy(uint32_t *restrict d, const uint32_t *restrict s, uint32_t n,
                    uint32_t *runs)
 {
     uint32_t r = 0, hit = 0;
-    for (const uint32_t *e = s + n / 4u; s != e; s += 4, d += 4) {
-        uint32_t a = s[0], b = s[1], c = s[2], f = s[3];
-        d[0] = a;
-        d[1] = b;
-        d[2] = c;
-        d[3] = f;
-        /* what is looked for lies in 0x60..0x150007FF; nearly all data does
-         * not: floats, colours, zeros, UNPACKs */
-        if (__builtin_expect(a - 1u >= 0x150007FFu && b - 1u >= 0x150007FFu &&
-                      c - 1u >= 0x150007FFu && f - 1u >= 0x150007FFu, 1))
-            continue;
-        /* an MSCAL(F): 0x14/0x15 and an address below 0x800 */
-        if (!((a ^ 0x14000000u) & 0xfefff800u)) r++;
-        if (!((b ^ 0x14000000u) & 0xfefff800u)) r++;
-        if (!((c ^ 0x14000000u) & 0xfefff800u)) r++;
-        if (!((f ^ 0x14000000u) & 0xfefff800u)) r++;
-        if ((a & ~3u) == 0x60u || (b & ~3u) == 0x60u || (c & ~3u) == 0x60u ||
-            (f & ~3u) == 0x60u)
-            hit = 1;
+    const uint32_t *end = s + n / 4u;
+    while (s != end) {
+        const uint32_t *e = end;
+#if defined(__arm__) && !defined(__thumb__)
+        uint32_t k = (uint32_t)(end - s) >> 3, left = vt_copy8(d, s, k);
+        s += 8u * (k - left);
+        d += 8u * (k - left);
+        if (left)
+            e = s + 8;
+#endif
+        for (; s != e; s += 4, d += 4) {
+            uint32_t a = s[0], b = s[1], c = s[2], f = s[3];
+            d[0] = a;
+            d[1] = b;
+            d[2] = c;
+            d[3] = f;
+            /* an MSCAL(F): 0x14/0x15 and an address below 0x800 */
+            if (!((a ^ 0x14000000u) & 0xfefff800u)) r++;
+            if (!((b ^ 0x14000000u) & 0xfefff800u)) r++;
+            if (!((c ^ 0x14000000u) & 0xfefff800u)) r++;
+            if (!((f ^ 0x14000000u) & 0xfefff800u)) r++;
+            if ((a & ~3u) == 0x60u || (b & ~3u) == 0x60u || (c & ~3u) == 0x60u ||
+                (f & ~3u) == 0x60u)
+                hit = 1;
+        }
     }
     *runs += r;
     return (int)hit;

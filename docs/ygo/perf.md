@@ -2419,25 +2419,37 @@ Azahar, `threads=2 pace=0 prof=0`, vsync/s (60 is full speed):
 | zoom | 43.5 | 50.6 |
 | battle | 60.2 | 65.5 |
 
-## Azahar, 2026-12-17: more natives, VIF1's chain (in progress)
+## Azahar, 2026-12-17: more natives, VIF1's chain and copy
 
-VIF1's DMA chain has a loop of its own (dma.c, `chain_vif1`), the word test of
-its copy passes floats quickly; the state stacks' reset, the search for room
-in the GS's memory, a matrix into the packet, the material, DIntr/EIntr
-(hle_draw.c, hooks.c) and the keyframe animations (hle_anim.c) are C.
+VIF1's DMA chain has a loop of its own (dma.c, `chain_vif1`); the state
+stacks' reset, the search for room in the GS's memory, a matrix into the
+packet, the material, DIntr/EIntr (hle_draw.c, hooks.c) and the keyframe
+animations (hle_anim.c) are C.
 
-vsync/s before -> with all but the animations (`prof=0`, `pace=0`): menus
-189.9 -> 177.6, Select Area 75.6 -> 74.5, Area 1 71.2 -> 73.4, arena 74.2 ->
-79.3, dialogue 73.6 -> 76.1, zoom 50.6 -> 50.4, battle 65.5 -> 65.4.
+The copy of VIF1's data (`vt_copy`) looks at each word. The zoom copies 147
+KB a vsync in 1 650 tags; 72 % of the quadwords have a small word (a GS
+register's number), so a quick test that only excludes most words mostly
+fails. On the 3DS it is now an assembler loop with the exact test, ~19
+instructions a quadword (compared with plain C under qemu-arm: 40 000 random
+buffers, no difference).
 
-PC, 9800 vsyncs: 0 of 3273 pictures differ without the animations. With them
-the run was stopped by its time limit at vsync 8872: the 2811 pictures before
-that are the same, the last one (perhaps half written) is not. To be run
-again in full.
+| vsync/s (`prof=0`, `pace=0`) | before | now |
+|---|---|---|
+| menus | 189.9 | 178.1 |
+| Select Area | 75.6 | 74.5 |
+| Area 1 | 71.2 | 73.6 |
+| duel arena | 74.2 | 81.3 |
+| dialogue | 73.6 | 78.5 |
+| zoom | 50.6 | 53.2 |
+| battle | 65.5 | 66.1 |
+
+PC, 9800 vsyncs (a battle): 0 of 3273 pictures differ, the same end cycle.
 
 Learnt: straight-line functions gain nothing from C (the matrix and the
 material take as many samples as before); loops and chains of calls do. In
-the zoom the main thread is the limit, and its biggest single item after the
-scene walk (14 %) is the copy of VIF1's data (`vt_put`, 11 %: 24 ARM
-instructions a quadword). In the battle's first part (9500-9850) the VU
-thread is the limit (0 % idle).
+the battle's first part (9500-9850) the VU thread is the limit (0 % idle).
+
+Next: the scene walk, 14 % of the zoom's main thread. A picture there is
+three views of four passes over the scene each, ~2 380 nodes visited; the
+pass of traverser 00b06a68 visits ~340 nodes a view (43 % of all) and tests
+only 2-4 boxes. What it draws, and whether it could be cut short, is open.
