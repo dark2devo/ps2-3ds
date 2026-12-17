@@ -159,8 +159,8 @@ typedef struct GSState {
                           the buffer holds, 0: not known */
     u64 clut_gen;      /* changes when a CLUT load changes the CLUT (and
                           with gs_init) */
-    u32 regs_gen;      /* changes with every register write but vertex
-                          data, and with transfers (gs_hw.c's state) */
+    u32 regs_gen;      /* changes with every register that changes but
+                          vertex data, and with transfers (gs_hw.c's state) */
     u32 cbp0, cbp1;
     GSPath path[4];
     GSTransfer trx;

@@ -254,8 +254,17 @@ typedef struct HwTex {
     u32 nblocks;
 } HwTex;
 
-#define NHT 96
+#define NHT 192
 static HwTex ht[NHT];
+/* what the lookups scan instead of the entries (a 16 KB L1 would hold
+ * little else afterwards): a mix of bp, bw, psm, tw, th, 0 for no entry,
+ * and one of tkey */
+static u32 ht_sig[NHT], ht_tsig[NHT];
+static inline u32 tex_sig(u32 bp, u32 bw, int psm, int tw, int th)
+{
+    return bp << 18 | bw << 12 | (u32)tw << 8 | (u32)th << 4 | (((u32)psm ^ (u32)psm >> 4) & 7u) << 1 | 1u;
+}
+static inline u32 key_sig(u64 k) { return (u32)k ^ (u32)(k >> 32); }
 static u64 ht_tick;
 static u32 ht_bytes;
 uint32_t (*gs_hw_tex_bytes)(int w, int h);
@@ -332,7 +341,7 @@ static void palette(u64 tex0)
 
 #define BLOCK_BYTES 256u
 #define NBLOCKS (GS_VRAM_SIZE / BLOCK_BYTES)
-#define COPY_BUDGET (8u << 20)      /* all entries' block copies */
+#define COPY_BUDGET (12u << 20)     /* all entries' block copies */
 static u32 ht_copy_bytes;
 
 static void tex_drop(HwTex *e)
@@ -340,6 +349,7 @@ static void tex_drop(HwTex *e)
     if (e->h) { batch_close(); be->tex_free(e->h); ht_bytes -= e->bytes; st.tex_evictions++; }
     if (e->copy) { free(e->copy); ht_copy_bytes -= e->nblocks * BLOCK_BYTES; }
     memset(e, 0, sizeof *e);
+    ht_sig[e - ht] = ht_tsig[e - ht] = 0;
 }
 
 /* The 256-byte blocks a texture's level 0 reads, in a fixed order. Every
@@ -520,9 +530,10 @@ static void *texture(u64 t0)
         key = gs.texa & 0xff000080ffull;
     }
     why = 0;    /* 0 new, 1 stale, 2 palette */
+    const u32 sig = tex_sig(bp, bw, psm, tw, th);
     for (i = 0; i < NHT; i++) {
         HwTex *c = &ht[i];
-        if (c->h && c->bp == bp && c->bw == bw && c->psm == psm && c->tw == tw && c->th == th) {
+        if (ht_sig[i] == sig && c->h && c->bp == bp && c->bw == bw && c->psm == psm && c->tw == tw && c->th == th) {
             int fresh = newest <= c->stamp;
             if (c->pal == key && !fresh) {
                 /* its pages were written: were its own blocks? */
@@ -552,11 +563,13 @@ static void *texture(u64 t0)
         }
     }
     if (tkey) {
+        const u32 ts = key_sig(tkey);
         for (i = 0; i < NHT; i++) {
             HwTex *c = &ht[i];
-            if (c->h && c->tkey == tkey && c->psm == psm && c->tw == tw && c->th == th &&
+            if (ht_tsig[i] == ts && c->h && c->tkey == tkey && c->psm == psm && c->tw == tw && c->th == th &&
                 c->bw == bw && c->pal == key) {
                 c->bp = bp;
+                ht_sig[i] = sig;
                 c->stamp = gs_gen++;
                 c->used = ++ht_tick;
                 st.tex_hits++;
@@ -582,8 +595,9 @@ static void *texture(u64 t0)
                 st.tex_compares++;
                 st.tex_compare_bytes += (u64)nb * BLOCK_BYTES;
                 if (!eq) { st.tex_compare_fails++; continue; }
-                if (tkey) c->tkey = tkey;
+                if (tkey) { c->tkey = tkey; ht_tsig[i] = key_sig(tkey); }
                 c->bp = bp;
+                ht_sig[i] = sig;
                 c->stamp = gs_gen++;
                 c->used = ++ht_tick;
                 st.tex_hits++;
@@ -668,6 +682,8 @@ static void *texture(u64 t0)
     e->bp = bp; e->bw = bw; e->psm = psm; e->tw = tw; e->th = th;
     e->stamp = gs_gen++; e->pal = key; e->bytes = kept; e->used = ++ht_tick;
     e->tkey = tkey;
+    ht_sig[e - ht] = sig;
+    ht_tsig[e - ht] = tkey ? key_sig(tkey) : 0;
     if (nb) {
         e->copy = (u8 *)malloc((size_t)nb * BLOCK_BYTES);
         if (e->copy) {
@@ -1376,6 +1392,7 @@ int gs_hw_present(void)
     struct { int on, ox, oy, w, lines, dbx, dby; Target *t; } c[2];
     if (!be) return 0;
     batch_close();
+    gs.regs_gen++;      /* a new picture builds its state anew */
     for (i = 0; i < 2; i++) {
         u64 fb = gs.dispfb[i], d = gs.display[i];
         int magh = GS_BITS(d, 23, 4) + 1, magv = GS_BITS(d, 27, 2) + 1;
@@ -1445,6 +1462,8 @@ void gs_hw_set_backend(const GSHwBackend *b)
         for (i = 0; i < NHT; i++) if (ht[i].h) tex_drop(&ht[i]);
     }
     memset(ht, 0, sizeof ht);
+    memset(ht_sig, 0, sizeof ht_sig);
+    memset(ht_tsig, 0, sizeof ht_tsig);
     ht_bytes = 0;
     ht_copy_bytes = 0;
     memset(tg, 0, sizeof tg);

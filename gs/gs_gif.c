@@ -192,22 +192,32 @@ static inline void write_prim(u64 v)
     gs.nv = 0;
 }
 
+/* a register that is state: a change counts (regs_gen), the value it has
+ * already does not. The game sends most objects' registers whole, and each
+ * counted write costs the GPU back end a state build with its texture
+ * lookup. */
+static inline void set_reg(u64 *r, u64 v)
+{
+    if (*r != v) {
+        *r = v;
+        gs.regs_gen++;
+    }
+}
+
+/* (the same TEX0 may load a palette that was sent anew) */
 static void write_tex0(int c, u64 v)
 {
-    gs.ctx[c].tex0 = v;
+    u64 g = gs.clut_gen;
+    set_reg(&gs.ctx[c].tex0, v);
     gs_clut_load(v);
+    if (gs.clut_gen != g)
+        gs.regs_gen++;
 }
 
 void gs_write_reg(int addr, uint64_t v)
 {
-    /* PRIM: only its attribute bits under PRMODECONT 1 are state (a
-     * GIFtag's PRE writes it for every strip) */
-    if (addr == GS_PRIM ? (gs.prmodecont & 1) && ((v ^ gs.prim) & 0x7f8)
-        : addr != GS_RGBAQ && addr != GS_ST && addr != GS_UV && addr != GS_FOG &&
-          (addr < GS_XYZF2 || addr > GS_XYZ2) && addr != GS_XYZF3 && addr != GS_XYZ3)
-        gs.regs_gen++;
     switch (addr) {
-    case GS_PRIM: gs.prim = v & 0x7ff; gs.nv = 0; break;   /* as write_prim */
+    case GS_PRIM: write_prim(v); break;
     case GS_RGBAQ: gs.rgbaq = v; break;
     case GS_ST: gs.st = v; break;
     case GS_UV: gs.uv = v; break;
@@ -216,9 +226,9 @@ void gs_write_reg(int addr, uint64_t v)
     case GS_XYZF3: vertex(v, GS_BITS(v, 32, 24), (int)(v >> 56), 1, 0); break;
     case GS_XYZ3: vertex(v, (u32)(v >> 32), 0, 0, 0); break;
     case GS_TEX0_1: case GS_TEX0_2: write_tex0(addr - GS_TEX0_1, v); break;
-    case GS_CLAMP_1: case GS_CLAMP_2: gs.ctx[addr - GS_CLAMP_1].clamp = v; break;
+    case GS_CLAMP_1: case GS_CLAMP_2: set_reg(&gs.ctx[addr - GS_CLAMP_1].clamp, v); break;
     case GS_FOG: gs.fog = v; break;
-    case GS_TEX1_1: case GS_TEX1_2: gs.ctx[addr - GS_TEX1_1].tex1 = v; break;
+    case GS_TEX1_1: case GS_TEX1_2: set_reg(&gs.ctx[addr - GS_TEX1_1].tex1, v); break;
     case GS_TEX2_1: case GS_TEX2_2: {
         /* PSM and the CLUT fields only (bits 20-25, 37-63) */
         const u64 m = (0x3full << 20) | (~0ull << 37);
@@ -226,30 +236,30 @@ void gs_write_reg(int addr, uint64_t v)
         write_tex0(k, (gs.ctx[k].tex0 & ~m) | (v & m));
         break;
     }
-    case GS_XYOFFSET_1: case GS_XYOFFSET_2: gs.ctx[addr - GS_XYOFFSET_1].xyoffset = v; break;
-    case GS_PRMODECONT: gs.prmodecont = v; break;
-    case GS_PRMODE: gs.prmode = v; break;
-    case GS_TEXCLUT: gs.texclut = v; break;
-    case GS_SCANMSK: gs.scanmsk = v; break;
-    case GS_MIPTBP1_1: case GS_MIPTBP1_2: gs.ctx[addr - GS_MIPTBP1_1].miptbp1 = v; break;
-    case GS_MIPTBP2_1: case GS_MIPTBP2_2: gs.ctx[addr - GS_MIPTBP2_1].miptbp2 = v; break;
-    case GS_TEXA: gs.texa = v; break;
-    case GS_FOGCOL: gs.fogcol = v; break;
-    case GS_TEXFLUSH: break;
-    case GS_SCISSOR_1: case GS_SCISSOR_2: gs.ctx[addr - GS_SCISSOR_1].scissor = v; break;
-    case GS_ALPHA_1: case GS_ALPHA_2: gs.ctx[addr - GS_ALPHA_1].alpha = v; break;
-    case GS_DIMX: gs.dimx = v; break;
-    case GS_DTHE: gs.dthe = v; break;
-    case GS_COLCLAMP: gs.colclamp = v; break;
-    case GS_TEST_1: case GS_TEST_2: gs.ctx[addr - GS_TEST_1].test = v; break;
-    case GS_PABE: gs.pabe = v; break;
-    case GS_FBA_1: case GS_FBA_2: gs.ctx[addr - GS_FBA_1].fba = v; break;
-    case GS_FRAME_1: case GS_FRAME_2: gs.ctx[addr - GS_FRAME_1].frame = v; break;
-    case GS_ZBUF_1: case GS_ZBUF_2: gs.ctx[addr - GS_ZBUF_1].zbuf = v; break;
+    case GS_XYOFFSET_1: case GS_XYOFFSET_2: set_reg(&gs.ctx[addr - GS_XYOFFSET_1].xyoffset, v); break;
+    case GS_PRMODECONT: set_reg(&gs.prmodecont, v); break;
+    case GS_PRMODE: set_reg(&gs.prmode, v); break;
+    case GS_TEXCLUT: set_reg(&gs.texclut, v); break;
+    case GS_SCANMSK: set_reg(&gs.scanmsk, v); break;
+    case GS_MIPTBP1_1: case GS_MIPTBP1_2: set_reg(&gs.ctx[addr - GS_MIPTBP1_1].miptbp1, v); break;
+    case GS_MIPTBP2_1: case GS_MIPTBP2_2: set_reg(&gs.ctx[addr - GS_MIPTBP2_1].miptbp2, v); break;
+    case GS_TEXA: set_reg(&gs.texa, v); break;
+    case GS_FOGCOL: set_reg(&gs.fogcol, v); break;
+    case GS_TEXFLUSH: gs.regs_gen++; break;
+    case GS_SCISSOR_1: case GS_SCISSOR_2: set_reg(&gs.ctx[addr - GS_SCISSOR_1].scissor, v); break;
+    case GS_ALPHA_1: case GS_ALPHA_2: set_reg(&gs.ctx[addr - GS_ALPHA_1].alpha, v); break;
+    case GS_DIMX: set_reg(&gs.dimx, v); break;
+    case GS_DTHE: set_reg(&gs.dthe, v); break;
+    case GS_COLCLAMP: set_reg(&gs.colclamp, v); break;
+    case GS_TEST_1: case GS_TEST_2: set_reg(&gs.ctx[addr - GS_TEST_1].test, v); break;
+    case GS_PABE: set_reg(&gs.pabe, v); break;
+    case GS_FBA_1: case GS_FBA_2: set_reg(&gs.ctx[addr - GS_FBA_1].fba, v); break;
+    case GS_FRAME_1: case GS_FRAME_2: set_reg(&gs.ctx[addr - GS_FRAME_1].frame, v); break;
+    case GS_ZBUF_1: case GS_ZBUF_2: set_reg(&gs.ctx[addr - GS_ZBUF_1].zbuf, v); break;
     case GS_BITBLTBUF: gs.bitbltbuf = v; break;
     case GS_TRXPOS: gs.trxpos = v; break;
     case GS_TRXREG: gs.trxreg = v; break;
-    case GS_TRXDIR: gs.trxdir = v; gs_trx_start(); break;
+    case GS_TRXDIR: gs.trxdir = v; gs.regs_gen++; gs_trx_start(); break;
     case GS_HWREG: {
         u8 b[8];
         memcpy(b, &v, 8);

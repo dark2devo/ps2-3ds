@@ -548,6 +548,7 @@ static struct {
     int psm;
     u64 key;
 } tk[TK_N];
+static u32 tk_bp[TK_N];      /* what the lookups scan: bp + 1, 0 for none (a bp is there once) */
 static u32 tk_next;
 
 static void tk_begin(GSTransfer *t)
@@ -653,9 +654,10 @@ static void tk_end(GSTransfer *t)
     u32 i, slot = tk_next;
     if (!t->kok || t->kgot != t->ktotal) return;
     for (i = 0; i < TK_N; i++)
-        if (tk[i].bp == t->bp && tk[i].key) { slot = i; break; }
+        if (tk_bp[i] == t->bp + 1u) { slot = i; break; }
     if (slot == tk_next) tk_next = (tk_next + 1) % TK_N;
     tk[slot].bp = t->bp;
+    tk_bp[slot] = t->bp + 1u;
     tk[slot].bw = t->bw;
     tk[slot].psm = t->psm;
     tk[slot].w = t->w;
@@ -668,7 +670,7 @@ int gs_trx_key(u32 bp, u32 bw, int psm, u32 w, u32 h, u64 *key, u32 *gen)
 {
     u32 i;
     for (i = 0; i < TK_N; i++)
-        if (tk[i].key && tk[i].bp == bp && tk[i].bw == bw && tk[i].psm == psm &&
+        if (tk_bp[i] == bp + 1u && tk[i].key && tk[i].bp == bp && tk[i].bw == bw && tk[i].psm == psm &&
             tk[i].w == w && tk[i].h == h) {
             *key = tk[i].key;
             *gen = tk[i].gen;
