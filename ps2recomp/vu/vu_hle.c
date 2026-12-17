@@ -22,6 +22,7 @@
  *   FOG_LINEAR               STQ.w = clamp(w * fog.x + fog.y, 0, 255)
  *   VIEWPORT_KICK_END_ARRAY  per strip: the GIF tag from its template, per
  *                            vertex ST*Q, RGBA, XYZF; XGKICK
+ *   CLIP_TRIANGLESTRIP, VIEWPORT_KICK_END  the same for one strip
  *   EXECUTE_ENDSTAGE         the program's end (E bit)
  *
  * vu_hle_build makes the packets with the fast mode's helpers in the
@@ -38,6 +39,7 @@
 int vu_hle_mode;
 int vu_hle_clipcheck = 1;
 int vu_hle_flat = 1;
+int vu_hle_exact = 1;
 VuHleStats vu_hle_stats;
 void (*vu_hle_emit)(const VuHleBatch *b);
 int vu_hle_pending;
@@ -57,6 +59,8 @@ int vu_hle_pending;
 #define LIB_TEXGEN    0x0be60u
 #define LIB_SCALE     0x0c4a0u
 #define LIB_CLIPTSA   0x0cbf0u
+#define LIB_CLIPTS    0x0ccc0u      /* CLIP_TRIANGLESTRIP */
+#define LIB_VKE       0x0b350u      /* VIEWPORT_KICK_END */
 #define LIB_CLIPEXIT  0x0d280u      /* CLIP_SHARED + 0x270 */
 #define LIB_CLIPTSAC  0x0cfa0u      /* CLIP_TRIANGLESTRIP_ARRAY_CULLFACE */
 #define LIB_CLIPSETUP 0x0d010u      /* CLIP_VERTEX_SETUP */
@@ -258,6 +262,7 @@ void vu_hle_build(const VuHleBatch *b,
     const uint32_t *tags = vu_hle_tags(b);
     const VuHleVtx *vt = vu_hle_vtx(b);
     uint32_t accb[3], t, i, l, a = 0;
+    const int one = (b->kind & VU_HLE_ONE) != 0;
     if (b->kind & VU_HLE_CULL) {
         build_cull(b, kick, user);
         return;
@@ -274,8 +279,8 @@ void vu_hle_build(const VuHleBatch *b,
             chain_vertex(b, v, &h);
             o[0] = vu_xmul(h.st[0], h.qz);
             o[1] = vu_xmul(h.st[1], h.qz);
-            o[2] = (i & 1u) ? h.qz : vu_xadd(0u, h.qz);
-            o[3] = (i & 1u) ? h.f : b->vf18w;
+            o[2] = (i & 1u) || one ? h.qz : vu_xadd(0u, h.qz);
+            o[3] = (i & 1u) || one ? h.f : b->vf18w;
             for (l = 0; l < 4; l++)
                 o[4 + l] = vu_xftoi(h.c[l], 0);
             for (l = 0; l < 3; l++)
@@ -455,6 +460,8 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     uint16_t vi7 = (uint16_t)m[QWI(75) + 2];
     uint32_t t, j, nv = 0;
     int16_t sn = (int16_t)n;
+    if (kind & VU_HLE_ONE)
+        ns = 1;
     if (sn < 1 || sn > 1000 || ns < 1 || ns > VU_HLE_MAXS)
         return NULL;
     b = vu_hle_buf ? (VuHleBatch *)vu_hle_buf((uint32_t)(sizeof(VuHleBatch) + sizeof(VuHlePar)) + 16u * ns +
@@ -466,6 +473,11 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     b->mdl = NULL;
     par_put(b, m, kind, vi7);
     tags = (uint32_t *)(uintptr_t)vu_hle_tags(b);
+    if (kind & VU_HLE_ONE) {
+        memcpy(tags, m + QWI(24), 16);
+        tags[0] = (uint32_t)sn;
+        nv = (uint32_t)sn;
+    } else
     for (t = 0; t < ns; t++) {
         uint32_t nl = (uint16_t)m[QWI(pos0 - 16u + t)];
         if (nl < 1 || nl > 1000)
@@ -483,10 +495,13 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
         return NULL;
     /* LIGHT writes max(n, 1) + 4 colours: where that runs into the normals
      * TRANS_MVN reads afterwards, the microcode transforms lit colours
-     * (not reproduced: such a batch runs as microcode) */
+     * (not reproduced: such a batch runs as microcode; vu_hle_exact 0 takes
+     * it with the normals as they are now, if only those extra colours run
+     * into them) */
     if ((kind & (VU_HLE_LIGHT | VU_HLE_NRM)) == (VU_HLE_LIGHT | VU_HLE_NRM)) {
         uint32_t c0 = col0 & 0x3ffu, n0 = nrm0 & 0x3ffu;
-        if (c0 < n0 + (uint32_t)sn + 2u && n0 < c0 + (uint32_t)sn + 4u)
+        uint32_t x = vu_hle_exact ? 4u : 0u;
+        if (c0 < n0 + (uint32_t)sn + x / 2u && n0 < c0 + (uint32_t)sn + x)
             return NULL;
     }
     b->kind = (uint16_t)kind;
@@ -654,10 +669,10 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
         kind |= VU_HLE_MV;
         k += 2;
     }
-    if (L[k] == LIB_CLIPTSA) {
+    if (L[k] == LIB_CLIPTSA || L[k] == LIB_CLIPTS) {
         if (L[k + 1] != LIB_CLIPEXIT)
             return 0;
-        clip = 1;
+        clip = L[k] == LIB_CLIPTS ? 2 : 1;
         k += 2;
     } else if (L[k] == LIB_CLIPTSAC) {
         /* the stages a triangle goes through: qwords 33.x, 35.x on */
@@ -677,8 +692,13 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
         kind |= VU_HLE_FOG;
         k++;
     }
-    if (k + 1 >= 10 || L[k] != LIB_VKEA || L[k + 1] != LIB_ENDSTAGE)
+    if (k + 1 >= 10 || L[k + 1] != LIB_ENDSTAGE)
         return 0;
+    if (L[k] == LIB_VKE && clip != 1)
+        kind |= VU_HLE_ONE;
+    else if (L[k] != LIB_VKEA || clip == 2)
+        return 0;
+    clip = clip != 0;
     end = k + 1;
     if (!vu_hle_flat && !(kind & VU_HLE_MV) &&
         !((m[QWI(4) + 3] | m[QWI(5) + 3] | m[QWI(6) + 3]) & 0x7fffffffu)) {
@@ -734,7 +754,8 @@ int vu_hle_model(VUState *vu, const VuHleTmpl *t, uint32_t top, uint32_t n,
     const unsigned kind = t->kind;
     VuHleBatch *b;
     uint32_t *tags, nv = 0, j;
-    if (vu_hle_mode != 1 || vu_hle_pending || (kind & (VU_HLE_NRM | VU_HLE_TEXMAT)) ||
+    if (vu_hle_mode != 1 || vu_hle_pending || (kind & (VU_HLE_ONE | VU_HLE_TEXMAT)) ||
+            ((kind & VU_HLE_NRM) && vu_hle_exact) ||
             n < 1 || n > mdl->cnt || ns < 1 || ns > 16u || m[QWI(31) + 2] != t->z31)
         return 0;
     if (!vu_hle_flat && !(kind & VU_HLE_MV) &&

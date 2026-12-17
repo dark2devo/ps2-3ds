@@ -38,7 +38,9 @@ extern "C" {
  *   | CLIP_TRIANGLESTRIP_ARRAY_CULLFACE, CLIP_STANDARD with CULL_BACKFACE
  *   [CLIP_FOG_LINEAR] VIEWPORT_KICK_END_CLIP a triangle      VU_HLE_CULL
  *   [FOG_LINEAR]                                   VU_HLE_FOG
- *   VIEWPORT_KICK_END_ARRAY, EXECUTE_ENDSTAGE */
+ *   VIEWPORT_KICK_END_ARRAY, EXECUTE_ENDSTAGE
+ *   or, for one strip, CLIP_TRIANGLESTRIP and VIEWPORT_KICK_END in the places
+ *   of the two _ARRAYs                             VU_HLE_ONE */
 enum {
     VU_HLE_LIGHT  = 1,      /* 4 infinite lights on the colours */
     VU_HLE_MV     = 2,      /* eye = mat * p, clip = mp * eye (else clip = mat * p) */
@@ -49,6 +51,8 @@ enum {
     VU_HLE_LMAT   = 64,     /* with LIGHT: LIGHT_INFINITE_4, which starts the
                                chain: the colour is the light's alone, alpha
                                lcol[0].w; the vertices' c are 1 */
+    VU_HLE_ONE    = 256,    /* one strip of all the vertices, its tag at qword 24;
+                               every vertex as an _ARRAY strip's odd ones */
     VU_HLE_CULL   = 128     /* back faces not drawn: a strip's triangle i is
                                where (-1)^i * (its area in x/w, y/w) < 0 */
 };
@@ -149,6 +153,10 @@ extern int vu_hle_clipcheck;
  * truncates positions to 1/16 pixel, a shader does not, and text drawn
  * texel on pixel loses rows by it) */
 extern int vu_hle_flat;
+/* 1 (default): batches whose microcode lights the first normals by mistake
+ * (LIGHT runs past its colours into them) are left to it. 0: taken, with
+ * the normals as they were sent (a GPU back end) */
+extern int vu_hle_exact;
 extern VuHleStats vu_hle_stats;
 /* where a captured batch goes (mode 1); NULL: nowhere */
 extern void (*vu_hle_emit)(const VuHleBatch *b);
