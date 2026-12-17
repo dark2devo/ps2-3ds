@@ -2533,3 +2533,33 @@ is never idle: ~1.2 ms more a kick. (The counted GPU time holds that wait.)
 Two things changed at once, the mode and the share, so which one costs is not
 known. Now `MaxCpu: 0x59` (the mode of run 29) and 80 % by default;
 `core1limit=89` tries the share alone.
+
+## The GS thread, 2026-12-17 (Azahar; not yet on the console)
+
+* **Kept models stay with the GPU** (gs_pica.c, `pool_at`): their vertices are
+  copied once, behind the per-frame arena in the same buffer, so 16-bit indices
+  reach both and clipped batches mix them. Begun anew when full, at a frame
+  begin. `gpumodels=0`: copied every frame as before.
+* **A batch's parameters only when they change** (vu_hle.c, `par_put`): 450
+  bytes of matrices and lights, the same for 5 batches of 6.
+* **Pieces of 32 draws**, not 12 (`kick=N`): each costs GSP's service time on
+  core 1.
+* **A register written with the value it has is no new state** (gs_gif.c,
+  `set_reg`): 307 975 -> 262 502 state builds in 7 300 fields. The rest are
+  real: TEXFLUSH left out of it as well gave 262 417, not kept.
+* **Texture lookups scan packed keys** (`ht_sig`, `tk_bp`), 192 textures and
+  26 MB instead of 96 and 20: in 7 % of run 29's battle seconds more than 10
+  textures were made, and those ran 22 % slower.
+* **Two more chains**: one strip alone (VU_HLE_ONE: 20-28 a vsync), and lit
+  sphere-mapped models whose light runs into the normals (7 a vsync, ~77 kicks
+  as single triangles); drawn with the right normals on the 3DS
+  (`vu_hle_exact` 0).
+
+PC: 3273 pictures identical, the same end cycle; 1 115 542 batches checked
+against the microcode, 0 differ; the replay's hash the same with 96 textures.
+
+Azahar, core 1 at 80 %, before -> after, vsync/s: Area 1 70.8 -> 80.3, arena
+87.7 -> 89.7, zoom 53.3 -> 57.4, battle 62.0 -> 73.0. Busy ms a vsync in the
+battle: GS 15.4 -> 13.5, VU 15.1 -> 9.8. `vucore=1` (the GS thread on core 2):
+Area 1 87.1, arena 85.2, zoom 54.1, battle 71.5; to be judged on the console,
+where the GS thread waits for memory.
