@@ -68,9 +68,11 @@ AccessControlInfo:
   # The exheader's resource limit descriptor 0, which pm reads at launch
   # (Luma3DS sysmodules/pm/source/reslimit.c): the low 7 bits are the most of
   # core 1 the application may ask for, bit 7 the way core 1 is shared: set,
-  # the usual one (2 ms periods; retail titles have 0x9E); clear, one that
-  # 3dbrew's KResourceLimit calls borked (12.5 ms). 0xD9 = 0x80 | 89.
-  MaxCpu                        : 0xD9
+  # the usual one (2 ms periods; retail titles have 0x9E); clear, 12.5 ms.
+  # Clear here: with 0xD9 (bit 7, 89 %) GSP's service, on core 1 as well,
+  # answered ~1 ms later for each command list and the game was ~15 % slower
+  # (perf.md, "Run 30"). 0x59 = 89.
+  MaxCpu                        : 0x59
   HandleTableSize               : 0x200
   DisableDebug                  : false
   EnableForceDebug               : false

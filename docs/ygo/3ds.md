@@ -160,11 +160,10 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   instead and the GS thread (unless `gscore` is given) alone on core 2 (each falls back to the other core if its
   own is refused). Core 1 is the system core: whenever a thread goes
   there the app first asks for `core1limit` % of it
-  (`APT_SetAppCpuTimeLimit`; default 89 since 2026-12-13, before
-  that 80 unless `vucore=1`; 5-89), then 80 if that is refused, and logs `core 1:
+  (`APT_SetAppCpuTimeLimit`; default 80, 89 from 2026-12-13 to
+  12-17; 5-89), then 80 if that is refused, and logs `core 1:
   limit N % accepted|refused (0x...), now N %`. More than 80 needs
-  `MaxCpu: 0xD9` (0x80, the usual scheduling, | 89) in app.rsf and `pm:app`
-  (perf.md, "Run 29").
+  `MaxCpu: 0x59` (89) in app.rsf and `pm:app` (perf.md, "Run 29", "Run 30").
   The config line names the placement: `config: gsthread N, gscore N,
   vucore N, core1limit N (VU thread on core N first, GS thread on core
   N first, below the VU thread|alone)`. `gsthread=0` runs the GS stage on the

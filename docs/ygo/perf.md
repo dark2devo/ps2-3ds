@@ -2510,5 +2510,26 @@ causes:
   0xd8e05bf4. After an APT refusal the game now asks pm directly (`pm:app`,
   PMAPP_SetAppResourceLimit), then 80 if that fails too.
 
-Not yet run on the console. Sources: Luma3DS sysmodules/pm/source/reslimit.c;
+Sources: Luma3DS sysmodules/pm/source/reslimit.c;
 3dbrew NCCH/Extended Header, KResourceLimit, PMApp:SetAppResourceLimit.
+
+### Run 30 (hardware): 89 % granted, and slower
+
+`pm:app` gave the 89 % APT refused (APT: 0xe0e01bf4), with `MaxCpu: 0xD9`.
+At the same batches a vsync the game was slower: 180-200 41.8 -> 34.4
+vsync/s, 200-250 35.5 -> 30.9, 300-400 32.6 -> 24.9. The same draws and kicks,
+but, medians:
+
+| | run 29 | run 30 |
+|---|---|---|
+| battle: GPU queue busy, ms a frame (14 kicks) | 16.1 | 32.8 |
+| battle: present, ms a frame | 0.9 | 8.2 |
+| menus at 55-60 vsync/s: GPU queue busy, ms a frame | 7.6 | 16.2 |
+| battle: draw, GS thread, ms a vsync | 7.1 | 11.6 |
+
+Most likely GSP's service: it runs on core 1 too, starts each command list
+and answers its end, and gets 0.22 ms of each 2 ms period while the GS thread
+is never idle: ~1.2 ms more a kick. (The counted GPU time holds that wait.)
+Two things changed at once, the mode and the share, so which one costs is not
+known. Now `MaxCpu: 0x59` (the mode of run 29) and 80 % by default;
+`core1limit=89` tries the share alone.

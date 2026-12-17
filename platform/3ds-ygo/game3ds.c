@@ -190,7 +190,7 @@ static volatile u32 s_ev_n[4];
 
 /* core 1 (the system core) for an application thread: its share of the
  * core is APT_SetAppCpuTimeLimit's percentage. s_core1_want (config
- * "core1limit=N"; 0: 89) is asked for first, 80
+ * "core1limit=N"; 0: 80) is asked for first, 80
  * if that is refused; set once, the value granted is logged */
 static int s_core1_want, s_core1_set;
 
@@ -1714,11 +1714,11 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     /* the GS thread: core 1 unless VU1 asks for it first */
     if (!s_gss_want)
         s_gss_want = s_vu_want == 1 ? 2 : 1;
-    /* core 1's share: 89 % (the most APT grants) unless "core1limit=N"
+    /* core 1's share: 80 % (89 was slower, run 30) unless "core1limit=N"
      * says otherwise: the GS thread there was the bound in Area 1 at 80 %
      * (Azahar: 42.8 -> 44.9 vsync/s at 89 %) */
     if (s_core1_want <= 0)
-        s_core1_want = 89;
+        s_core1_want = 80;
     else if (s_core1_want < 5)
         s_core1_want = 5;
     else if (s_core1_want > 89)
