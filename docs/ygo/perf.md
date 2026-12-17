@@ -2330,3 +2330,44 @@ is the limit and they are as before. In the zoom the VU thread is 65 % busy
 (79 %), the GS thread 66-70 % (74 %). What the VU thread still does in the
 battle: microcode 40 % (batches that are not such models), the other VIF1
 data 25 %, GIF data 9 %, idle 22 %.
+
+### Run 28: menus at 500 %, and the attack animation
+
+A (model batches) against B (`models=0`), vsyncs 12000-22500 of two
+different plays: 38.9 and 33.1 vsync/s. Four things the log showed:
+
+* **The menus ran at 200-500 %.** Nothing limited the speed: the sound
+  fields the DSP had no room for were dropped (5050 in A), the sound
+  stuttered. `pace_wait` (game3ds.c) holds a vsync to 1/59.94 s, makes up for
+  at most 3 late ones, and goes 1 % slower with the sound queue full.
+  `pace=0` turns it off (the bench does).
+* **The game was dozens of pictures ahead of the GS stage**: the queues hold
+  that many menu pictures, and that is how late a button showed. It now
+  stays at most 4 vsyncs ahead (`ps2rt_gs_ahead`; `ahead=N`, 0 no limit).
+  A's garbled picture after the save file was chosen and the inverted
+  monster after R1/L1 fit the same cause (data written over before the
+  queued picture has read it); not reproduced, so not proven.
+* **The zoom blur before an attack** draws the last picture over the new
+  one: TEX0 is a render target. Each time it was downloaded, swizzled into
+  the VRAM model and decoded again, ~140 ms. The GPU copies it now
+  (`target_texture`, gs_hw.c; `be_target_tex`, gs_pica.c). Checked in Azahar
+  with an inset of the picture drawn over the picture, each present: right
+  place, way up and colours, 2479 copies, 0 downloads, no loss of speed.
+* **The animation itself** ran at 11-15 vsync/s with the VU thread 94 %
+  busy, 68 % of it one lighting module: native now, as BLEND_W2_NORMAL
+  (vu-microcode.md, "Native modules"), a quarter of the instructions.
+
+The log's reserve is 4 MB at boot: growing it took 12 s once, and the game's
+disc reads waited (A stood still 11 s).
+
+Azahar, prof=0, pace=0: menus 168.4, Select Area 70.9, Area 1 63.7, arena
+64.3, dialogue 62.7, zoom 43.5, battle 60.2; with pace=1 (before the native
+modules) menus 59.5, battle 58.4, 89 sound fields dropped instead of 2685.
+
+**A way to a late scene**: `vu1from=V` (PC: `--vu1-from V`) does not run VU1
+programs that only draw before vsync V. The PC gets to the attack animation
+(vsync 47 900) in 4 minutes instead of 25. In Azahar it is still too far:
+without any drawing the main thread alone does about 50 vsync/s in a battle
+(with prof=1), which is also what the battle has to gain next. Not drawing
+the camera views either is faster, but the game then plays differently: its
+animations advance when their objects are drawn.

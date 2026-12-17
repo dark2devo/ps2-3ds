@@ -217,6 +217,7 @@ typedef struct Rt {
     int      no_vif_thread;     /* VIF1 parsed on the EE thread */
     int      no_vif_cache;
     int      no_vif_models;     /* their programs run each time */
+    uint32_t vu1_from;          /* VU1 drawing programs not run before it */
     /* hle_view.c: 1 draws the views no one sees too; views skipped */
     int      draw_hidden;
     uint32_t views_hidden;

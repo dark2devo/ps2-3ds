@@ -365,6 +365,19 @@ test the generated code); 3DS: `vunative=0` in `sdmc:/ygocmc_config.txt`,
 `vunative_from=V` to switch them on at vsync V (a before/after in one
 run).
 
+Added 2026-12-17 for the attack animation, where LIGHT_LOCAL took 68 % of
+VU1's time: **LIGHT_LOCAL_N_INFINITE_4_NOSPEC_SHARED** (`0x08b00`: any
+number of local lights, then four infinite ones) and **BLEND_W2_NORMAL**
+(`0x13a40`: skinning with two bones). A vertex that faces away from a
+local light without an ambient part skips the division and the roots; a
+second bone of weight 0 is not computed. ARM instructions on programs
+recorded in that scene (qemu-arm, 60 programs): LIGHT_LOCAL 3.4 M -> 0.77 M,
+BLEND_W2_NORMAL 0.30 M -> 0.18 M; of that, `-O3` in place
+of `-O2` for `vu_native.c` gives each module 5-28 %, the older ones too. Checked: the scene
+on the PC, 55 845 and 38 144 runs, and the 6 000 recorded programs with
+counts (1..53 vertices, 0..4 lights) and operands changed at random
+(15 000 programs): 0 differences.
+
 **TRANS_MP checked** the same way (2026-12-11, vsyncs 0..6600): 194 406
 runs compared, 0 differences, 0 declined.
 

@@ -1403,9 +1403,47 @@ static void watchdog_stop(void)
  * measurement in one run; with vunative=0 before it) */
 static uint32_t s_native_from;
 
+/* "pace=0": the game runs as fast as it can (benches). Otherwise a vsync
+ * takes at least 1/59.94 s: run 28's menus ran at 200 %, which dropped
+ * half of the sound and doubled what a button press does. A vsync that
+ * was late is made up for by the next ones, up to PACE_DEBT of them (the
+ * sound has SND_BUFS fields queued to bridge it). */
+#define PACE_DEBT 3
+static int s_pace_on = 1;
+/* "ahead=N": the EE at most N vsyncs ahead of the GS stage (0: no limit) */
+static uint32_t s_ahead = 4;
+
+static void pace_wait(void)
+{
+    static uint64_t next;
+    const uint64_t field = (uint64_t)(SYSCLOCK_ARM11 / 59.94);
+    uint64_t now = svcGetSystemTick(), step = field;
+    if (s_snd_on) {
+        /* the DSP's clock is not the CPU's: 1 % slower with the queue
+         * full, so that no field is dropped */
+        int queued = 0;
+        for (int i = 0; i < SND_BUFS; i++)
+            queued += s_wave[i].status == NDSP_WBUF_QUEUED ||
+                      s_wave[i].status == NDSP_WBUF_PLAYING;
+        if (queued >= SND_BUFS - 1)
+            step += field / 100;
+    }
+    next += step;
+    if (now >= next + PACE_DEBT * field) {
+        next = now - PACE_DEBT * field;
+        return;
+    }
+    if (now < next)
+        svcSleepThread((s64)((next - now) * 1000000000ull / SYSCLOCK_ARM11));
+}
+
 static void on_frame(uint32_t vsync, void *user)
 {
     (void)user;
+    if (s_ahead)
+        ps2rt_gs_ahead(s_ahead);
+    if (s_pace_on)
+        pace_wait();
     if (s_native_from && vsync >= s_native_from && !vu_native_mode) {
         vu_native_mode = 1;
         printf("vunative: on at vsync %u\n", (unsigned)vsync);
@@ -1559,6 +1597,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * prepared textures (gs/gs_texpack.c; else TEXPACK_FILE if there),
      * "texpack=check": write by pixels too and compare; "texlearn=KB":
      * memory for transfers learnt while running (default 6144, 0 off);
+     * "pace=0": no limit at 100 % speed; "ahead=N": the game at most N
+     * vsyncs ahead of the GS stage (default 4, 0 no limit);
      * "texlazy=0": prepared transfers are copied into VRAM at once; */
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
     int want_texpack = 1, texlearn_kb = 6144, want_texlazy = 1;
@@ -1588,10 +1628,16 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 s_ev_poll_us = (u32)atoi(line + 7);
             else if (!strncmp(line, "hiddenviews=1", 13))
                 cfg.draw_hidden = 1;
+            else if (!strncmp(line, "pace=", 5))
+                s_pace_on = atoi(line + 5) != 0;
+            else if (!strncmp(line, "ahead=", 6))
+                s_ahead = (uint32_t)atoi(line + 6);
             else if (!strncmp(line, "vifthread=0", 11))
                 cfg.no_vif_thread = 1;
             else if (!strncmp(line, "models=0", 8))
                 cfg.no_vif_models = 1;
+            else if (!strncmp(line, "vu1from=", 8))
+                cfg.vu1_from = (uint32_t)atoi(line + 8);
             else if (!strncmp(line, "vifcache=0", 10))
                 cfg.no_vif_cache = 1;
             else if (!strncmp(line, "q1kb=", 5))
@@ -1789,14 +1835,15 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     if (s_hw) {
         const GSHwStats *h = gs_hw_stats();
         printf("gshw: %llu prims, %llu triangles, %llu state builds; textures %llu hits "
-               "%llu misses (%llu KB decoded) %llu evictions; downloads %llu uploads %llu; "
+               "%llu misses (%llu KB decoded) %llu evictions; downloads %llu uploads %llu target copies %llu; "
                "reads of targets: texture %llu CLUT %llu local->host %llu local->local %llu; "
                "writes into targets: host->local %llu local->local %llu\n",
                (unsigned long long)h->prims, (unsigned long long)h->tris,
                (unsigned long long)h->state_builds, (unsigned long long)h->tex_hits,
                (unsigned long long)h->tex_misses, (unsigned long long)(h->tex_bytes >> 10),
                (unsigned long long)h->tex_evictions, (unsigned long long)h->downloads,
-               (unsigned long long)h->uploads, (unsigned long long)h->rb_texture,
+               (unsigned long long)h->uploads, (unsigned long long)h->target_copies,
+               (unsigned long long)h->rb_texture,
                (unsigned long long)h->rb_clut, (unsigned long long)h->rb_local_host,
                (unsigned long long)h->rb_local_local, (unsigned long long)h->wr_host_local,
                (unsigned long long)h->wr_local_local);

@@ -1608,6 +1608,74 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
     be_tex_free(x2);
 }
 
+/* a target's top left w x h GS pixels as a texture of that size, for the
+ * scenes that draw a picture over the next one: the GPU draws the target
+ * into a texture of its own (it cannot read the target it draws to). The
+ * texture is about the target's scale, so the front end's UVs (over the
+ * w x h texels) hold; its alpha is the GS's, half the target's. */
+typedef struct PCopy { PTex x; C3D_RenderTarget *rt; int pw, ph; } PCopy;
+#define MAX_COPY 2
+static PCopy *s_copy[MAX_COPY];
+
+static void *be_target_tex(void *p, int w, int h)
+{
+    PTarget *t = p;
+    int pw = t->sx <= 0.75f ? w / 2 : w, ph = t->sy <= 0.75f ? h / 2 : h, i;
+    if (pw < 8) pw = 8;
+    if (ph < 8) ph = 8;
+    if (pw > 1024 || ph > 1024)
+        return NULL;
+    for (i = 0; i < MAX_COPY && s_copy[i]; i++)
+        if (s_copy[i]->pw == pw && s_copy[i]->ph == ph)
+            break;
+    if (i == MAX_COPY)
+        return NULL;
+    PCopy *c = s_copy[i];
+    if (!c) {
+        c = calloc(1, sizeof *c);
+        if (!c)
+            return NULL;
+        if (!C3D_TexInitVRAM(&c->x.tex, (u16)pw, (u16)ph, GPU_RGBA8)) {
+            free(c);
+            return NULL;
+        }
+        c->rt = C3D_RenderTargetCreateFromTex(&c->x.tex, GPU_TEXFACE_2D, 0, -1);
+        if (!c->rt) {
+            C3D_TexDelete(&c->x.tex);
+            free(c);
+            return NULL;
+        }
+        c->pw = pw;
+        c->ph = ph;
+        s_copy[i] = c;
+        printf("gspica: a %dx%d copy for drawing targets (VRAM %lu KB free)\n", pw, ph,
+               (unsigned long)(vramSpaceFree() >> 10));
+    }
+    frame_begin();
+    hle_off();
+    need(6, 6);
+    flush();
+    C3D_FrameDrawOn(c->rt);
+    s_cur_t = NULL;
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    replace_combiner(1);
+    C3D_TexEnv *e = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(e, C3D_Alpha, GPU_TEXTURE0, GPU_CONSTANT, 0);
+    C3D_TexEnvFunc(e, C3D_Alpha, GPU_MODULATE);
+    C3D_TexEnvColor(e, 0x80ffffffu);
+    C3D_TexSetFilter(&t->tex, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexBind(0, &t->tex);
+    quad_pv(s_vbase + s_used, 0.0f, 0.0f, (float)pw, (float)ph, 0.0f, 0.0f,
+            (float)w * t->sx / (float)s_rt_w, (float)h * t->sy / (float)s_rt_h,
+            (float)pw, (float)ph);
+    draw_arrays(6);
+    s_cur_ok = s_app_ok = 0;
+    return &c->x;
+}
+
 /* the picture area on the top screen: 4:3, pillarboxed */
 #define PIC_X 40.0f
 #define PIC_W 320.0f
@@ -1754,9 +1822,13 @@ static GSHwOutVertex *pf_batch(const GSHwState *st, int nv, int ni, uint16_t **i
 static void pf_batch_done(int nv, int ni)
 { PROF_BEGIN(7, GS_CAT_OTHER); be_batch_done(nv, ni); PROF_END(7); }
 
+static void *pf_target_tex(void *t, int w, int h)
+{ PROF_BEGIN(2, GS_CAT_TEX); void *r = be_target_tex(t, w, h); PROF_END(2); return r; }
+
 static const GSHwBackend s_be = {
     pf_target_create, pf_depth_create, pf_draw, pf_tex_create, pf_tex_free,
     pf_download, pf_upload, pf_present, pf_batch, pf_batch_done,
+    pf_target_tex,
 };
 
 void gs_pica_set_prof(int on)

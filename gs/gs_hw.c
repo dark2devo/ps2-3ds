@@ -32,7 +32,8 @@ typedef struct Target {
     int psm, isz;
     void *h;
     int maxy;            /* rows in use (from the scissor) - 1 */
-    int dirty;           /* the GPU drew: local memory is stale */
+    int dirty;           /* the GPU drew: local memory is stale (2: and the
+                          * back end's copy, target_texture, is current) */
     int up, ux0, uy0, ux1, uy1;   /* a pending upload from local memory */
 } Target;
 
@@ -456,6 +457,34 @@ static void lap(int k, uint64_t *t)
     *t = n;
 }
 
+/* TEX0 is a render target itself (the battle scenes draw the last picture
+ * over the new one): copied by the GPU. Through local memory each took
+ * ~140 ms (run 28: a download, the pixels swizzled in, a decode). Only
+ * what the target holds is there: its own buffer, the same width and
+ * format, newer than local memory (dirty). */
+static Target *tcopy_t;          /* what the back end's last copy is of */
+static int tcopy_w, tcopy_h;
+static void *tcopy_h_;
+
+static void *target_texture(u32 bp, u32 bw, int psm, int w, int h)
+{
+    int i;
+    if (!be->target_tex || psm != GS_PSMCT32) return NULL;
+    for (i = 0; i < ntg; i++) {
+        Target *t = &tg[i];
+        if (t->isz || !t->dirty || !t->h || t->bp != bp || t->bw != bw || t->psm != psm) continue;
+        if (t->up) { do_upload(t); t->dirty = 1; }
+        if (tcopy_h_ && tcopy_t == t && t->dirty == 2 && tcopy_w == w && tcopy_h == h)
+            return tcopy_h_;
+        batch_close();
+        tcopy_h_ = be->target_tex(t->h, w, h);
+        tcopy_t = t; tcopy_w = w; tcopy_h = h;
+        if (tcopy_h_) { st.target_copies++; t->dirty = 2; }
+        return tcopy_h_;
+    }
+    return NULL;
+}
+
 /* the back-end texture for TEX0 (level 0), NULL when not decodable */
 static void *texture(u64 t0)
 {
@@ -472,6 +501,10 @@ static void *texture(u64 t0)
     if (tw > 10) tw = 10;
     if (th > 10) th = 10;
     w = 1 << tw; h = 1 << th;
+    {
+        void *c = target_texture(bp, bw, psm, w, h);
+        if (c) return c;
+    }
     gs_hw_vram_read(GSHW_RD_TEXTURE, bp, bw, psm, 0, 0, w - 1, h - 1);
     newest = gs_rect_newest(bp, bw, psm, 0, w - 1, 0, h - 1);
     if (indexed(psm)) {

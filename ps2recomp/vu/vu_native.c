@@ -824,6 +824,546 @@ static int nat_viewport_kick_end_array(VUState *vu)
     return VU_RET_JUMP;
 }
 
+/* ---- LIGHT_LOCAL_N_INFINITE_4_NOSPEC_SHARED (library 0x08b00) ---------
+ *
+ * The characters of the battle animations: any number of local lights,
+ * then four infinite ones. Batch header: +0.x count n (max(n, 1) vertices
+ * are lit), +1.x positions, +1.y normals, +1.z colours (written).
+ * Parameters at p = qword 75.z: p.x local lights (max(.., 1) run); p + 1
+ * emissive, p + 2 ambient, p + 3 diffuse of the material, p + 5 the
+ * scene's ambient; five qwords a light: attenuation (a0, a1, a2),
+ * position, ambient, diffuse, one more; then the infinite lights'
+ * directions (3 qwords, one light per lane) and colours (4).
+ *   C = (emissive * 255) + (ambient * 255) * scene, filled in by fours;
+ *   per local light: d = pos - P, len = |d|, dir = d * (1 / len),
+ *     C.xyz += (D * light.diffuse * max(dir . N, 0) + A * light.ambient)
+ *              * (1 / (a0 + a1 len + a2 len^2));
+ *   infinite: C.xyz += lightcols * max(dirs * N, 0); out = min(C, 255).
+ * D, A: the material's, times 255. The microcode reads up to five
+ * vertices ahead: what that leaves in the registers is worked out for the
+ * last light by the fast mode's helpers.
+ */
+/* cycles: the module, a light, a vertex of a light; Q's and P's last */
+#define LLC_0 44u
+#define LLC_L 96u
+#define LLC_V 21u
+#define LLC_Q 33u
+#define LLC_P 31u
+typedef struct LLV { uint32_t d[3], len, sq, att, q, dir[3], v22[3], dot, qa; } LLV;
+
+static uint32_t ll_eleng(const uint32_t *v)
+{
+    if (!BIG(v[0], E60) && !BIG(v[1], E60) && !BIG(v[2], E60)) {
+        float x = fl(v[0]), y = fl(v[1]), z = fl(v[2]);
+        uint32_t s = fb(FZ(FZ(FZ(x * x) + FZ(y * y)) + FZ(z * z)));
+        return (s & 0x7f800000u) ? fb(__builtin_sqrtf(fl(s))) : 0u;
+    }
+    return vu_efu(VU_EFU_ELENG, v, 2);
+}
+
+/* a vertex of one local light by the helpers; st: the divisions' flags */
+static void ll_vtx(LLV *o, const uint32_t *att, const uint32_t *lp,
+                   const uint32_t *P, const uint32_t *N, uint32_t *st)
+{
+    uint32_t a, l, s;
+    for (l = 0; l < 3; l++)
+        o->d[l] = vu_xsub(lp[l], P[l]);
+    o->len = ll_eleng(o->d);
+    o->sq = vu_xmul(o->len, o->len);
+    a = vu_xmul(att[0], VU_ONE);
+    a = vu_xmadd(a, o->len, att[1]);
+    o->att = vu_xmadd(a, o->sq, att[2]);
+    o->q = vu_xdiv(VU_ONE, o->len, &s);
+    *st = s;
+    for (l = 0; l < 3; l++) {
+        o->dir[l] = vu_xmul(o->d[l], o->q);
+        o->v22[l] = N ? vu_xmul(o->dir[l], N[l]) : 0u;
+    }
+    a = vu_xmul(VU_ONE, o->v22[0]);
+    a = vu_xmadd(a, VU_ONE, o->v22[1]);
+    o->dot = vu_xmadd(a, VU_ONE, o->v22[2]);
+}
+
+static int nat_light_local_n(VUState *vu)
+{
+    uint32_t *m = vu->mem.w;
+    const uint32_t c0 = vu->cycle;
+    const uint16_t vi1 = vu->vi[1], vi3 = vu->vi[3];
+    const uint32_t w16 = vu->vf[16].u[3];
+    uint32_t base[4], A[4], C[4], E[4], c11, c15[3] = { 0 }, amb[3], acc[4];
+    uint32_t att[4] = { 0 }, lp[4] = { 0 }, la[4], ld[4], D1[4], M[4], out[4];
+    uint32_t pr, nl, L, k, F, i, j, l, q, st, sticky = 0, lst = 0;
+    uint32_t sum[3] = { 0, 0, 0 }, o16[3] = { 0, 0, 0 };
+    uint16_t pos0, nrm0, col0, n, vi4;
+    uint32_t pos, nrm, col;
+    LLV v[6];
+    int s;
+
+    if (vu->data_mask != 0x3fffu)
+        return VU_NATIVE_DECLINE;
+    pr = (uint16_t)m[QWI(75) + 2];
+    n = (uint16_t)m[QWI(vi3)];
+    pos0 = (uint16_t)m[QWI(vi3 + 1u)];
+    nrm0 = (uint16_t)m[QWI(vi3 + 1u) + 1];
+    col0 = (uint16_t)m[QWI(vi3 + 1u) + 2];
+    s = (int16_t)n;
+    if (pr + 14u > 1024u || s < 1 || s > 500)
+        return VU_NATIVE_DECLINE;
+    nl = (uint16_t)m[QWI(pr)];
+    L = (int16_t)nl >= 1 ? nl : 1u;
+    k = (uint32_t)s;
+    F = (k + 3u) / 4u;
+    pos = pos0 & 0x3ffu;
+    nrm = nrm0 & 0x3ffu;
+    col = col0 & 0x3ffu;
+    q = pr + 6u + 5u * L;                       /* the infinite lights */
+    /* nothing it writes (the colours, filled in by fours, and qword 77)
+     * is read as something else; colour k is only read */
+    if (L > 64u || q + 7u > 1024u || pos + k + 5u > 1024u ||
+            nrm + k + 4u > 1024u || col + 4u * F + 4u > 1024u ||
+            !disj(col, 4u * F, pos, k + 5u) ||
+            !disj(col, 4u * F, nrm, k + 4u) ||
+            !disj(col, 4u * F, pr, q + 7u - pr) ||
+            !outside(vi1 & 0x3ffu, col, 4u * F) ||
+            !outside(vi3 & 0x3ffu, col, 4u * F) ||
+            !outside((vi3 + 1u) & 0x3ffu, col, 4u * F) ||
+            !outside(77u, col, 4u * F) || !outside(77u, pos, k + 5u) ||
+            !outside(77u, nrm, k + 4u) || !outside(77u, pr, q + 7u - pr) ||
+            (vi1 & 0x3ffu) == 77u || (vi3 & 0x3ffu) == 77u ||
+            ((vi3 + 1u) & 0x3ffu) == 77u ||
+            vu->budget < (int32_t)(F - 1u + L * k + k))
+        return VU_NATIVE_DECLINE;
+    if (!settle(vu, c0 + 30u))
+        return VU_NATIVE_DECLINE;
+    m[QWI(77)] = vi1;
+    vi4 = (uint16_t)m[QWI(vi1)];
+
+    for (l = 0; l < 4; l++) {
+        uint32_t f = l < 3 ? 0x437f0000u : 0x43000000u;      /* 255, 128 */
+        E[l] = vu_xmul(m[QWI(pr + 1u) + l], f);
+        A[l] = vu_xmul(m[QWI(pr + 2u) + l], f);
+        C[l] = vu_xmul(m[QWI(pr + 3u) + l], f);
+        base[l] = l < 3 ? vu_xmadd(vu_xmul(E[l], VU_ONE), A[l],
+                                   m[QWI(pr + 5u) + l])
+                        : vu_xmul(C[3], VU_ONE);
+    }
+    for (j = 0; j < 4u * F; j++)
+        memcpy(m + (col + j) * 4u, base, 16);
+
+    for (i = 0; i < L; i++) {
+        uint32_t lq = pr + 6u + 5u * i;
+        float a0, a1, a2, lx, ly, lz, cf[3], af[3];
+        int fast = 1, dark = 1;
+        memcpy(att, m + lq * 4u, 16);
+        memcpy(lp, m + (lq + 1u) * 4u, 16);
+        memcpy(la, m + (lq + 2u) * 4u, 16);
+        memcpy(ld, m + (lq + 3u) * 4u, 16);
+        for (l = 0; l < 3; l++) {
+            c15[l] = vu_xmul(C[l], ld[l]);
+            amb[l] = vu_xmul(A[l], la[l]);
+            fast &= !BIG(att[l], E16) && !BIG(lp[l], E40) &&
+                    !BIG(c15[l], E40) && !BIG(A[l], E16) && !BIG(la[l], E16);
+            dark &= (amb[l] & 0x7f800000u) == 0;
+            cf[l] = fl(c15[l]);
+            af[l] = fl(A[l]);
+        }
+        a0 = FZ(fl(att[0]) * 1.0f);
+        a1 = fl(att[1]);
+        a2 = fl(att[2]);
+        lx = fl(lp[0]);
+        ly = fl(lp[1]);
+        lz = fl(lp[2]);
+        for (j = 0; j < k; j++) {
+            const uint32_t *P = m + (pos + j) * 4u, *N = m + (nrm + j) * 4u;
+            uint32_t *cv = m + (col + j) * 4u;
+            if (fast && !BIG(P[0], E40) && !BIG(P[1], E40) &&
+                    !BIG(P[2], E40) && !BIG(N[0], E16) && !BIG(N[1], E16) &&
+                    !BIG(N[2], E16) && !BIG(cv[0], E60) && !BIG(cv[1], E60) &&
+                    !BIG(cv[2], E60)) {
+                float dx = FZ(lx - fl(P[0])), dy = FZ(ly - fl(P[1]));
+                float dz = FZ(lz - fl(P[2]));
+                float nx = fl(N[0]), ny = fl(N[1]), nz = fl(N[2]);
+                float sx = dx * nx, sy = dy * ny, sz = dz * nz;
+                float len, sq, at, iq, dot, qa;
+                /* well away from the light: no diffuse part, whatever the
+                 * roundings; without an ambient part the light adds +0 */
+                if (dark && sx + sy + sz <
+                        -1e-3f * (__builtin_fabsf(sx) + __builtin_fabsf(sy) +
+                                  __builtin_fabsf(sz)) - 1e-20f) {
+                    cv[0] = fb(FZ(0.0f + fl(cv[0])));
+                    cv[1] = fb(FZ(0.0f + fl(cv[1])));
+                    cv[2] = fb(FZ(0.0f + fl(cv[2])));
+                    cv[3] = w16;
+                    continue;
+                }
+                sq = FZ(FZ(FZ(dx * dx) + FZ(dy * dy)) + FZ(dz * dz));
+                if (sq > 1e-24f) {
+                    len = __builtin_sqrtf(sq);
+                    at = FZ(FZ(a0 + len * a1) + FZ(len * len) * a2);
+                    if (at > 1e-12f) {
+                        iq = FZ(1.0f / len);
+                        dot = FZ(FZ(FZ(FZ(dx * iq) * nx) +
+                                    FZ(FZ(dy * iq) * ny)) +
+                                 FZ(FZ(dz * iq) * nz));
+                        if (!(dot > 0.0f))
+                            dot = 0.0f;
+                        qa = FZ(1.0f / at);
+                        for (l = 0; l < 3; l++) {
+                            float t = FZ(FZ(cf[l] * dot) +
+                                         af[l] * fl(la[l]));
+                            cv[l] = fb(FZ(FZ(t * qa) + fl(cv[l]) * 1.0f));
+                        }
+                        cv[3] = w16;
+                        continue;
+                    }
+                }
+            }
+            {
+                LLV t;
+                uint32_t ndl, s1, s2;
+                ll_vtx(&t, att, lp, P, N, &s1);
+                ndl = vu_fmax(t.dot, 0u);
+                t.qa = vu_xdiv(VU_ONE, t.att, &s2);
+                sticky |= s1 | s2;
+                for (l = 0; l < 3; l++) {
+                    uint32_t x = vu_xmadd(vu_xmul(c15[l], ndl), A[l], la[l]);
+                    cv[l] = vu_xmadd(vu_xmul(x, t.qa), cv[l], VU_ONE);
+                }
+                cv[3] = w16;
+                vu_native_stats.exact_vtx[4]++;
+            }
+        }
+        /* the divisions of the vertices read ahead (their D flag sticks;
+         * the last one's is the status left) */
+        for (j = 0; j < 4; j++) {
+            const uint32_t *N = m + (nrm + k + j) * 4u;
+            ll_vtx(&v[j], att, lp, m + (pos + k + j) * 4u, j < 2 ? N : NULL,
+                   &st);
+            if (j < 3) {
+                sticky |= st;
+                lst = st;
+            }
+        }
+        if (i + 1u < L)
+            continue;
+        /* the registers the last vertex of the last light leaves */
+        {
+            LLV t;
+            uint32_t ndl;
+            const uint32_t *cv = m + (col + k - 1u) * 4u;
+            ll_vtx(&t, att, lp, m + (pos + k - 1u) * 4u,
+                   m + (nrm + k - 1u) * 4u, &st);
+            ndl = vu_fmax(t.dot, 0u);
+            for (l = 0; l < 3; l++) {
+                sum[l] = vu_xmadd(vu_xmul(c15[l], ndl), A[l], la[l]);
+                o16[l] = cv[l];
+            }
+        }
+    }
+    {
+        const uint32_t y18 = vu->vf[18].u[1], z18 = vu->vf[18].u[2];
+        const uint32_t w18 = vu->vf[18].u[3], w9 = vu->vf[9].u[3];
+        setvq(vu, 14, (const uint32_t[4]){ v[2].d[0], v[2].d[1], v[2].d[2], w9 });
+        memcpy(vu->vf[15].u, c15, 12);
+        memcpy(vu->vf[16].u, o16, 12);
+        setvq(vu, 17, att);
+        setvf(vu, 18, v[2].att, y18, z18, w18);
+        setvf(vu, 19, v[1].att, y18, z18, w18);
+        memcpy(vu->vf[20].u, v[2].dir, 12);
+        vu->vf[21].u[0] = vu_fmax(v[0].dot, 0u);
+        memcpy(vu->vf[22].u, v[1].v22, 12);
+        memcpy(vu->vf[23].u, sum, 12);
+        vu->vf[26].u[0] = v[1].dot;
+        setvf(vu, 27, v[0].att, y18, z18, w18);
+    }
+    setvf(vu, 25, VU_ONE, VU_ONE, VU_ONE, VU_ONE);
+    setvf(vu, 28, 0x437f0000u, 0x437f0000u, 0x437f0000u, 0x43000000u);
+    setvq(vu, 24, m + (col + k) * 4u);
+    vu->p = vu->p_next = v[3].len;
+    vu->p_busy = 0;
+    vu->q = vu->q_next = v[2].q;
+    vu->q_flags = lst;
+    vu->q_busy = 0;
+    vu->status = (vu->status & ~0x30u) | lst | (sticky << 6);
+
+    /* the infinite lights */
+    {
+        uint32_t dm[3][4], cm[4][4];
+        float df[3][4], lf[4][4];
+        int fast = 1;
+        for (j = 0; j < 3; j++)
+            for (l = 0; l < 4; l++) {
+                dm[j][l] = m[QWI(q + j) + l];
+                fast &= !BIG(dm[j][l], E16);
+                df[j][l] = fl(dm[j][l]);
+            }
+        for (j = 0; j < 4; j++)
+            for (l = 0; l < 4; l++) {
+                cm[j][l] = m[QWI(q + 3u + j) + l];
+                fast &= !BIG(cm[j][l], E16);
+                lf[j][l] = fl(cm[j][l]);
+            }
+        c11 = vu_xmul(cm[0][3], VU_ONE);                  /* vf11.w */
+        for (j = 0; j < k; j++) {
+            const uint32_t *N = m + (nrm + j) * 4u;
+            uint32_t *cv = m + (col + j) * 4u;
+            if (fast && !BIG(N[0], E16) && !BIG(N[1], E16) &&
+                    !BIG(N[2], E16) && !BIG(cv[0], E60) && !BIG(cv[1], E60) &&
+                    !BIG(cv[2], E60)) {
+                float nx = fl(N[0]), ny = fl(N[1]), nz = fl(N[2]), Mf[4];
+                for (l = 0; l < 4; l++) {
+                    float d = FZ(FZ(FZ(df[0][l] * nx) + df[1][l] * ny) +
+                                 df[2][l] * nz);
+                    Mf[l] = d > 0.0f ? d : 0.0f;
+                }
+                for (l = 0; l < 3; l++) {
+                    float o = FZ(FZ(FZ(FZ(FZ(lf[0][l] * Mf[0]) +
+                                          lf[1][l] * Mf[1]) +
+                                       lf[2][l] * Mf[2]) +
+                                    lf[3][l] * Mf[3]) + fl(cv[l]) * 1.0f);
+                    cv[l] = o <= 255.0f ? fb(o) : 0x437f0000u;
+                }
+            } else {
+                for (l = 0; l < 4; l++)
+                    M[l] = vu_fmax(vu_xmadd(vu_xmadd(vu_xmul(dm[0][l], N[0]),
+                                                     dm[1][l], N[1]),
+                                            dm[2][l], N[2]), 0u);
+                for (l = 0; l < 3; l++) {
+                    uint32_t a = vu_xmul(cm[0][l], M[0]);
+                    a = vu_xmadd(a, cm[1][l], M[1]);
+                    a = vu_xmadd(a, cm[2][l], M[2]);
+                    a = vu_xmadd(a, cm[3][l], M[3]);
+                    cv[l] = vu_fmin(vu_xmadd(a, cv[l], VU_ONE), 0x437f0000u);
+                }
+            }
+            cv[3] = vu_fmin(c11, 0x437f0000u);
+        }
+        /* vertex k (lit, not stored) and the normals after it */
+        {
+            const uint32_t *N = m + (nrm + k) * 4u, *N1 = N + 4;
+            const uint32_t *cv = m + (col + k) * 4u;
+            for (l = 0; l < 4; l++) {
+                M[l] = vu_fmax(vu_xmadd(vu_xmadd(vu_xmul(dm[0][l], N[0]),
+                                                 dm[1][l], N[1]),
+                                        dm[2][l], N[2]), 0u);
+                D1[l] = vu_xmadd(vu_xmadd(vu_xmul(dm[0][l], N1[0]),
+                                          dm[1][l], N1[1]), dm[2][l], N1[2]);
+            }
+            for (l = 0; l < 4; l++) {
+                acc[l] = vu_xmul(cm[0][l], M[0]);
+                acc[l] = vu_xmadd(acc[l], cm[1][l], M[1]);
+                acc[l] = vu_xmadd(acc[l], cm[2][l], M[2]);
+                acc[l] = vu_xmadd(acc[l], cm[3][l], M[3]);
+                out[l] = l < 3 ? vu_xmadd(acc[l], cv[l], VU_ONE) : c11;
+            }
+            setvq(vu, 10, cv);
+            setvq(vu, 12, N1 + 4);
+        }
+        for (j = 0; j < 3; j++)
+            setvq(vu, 1 + (int)j, dm[j]);
+        for (j = 0; j < 4; j++)
+            setvq(vu, 4 + (int)j, cm[j]);
+    }
+    setvq(vu, 8, D1);
+    setvq(vu, 9, M);
+    setvq(vu, 11, out);
+    setvq(vu, 13, m + (col + k - 1u) * 4u);
+    memcpy(vu->acc.u, acc, 16);
+    vu->i = 0x437f0000u;
+    vu->vi[1] = (uint16_t)(vi1 + 1u);
+    vu->vi[2] = 0;
+    vu->vi[4] = vi4;
+    vu->vi[5] = (uint16_t)q;
+    vu->vi[6] = (uint16_t)(q + 3u);
+    vu->vi[7] = (uint16_t)(nl - L);
+    vu->vi[8] = (uint16_t)(col0 + k + 1u);
+    vu->vi[9] = (uint16_t)(col0 + k);
+    vu->vi[10] = (uint16_t)(nrm0 + k + 3u);
+    vu->vi[11] = (uint16_t)(pos0 + k + 5u);
+    vu->cycle = c0 + LLC_0 + 6u * F + L * (LLC_L + LLC_V * k) + 10u * k;
+    vu->q_ready = vu->cycle - 10u * k - LLC_Q;
+    vu->p_ready = vu->cycle - 10u * k - LLC_P;
+    vu->budget -= (int32_t)(F - 1u + L * (k - 1u) + L - 1u + k - 1u);
+    vu->tpc = ((uint32_t)vi4 * 8u) & vu->micro_mask;
+    return VU_RET_JUMP;
+}
+
+/* ---- BLEND_W2_NORMAL (library 0x13a40) ---------------------------------
+ *
+ * Skinning with two bones a vertex, positions and normals in place. Batch
+ * header: +0.x count n, +1.x positions, +1.y normals; qword 75: .x the
+ * weights (x, y), .y the bone numbers (x, y), both from TOP, .w the first
+ * bone's matrix (4 qwords each). Per vertex:
+ *   P = (Mx P) * w.x + (My P) * w.y,  N = Mx N (no translation).
+ * The bone's address is trunc(base + number * 4.000001): the product is at
+ * least 4 * number and less than one more.
+ */
+static int nat_blend_w2_normal(VUState *vu)
+{
+    uint32_t *m = vu->mem.w;
+    const uint32_t c0 = vu->cycle;
+    const uint16_t vi1 = vu->vi[1], vi3 = vu->vi[3];
+    const uint32_t hdr = QWI(vi3), par = QWI(75);
+    const uint16_t pos0 = (uint16_t)m[QWI(vi3 + 1u)];
+    const uint16_t nrm0 = (uint16_t)m[QWI(vi3 + 1u) + 1];
+    const uint16_t idx0 = (uint16_t)(m[par + 1] + vi3);
+    const uint16_t wgt0 = (uint16_t)(m[par] + vi3);
+    const uint16_t bb = (uint16_t)m[par + 3], vi4 = (uint16_t)m[QWI(vi1)];
+    const int n = (int16_t)m[hdr];
+    const uint32_t pos = pos0 & 0x3ffu, nrm = nrm0 & 0x3ffu;
+    const uint32_t idx = idx0 & 0x3ffu, wgt = wgt0 & 0x3ffu;
+    uint32_t seen[8], bad[8], j, l, hi = 0, N, X, idx_z, idx_w;
+    uint32_t oldp[4], oldn[4], a16[4], a17[4], M[4][4], acc[4], v21[4];
+    uint32_t f5, r, q;
+
+    if (vu->data_mask != 0x3fffu || n < 1 || n > 500 || bb > 1023u)
+        return VU_NATIVE_DECLINE;
+    N = (uint32_t)n;
+    /* what it reads past the batch is read after the loop here: from three
+     * vertices on that sees the same stores */
+    X = N < 3u ? 2u : 0u;
+    if (pos + N + 2u > 1024u || nrm + N + 2u > 1024u || idx + N + 2u > 1024u ||
+            wgt + N + 2u > 1024u || !disj(pos, N + X, nrm, N + X) ||
+            !disj(pos, N + X, idx, N + X) || !disj(pos, N + X, wgt, N + X) ||
+            !disj(nrm, N + X, idx, N + X) || !disj(nrm, N + X, wgt, N + X) ||
+            vu->budget < (int32_t)N)
+        return VU_NATIVE_DECLINE;
+    for (j = 0; j < N; j++) {
+        const uint32_t x = m[(idx + j) * 4u], y = m[(idx + j) * 4u + 1];
+        if (x > 255u || y > 255u)
+            return VU_NATIVE_DECLINE;
+        hi = x > hi ? x : hi;
+        hi = y > hi ? y : hi;
+    }
+    if (bb + 4u * hi + 4u > 1024u || !disj(bb, 4u * hi + 4u, pos, N) ||
+            !disj(bb, 4u * hi + 4u, nrm, N) || !settle(vu, c0 + 50u))
+        return VU_NATIVE_DECLINE;
+
+    memset(seen, 0, sizeof seen);
+    memset(bad, 0, sizeof bad);
+    idx_z = m[idx * 4u + 2];
+    idx_w = m[idx * 4u + 3];
+    memcpy(oldp, m + (pos + N - 1u) * 4u, 16);
+    memcpy(oldn, m + (nrm + N - 1u) * 4u, 16);
+    for (j = 0; j < N; j++) {
+        const uint32_t *b = m + (idx + j) * 4u, *w = m + (wgt + j) * 4u;
+        const uint32_t bx = b[0], by = b[1];
+        const uint32_t *mx = m + (bb + 4u * bx) * 4u;
+        const uint32_t *my = m + (bb + 4u * by) * 4u;
+        uint32_t *pv = m + (pos + j) * 4u, *nv = m + (nrm + j) * 4u;
+        if (!(seen[bx >> 5] >> (bx & 31u) & 1u)) {
+            seen[bx >> 5] |= 1u << (bx & 31u);
+            for (l = 0; l < 16; l++)
+                if (BIG(mx[l], E40))
+                    bad[bx >> 5] |= 1u << (bx & 31u);
+        }
+        if (!(seen[by >> 5] >> (by & 31u) & 1u)) {
+            seen[by >> 5] |= 1u << (by & 31u);
+            for (l = 0; l < 16; l++)
+                if (BIG(my[l], E40))
+                    bad[by >> 5] |= 1u << (by & 31u);
+        }
+        if (j + 1u < N && !((bad[bx >> 5] >> (bx & 31u) |
+                             bad[by >> 5] >> (by & 31u)) & 1u) &&
+                !BIG(pv[0], E40) && !BIG(pv[1], E40) && !BIG(pv[2], E40) &&
+                !BIG(nv[0], E40) && !BIG(nv[1], E40) && !BIG(nv[2], E40) &&
+                !BIG(w[0], E16) && !BIG(w[1], E16)) {
+            const float x = fl(pv[0]), y = fl(pv[1]), z = fl(pv[2]);
+            const float nx = fl(nv[0]), ny = fl(nv[1]), nz = fl(nv[2]);
+            const float wx = fl(w[0]), wy = fl(w[1]);
+            for (l = 0; l < 4; l++) {
+                const float m0 = fl(mx[l]), m1 = fl(mx[4 + l]);
+                const float m2 = fl(mx[8 + l]);
+                float a = FZ(FZ(FZ(FZ(m0 * x) + m1 * y) + m2 * z) +
+                             fl(mx[12 + l]) * 1.0f);
+                a = FZ(a * wx);
+                nv[l] = fb(FZ(FZ(FZ(m0 * nx) + m1 * ny) + m2 * nz));
+                /* a second weight of 0 adds a zero */
+                if (w[1] != 0u || a == 0.0f) {
+                    const float c = FZ(FZ(FZ(FZ(fl(my[l]) * x) +
+                                             fl(my[4 + l]) * y) +
+                                          fl(my[8 + l]) * z) +
+                                       fl(my[12 + l]) * 1.0f);
+                    a = FZ(a + c * wy);
+                }
+                pv[l] = fb(a);
+            }
+        } else {
+            uint32_t P[3], Q[3];
+            memcpy(P, pv, 12);
+            memcpy(Q, nv, 12);
+            for (l = 0; l < 4; l++) {
+                r = vu_xmadd(vu_xmul(mx[l], P[0]), mx[4 + l], P[1]);
+                a16[l] = vu_xmadd(vu_xmadd(r, mx[8 + l], P[2]), mx[12 + l],
+                                  VU_ONE);
+                r = vu_xmadd(vu_xmul(my[l], P[0]), my[4 + l], P[1]);
+                a17[l] = vu_xmadd(vu_xmadd(r, my[8 + l], P[2]), my[12 + l],
+                                  VU_ONE);
+                pv[l] = vu_xmadd(vu_xmul(a16[l], w[0]), a17[l], w[1]);
+                r = vu_xmadd(vu_xmul(mx[l], Q[0]), mx[4 + l], Q[1]);
+                nv[l] = vu_xmadd(r, mx[8 + l], Q[2]);
+            }
+            vu_native_stats.exact_vtx[5]++;
+        }
+    }
+
+    /* the read-ahead: bones of vertex n, bone numbers of n + 1 */
+    f5 = vu_xitof((uint32_t)(int32_t)(int16_t)bb, 0);
+    r = vu_xadd(0u, f5);
+    for (j = 0; j < 2; j++)
+        for (l = 0; l < 2; l++) {
+            const uint32_t t = vu_xitof(m[(idx + N + j) * 4u + l], 0);
+            const uint32_t a = vu_xmadd(r, t, 0x40800002u);
+            const uint32_t i = vu_xftoi(a, 0);
+            if (j == 0) {
+                vu->vi[9 + l] = (uint16_t)i;
+            } else {
+                vu->vf[3].u[l] = t;
+                vu->vf[6].u[l] = a;
+                vu->vf[8].u[l] = i;
+            }
+        }
+    vu->vf[3].u[2] = vu_xitof(idx_z, 0);
+    vu->vf[3].u[3] = vu_xitof(idx_w, 0);
+    /* that matrix was loaded before the last vertex's stores */
+    for (j = 0; j < 4; j++) {
+        q = (vu->vi[9] + j) & 0x3ffu;
+        memcpy(M[j], q == pos + N - 1u ? oldp : q == nrm + N - 1u ? oldn :
+               m + q * 4u, 16);
+        setvq(vu, 12 + (int)j, M[j]);
+    }
+    {
+        const uint32_t *nv = m + (nrm + N) * 4u;
+        for (l = 0; l < 4; l++) {
+            acc[l] = vu_xmadd(vu_xmul(M[0][l], nv[0]), M[1][l], nv[1]);
+            v21[l] = vu_xmadd(acc[l], M[2][l], nv[2]);
+        }
+    }
+    setvq(vu, 1, m + (idx + N + 1u) * 4u);
+    setvf(vu, 5, f5, f5, f5, f5);
+    setvq(vu, 16, a16);
+    setvq(vu, 17, a17);
+    setvq(vu, 20, m + (nrm + N + 1u) * 4u);
+    setvq(vu, 21, v21);
+    setvq(vu, 22, m + (wgt + N) * 4u);
+    setvq(vu, 23, m + (pos + N) * 4u);
+    setvq(vu, 24, m + (pos + N - 1u) * 4u);
+    memcpy(vu->acc.u, acc, 16);
+    vu->i = 0x40800002u;
+    vu->vi[1] = (uint16_t)(vi1 + 1u);
+    vu->vi[2] = 0;
+    vu->vi[4] = vi4;
+    vu->vi[6] = (uint16_t)(idx0 + N + 2u);
+    vu->vi[7] = bb;
+    vu->vi[8] = (uint16_t)(pos0 + N);
+    vu->vi[13] = (uint16_t)(nrm0 + N);
+    vu->vi[14] = (uint16_t)(wgt0 + N + 1u);
+    vu->cycle = c0 + 36u + 18u * N;
+    vu->budget -= (int32_t)(N - 1u);
+    vu->tpc = ((uint32_t)vi4 * 8u) & vu->micro_mask;
+    return VU_RET_JUMP;
+}
+
 /* ---- the table ----------------------------------------------------------- */
 
 static const struct {
@@ -836,6 +1376,9 @@ static const struct {
     { 0x0b1b0, 0x0b350, "VIEWPORT_KICK_END_ARRAY",
       nat_viewport_kick_end_array },
     { 0x01120, 0x01310, "TRANS_MP", nat_trans_mp },
+    { 0x08b00, 0x08fe0, "LIGHT_LOCAL_N_INFINITE_4_NOSPEC_SHARED",
+      nat_light_local_n },
+    { 0x13a40, 0x13bf0, "BLEND_W2_NORMAL", nat_blend_w2_normal },
 };
 
 /* per block: native index + 1, 0 = none */

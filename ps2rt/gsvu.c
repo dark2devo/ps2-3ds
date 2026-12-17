@@ -151,6 +151,9 @@ static void priv_exec(uint32_t off, uint64_t v)
     gs_write_priv(off, v);
 }
 
+/* vsyncs queued by the EE, and done by the GS stage (ps2rt_gs_ahead) */
+static uint32_t ee_vsyncs, gs_vsyncs;
+
 static void vsync_exec(void)
 {
     if (dump_f)
@@ -447,7 +450,12 @@ static int q2_run(void)
         priv_exec(h->a, v);
         break;
     }
-    case R_VSYNC: vsync_exec(); break;
+    case R_VSYNC:
+        vsync_exec();
+        __atomic_store_n(&gs_vsyncs, gs_vsyncs + 1, __ATOMIC_SEQ_CST);
+        if (gs_own && __atomic_load_n(&ee_waiting, __ATOMIC_SEQ_CST))
+            rt.gs_thread->event_signal(ev_done);    /* ps2rt_gs_ahead */
+        break;
     case R_CALL: {
         gs_call_fn fn;
         memcpy(&fn, d, sizeof fn);
@@ -1409,6 +1417,36 @@ void ps2rt_gs_sync(void)
     rt_gsvu_sync();
 }
 
+/* The EE waits until the GS stage is at most n vsyncs behind it. The
+ * queues hold dozens of menu pictures (run 28): that many pictures late the
+ * buttons show, and the game writes new data over buffers the queued
+ * pictures still point to (the PS2 has read them after a picture). */
+void ps2rt_gs_ahead(uint32_t n)
+{
+    if (!threaded || !gs_own)
+        return;
+    uint32_t target = ee_vsyncs - n;
+    if ((int32_t)(__atomic_load_n(&gs_vsyncs, __ATOMIC_SEQ_CST) - target) >= 0)
+        return;
+    uint64_t t0 = rt.clock ? rt.clock() : 0;
+    q1_flush();
+    for (;;) {
+        __atomic_store_n(&ee_waiting, 1, __ATOMIC_SEQ_CST);
+        int done = (int32_t)(__atomic_load_n(&gs_vsyncs, __ATOMIC_SEQ_CST) -
+                             target) >= 0;
+        if (!done)
+            rt.gs_thread->event_wait(ev_done);
+        __atomic_store_n(&ee_waiting, 0, __ATOMIC_SEQ_CST);
+        if (done)
+            break;
+    }
+    if (rt.clock) {
+        uint64_t d = rt.clock() - t0;
+        rt.prof_ee_idle += d;
+        rt.prof_wait += d;
+    }
+}
+
 void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len)
 {
     if (!threaded) {
@@ -1600,6 +1638,7 @@ void rt_gs_vsync(void)
     }
     q1_put(R_VSYNC, 0, 0, NULL, 0);
     q1_flush();
+    ee_vsyncs++;
     ee_csr ^= GS_CSR_FIELD;             /* as the VU thread's R_VSYNC */
     ee_csr |= GS_CSR_VSINT;
     if (!(sh_priv[GS_IMR >> 4] & (1u << 11))) {
@@ -1737,6 +1776,12 @@ static void vu_run(int unit, uint32_t addr)
         v->tops = v->base + (v->dbf ? v->ofst : 0);
         if (vif_own) {
             tm_dirty = 1;
+            if ((addr == ~0u || rt.vsync_count < rt.vu1_from) &&
+                fs_skippable(addr)) {
+                fs_last_skipped = 1;
+                return;
+            }
+            fs_last_skipped = 0;
             vu_go(1, addr == ~0u ? vus[1]->tpc : addr, top, itop);
             return;
         }
@@ -3869,7 +3914,8 @@ static void chk_cmp(const VuHleBatch *b)
 
 static int vt_fast(Vif *v, const VtMdl *d)
 {
-    if (v->need || v->mode || (v->cycle >> 8 & 0xffu) != (v->cycle & 0xffu))
+    if (v->need || v->mode || (v->cycle >> 8 & 0xffu) != (v->cycle & 0xffu) ||
+        rt.vsync_count < rt.vu1_from)
         return 0;
     if (tm_dirty)
         tm_find();

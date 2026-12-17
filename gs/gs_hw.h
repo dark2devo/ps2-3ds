@@ -172,6 +172,10 @@ typedef struct GSHwBackend {
     GSHwOutVertex *(*batch)(const GSHwState *s, int nv, int ni, uint16_t **idx,
                             uint32_t *base, GSHwXform *xf);
     void (*batch_done)(int nv, int ni);
+    /* Optional: the top left w x h pixels of a target as a texture of that
+     * size (GS alpha, as tex_create's), copied by the GPU; the back end's
+     * own, valid until the next call. NULL: the target is downloaded. */
+    void *(*target_tex)(void *target, int w, int h);
 } GSHwBackend;
 
 /* Strips a back end transforms itself (its own vertex shader: a VU1
@@ -221,7 +225,7 @@ enum { GSHW_TT_LOOKUP, GSHW_TT_HASH, GSHW_TT_COMPARE, GSHW_TT_RAW, GSHW_TT_CONVE
 typedef struct GSHwStats {
     uint64_t prims, tris, state_builds;
     uint64_t tex_hits, tex_misses, tex_bytes, tex_evictions;
-    uint64_t downloads, uploads;
+    uint64_t downloads, uploads, target_copies;
     uint64_t rb_texture, rb_clut, rb_local_host, rb_local_local, wr_host_local, wr_local_local;
     uint64_t approx[GSHW_APPROX_COUNT];   /* primitives per GSHW_APPROX_ bit */
     /* Texture lookups (one per state build with TME): hits at the same

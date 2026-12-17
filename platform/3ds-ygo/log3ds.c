@@ -12,8 +12,8 @@
  * sdmc_write asks the file's size before every append: a second request
  * per write); the offset is kept here.
  *
- * The file is made long ahead of the text (RESERVE, 1 MB, then 1 MB more
- * whenever the text reaches it), so a log write never makes the file grow
+ * The file is made long ahead of the text (RESERVE_FIRST, 4 MB, then 1 MB
+ * more whenever the text reaches it), so a log write never makes the file grow
  * (no cluster allocation in the FAT per write). The reserve is a size
  * change (ftruncate: FSFILE_SetSize, which on FAT allocates the clusters
  * without writing them; run 11's 4 MB of newlines took 97 s at boot), so
@@ -45,6 +45,10 @@
 
 #define RING_SIZE (256u * 1024u)        /* power of two */
 #define RESERVE (1024u * 1024u)         /* the file's length ahead of the text */
+/* at boot: one size change in about three takes 12 s (the card's free
+ * clusters searched), and the game's disc reads wait for it (run 28 stood
+ * still for 11 s at 2 MB) */
+#define RESERVE_FIRST (4u * RESERVE)
 #define FLUSH_S 5                       /* seconds between writes */
 #define TICKS_PER_MS ((u64)SYSCLOCK_ARM11 / 1000u)
 
@@ -111,6 +115,8 @@ static int reserve(u32 need)
     if (need <= s_file_size || s_no_reserve)
         return 1;
     u32 to = (need + RESERVE - 1) / RESERVE * RESERVE;
+    if (to < RESERVE_FIRST)
+        to = RESERVE_FIRST;
     u64 t0 = svcGetSystemTick();
     u32 from = s_file_size;
     int ok = ftruncate(s_fd, (off_t)to) == 0;

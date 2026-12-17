@@ -70,6 +70,8 @@ typedef struct Ps2rtConfig {
     int         draw_hidden;    /* 1: draw camera views no one sees (hle_view.c) */
     int         no_vif_thread;  /* 1: VIF1 parsed on the EE thread (gsvu.c) */
     int         no_vif_models;  /* 1: model batches run their VU1 program */
+    uint32_t    vu1_from;       /* a test's way to a late scene: VU1 programs
+                                 * that only draw are not run before this vsync */
     int         no_vif_cache;   /* 1: VIF1 parses model data each time (gsvu.c) */
     /* 1: draw every second picture only (docs/ygo/perf.md, "Frame skip"):
      * VU1 programs that never wrote SIGNAL, FINISH or LABEL are not run
@@ -90,6 +92,9 @@ int ps2rt_run(const Ps2rtConfig *cfg);
  * runs fn(a copy of data) on the GS side after that work (the present,
  * which belongs to the thread that draws) */
 void ps2rt_gs_sync(void);
+/* with the GS stage on its own thread: waits until it is at most n vsyncs
+ * behind the EE */
+void ps2rt_gs_ahead(uint32_t n);
 /* the platform is about to show a new picture (once per game frame): 0 if
  * it should not, with frameskip on (the frame on display had VU1 work
  * skipped; the previous picture stays). Always 1 with frameskip off. */

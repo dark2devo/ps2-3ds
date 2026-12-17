@@ -161,7 +161,7 @@ extern const uint32_t vu_lib_npairs;
  * is entered at its start. vu_native_mode: 0 off, 1 on (default), 2 check
  * (run both, compare the final state and the XGKICKed packets, keep the
  * recompiled result; differences go to stderr and the stats). */
-#define VU_NATIVE_N        4
+#define VU_NATIVE_N        6
 #define VU_NATIVE_DECLINE  (-1)  /* the case is outside the native code */
 typedef int (*VUNativeFn)(VUState *vu);
 typedef struct VUNativeStats {

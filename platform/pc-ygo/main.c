@@ -483,6 +483,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--draw-hidden")) cfg.draw_hidden = 1;
         else if (!strcmp(a, "--no-vif-thread")) cfg.no_vif_thread = 1;
         else if (!strcmp(a, "--no-vif-models")) cfg.no_vif_models = 1;
+        else if (!strcmp(a, "--vu1-from") && v) cfg.vu1_from = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(a, "--no-vif-cache")) cfg.no_vif_cache = 1;
         else if (!strcmp(a, "--q1kb") && v) {
             cfg.q1_bytes = (uint32_t)atoi(v) << 10;

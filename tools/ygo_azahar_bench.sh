@@ -13,6 +13,7 @@
 #   afterwards, also when the run fails or is interrupted
 # - Azahar's tick counter is emulated time, so the numbers do not depend
 #   on how fast the PC is (the global cpu_clock_percentage must be 100)
+# - INPUT=file: another input script in place of the Free Battle one
 # - the run's log is kept as build-ygo/bench/log.txt
 # Refuses when Azahar is already running (KILL=1 closes it first).
 set -euo pipefail
@@ -76,13 +77,17 @@ done
 mv "$SD/ygocmc_save" "$ASIDE/ygocmc_save"
 cp -r "$ASIDE/ygocmc_save" "$SD/ygocmc_save"
 
-{ echo threads=2; echo "prof=${PROF:-1}"; echo "vsyncs=$vsyncs"; for l in "$@"; do echo "$l"; done; } \
+{ echo threads=2; echo "prof=${PROF:-1}"; echo "vsyncs=$vsyncs"; echo pace=0; for l in "$@"; do echo "$l"; done; } \
     > "$SD/ygocmc_config.txt"
-cp platform/pc-ygo/scripts/freebattle_psv.txt "$SD/ygocmc_input.txt"
-# the duel: CROSS through the dialogue and the order cards (to ~9400), then
-# capsules are summoned: the battle itself
-for ((v = 7000; v < 16000; v += 100)); do echo "$v 4000"; echo "$((v + 10)) 0"; done \
-    >> "$SD/ygocmc_input.txt"
+if [ -n "${INPUT:-}" ]; then
+    cp "$INPUT" "$SD/ygocmc_input.txt"
+else
+    cp platform/pc-ygo/scripts/freebattle_psv.txt "$SD/ygocmc_input.txt"
+    # the duel: CROSS through the dialogue and the order cards (to ~9400), then
+    # capsules are summoned: the battle itself
+    for ((v = 7000; v < 16000; v += 100)); do echo "$v 4000"; echo "$((v + 10)) 0"; done \
+        >> "$SD/ygocmc_input.txt"
+fi
 
 clear_shaders
 t0=$(date +%s)

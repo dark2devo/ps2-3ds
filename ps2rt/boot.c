@@ -312,6 +312,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.q1_bytes = cfg->q1_bytes;
     rt.no_vif_cache = cfg->no_vif_cache;
     rt.no_vif_models = cfg->no_vif_models;
+    rt.vu1_from = cfg->vu1_from;
     rt.no_vif_thread = cfg->no_vif_thread;
     rt.draw_hidden = cfg->draw_hidden;
     rt.q2_bytes = cfg->q2_bytes;
