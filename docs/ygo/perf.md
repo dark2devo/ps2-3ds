@@ -2563,3 +2563,14 @@ Azahar, core 1 at 80 %, before -> after, vsync/s: Area 1 70.8 -> 80.3, arena
 battle: GS 15.4 -> 13.5, VU 15.1 -> 9.8. `vucore=1` (the GS thread on core 2):
 Area 1 87.1, arena 85.2, zoom 54.1, battle 71.5; to be judged on the console,
 where the GS thread waits for memory.
+
+### Run 31 (console, build of 3f53dae)
+
+The battle at the same load (200-250 HLE batches a vsync), vsync/s median:
+run 29 35.5, 31A 38.6, 31B (`vucore=1`, the GS thread on core 2) 39.4;
+250-300: 31.8, 34.6, 35.8. The GS thread no longer waits for nothing (31A 2 %
+idle, 31B 20 %), but the GPU's busy time a frame went 16 -> 41 ms (GX queue
+not empty: 29 % -> 80 % of the time), in every 3D scene, about 9 ms a kick
+against 1.6. `abtest=N` switches between the three suspects (kept models in
+the GPU's memory, 32-draw kicks, the new chains) every N seconds in one run.
+

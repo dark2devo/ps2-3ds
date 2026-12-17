@@ -157,6 +157,8 @@ extern int vu_hle_flat;
  * (LIGHT runs past its colours into them) are left to it. 0: taken, with
  * the normals as they were sent (a GPU back end) */
 extern int vu_hle_exact;
+/* 0: one-strip chains (VU_HLE_ONE) run as microcode */
+extern int vu_hle_one;
 extern VuHleStats vu_hle_stats;
 /* where a captured batch goes (mode 1); NULL: nowhere */
 extern void (*vu_hle_emit)(const VuHleBatch *b);

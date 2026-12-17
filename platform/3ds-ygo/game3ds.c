@@ -1079,11 +1079,32 @@ static void report_gst(const Snap *a, const Snap *b, const char *what,
  * time (avg, max: gs_pica.c, its GX queue not empty) and the CPU time
  * citro3d saw between frame begin and end; "GPU busy" is the busy time
  * over wall time; "kicks" are pieces of frames sent before their end */
+/* "abtest=N": every N seconds the next of 8 settings, to compare them in
+ * one run on the console: bit 0 kept models drawn from the GPU's copy,
+ * bit 1 kicks every 32 draws (else 12), bit 2 the one-strip chains and
+ * lit models with their normals as sent (else as microcode); the gpu time
+ * line says which was on in its second ("ab N"; a second right after a
+ * change has both) */
+static int s_abtest, s_ab_sec, s_ab_var = 7;
+static void ab_apply(int v)
+{
+    s_ab_var = v;
+    gs_pica_set_pool(v & 1);
+    gs_pica_set_kick(v & 2 ? 32 : 12);
+    vu_hle_one = (v >> 2) & 1;
+    vu_hle_exact = !(v & 4);
+}
+
 static void report_gpu(const Snap *a, const Snap *b, const char *what,
                        double wall)
 {
     if (!s_hw)
         return;
+    if (s_abtest > 0 && what[0] == 'l') {
+        printf("  ab %d\n", s_ab_var);
+        if (++s_ab_sec % s_abtest == 0)
+            ab_apply((s_ab_var + 1) & 7);
+    }
     uint64_t n = b->pica.gpu_timed - a->pica.gpu_timed;
     if (!n)
         return;
@@ -1601,7 +1622,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "mip=0": no mipmaps for the game's textures (gs_pica.c, tex_create);
      * "gpumodels=0": kept models' vertices copied every frame, not drawn
      * from the GPU's copy (gs_pica.c, pool_at); "kick=N": a piece of the
-     * frame to the GPU every N draws (32; 12 until run 30);
+     * frame to the GPU every N draws (32; 12 until run 30); "abtest=N":
+     * 8 settings in turn, N seconds each (report_gpu);
      * "vunative=0" runs the hot VU1 modules as recompiled instead of the
      * hand-written C (docs/ygo/vu-microcode.md, "Native modules"),
      * "vunative_from=V" switches them on at vsync V; "vuhle=0" runs the
@@ -1682,6 +1704,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_mip = atoi(line + 4) != 0;
             else if (!strncmp(line, "gpumodels=", 10))
                 gs_pica_set_pool(atoi(line + 10) != 0);
+            else if (!strncmp(line, "abtest=", 7))
+                s_abtest = atoi(line + 7);
             else if (!strncmp(line, "kick=", 5))
                 gs_pica_set_kick(atoi(line + 5));
             else if (!strncmp(line, "hletest=", 8))

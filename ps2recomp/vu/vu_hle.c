@@ -40,6 +40,7 @@ int vu_hle_mode;
 int vu_hle_clipcheck = 1;
 int vu_hle_flat = 1;
 int vu_hle_exact = 1;
+int vu_hle_one = 1;
 VuHleStats vu_hle_stats;
 void (*vu_hle_emit)(const VuHleBatch *b);
 int vu_hle_pending;
@@ -694,7 +695,7 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
     }
     if (k + 1 >= 10 || L[k + 1] != LIB_ENDSTAGE)
         return 0;
-    if (L[k] == LIB_VKE && clip != 1)
+    if (L[k] == LIB_VKE && clip != 1 && vu_hle_one)
         kind |= VU_HLE_ONE;
     else if (L[k] != LIB_VKEA || clip == 2)
         return 0;
