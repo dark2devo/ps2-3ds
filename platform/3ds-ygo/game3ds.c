@@ -1130,6 +1130,10 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
                (unsigned long long)(b->pica.hle_culled - a->pica.hle_culled),
                (unsigned long long)(b->pica.hle_tclip - a->pica.hle_tclip),
                (unsigned long long)(b->pica.hle_tdrop - a->pica.hle_tdrop));
+    if (b->pica.pool_models)
+        printf("  model vertices with the GPU so far: %lu models, %lu vertices now, begun anew %lu times\n",
+               (unsigned long)b->pica.pool_models, (unsigned long)b->pica.pool_verts,
+               (unsigned long)b->pica.pool_resets);
 }
 
 static void report(const Snap *a, const Snap *b, const char *what, int row)
@@ -1595,6 +1599,9 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * 0.8 x 1); "texmax=N" (textures above N texels are box-filtered to half
      * to N; default 256 with res=native, 0 = no limit with res=full);
      * "mip=0": no mipmaps for the game's textures (gs_pica.c, tex_create);
+     * "gpumodels=0": kept models' vertices copied every frame, not drawn
+     * from the GPU's copy (gs_pica.c, pool_at); "kick=N": a piece of the
+     * frame to the GPU every N draws (32; 12 until run 30);
      * "vunative=0" runs the hot VU1 modules as recompiled instead of the
      * hand-written C (docs/ygo/vu-microcode.md, "Native modules"),
      * "vunative_from=V" switches them on at vsync V; "vuhle=0" runs the
@@ -1673,6 +1680,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 texmax = atoi(line + 7);
             else if (!strncmp(line, "mip=", 4))
                 want_mip = atoi(line + 4) != 0;
+            else if (!strncmp(line, "gpumodels=", 10))
+                gs_pica_set_pool(atoi(line + 10) != 0);
+            else if (!strncmp(line, "kick=", 5))
+                gs_pica_set_kick(atoi(line + 5));
             else if (!strncmp(line, "hletest=", 8))
                 hle_test = atoi(line + 8);
             else if (!strncmp(line, "hleband=", 8))

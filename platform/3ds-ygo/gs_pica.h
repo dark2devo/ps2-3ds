@@ -40,6 +40,7 @@ typedef struct GSPicaStats {
     /* VU1 chain batches drawn by the HLE program, their vertices, those
      * handed back (drawn as packets), uniform uploads */
     uint64_t hle_batches, hle_verts, hle_fallback, hle_unif;
+    uint32_t pool_models, pool_verts, pool_resets;   /* kept models' vertices (be_hle) */
     uint64_t hle_outside;          /* batches leaving the target */
     uint64_t hle_culled;           /* of which nothing was inside */
     uint64_t hle_tclip, hle_tdrop; /* their triangles clipped, dropped */
@@ -48,6 +49,8 @@ void gs_pica_stats_reset_max(void);
 /* mipmaps for the game's textures of 32x32 and up (default on; before
  * gs_pica_init) */
 void gs_pica_set_mip(int on);
+void gs_pica_set_pool(int on);      /* kept models drawn from the GPU's copy */
+void gs_pica_set_kick(int draws);   /* a piece of the frame to the GPU every N draws */
 /* hardware tests of the VU HLE path: 1 its draws left out, 2 texgen off,
  * 3 no clipping to the target, 4 batches leaving the target as packets */
 void gs_pica_set_hle_test(int t);

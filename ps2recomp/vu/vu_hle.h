@@ -69,14 +69,8 @@ typedef struct VuHleVtx {
     uint32_t st[3];
 } VuHleVtx;
 
-/* a captured batch: this header, ns GIF tag templates (4 words each),
- * then nv vertices. The strips are consecutive: strip t has the NLOOP of
- * its tag (low 15 bits of word 0) vertices. Parameters as VU words. */
-typedef struct VuHleBatch {
-    uint32_t size;           /* bytes, everything; a multiple of 16 */
-    uint16_t kind, ns;       /* kind: VU_HLE_* */
-    uint16_t nv, clip;       /* clip: the chain had the clip stage */
-    uint32_t vf18w;          /* VIEWPORT's ST.w of even vertices */
+/* a chain's parameters, as VU words */
+typedef struct VuHlePar {
     uint32_t mat[4][4];      /* qwords 4..7: clip = mat * (p, 1); with
                                 VU_HLE_MV qwords 0..3, eye = mat * (p, 1) */
     uint32_t cscale[4];      /* qword 29: colour scale after the light */
@@ -90,24 +84,51 @@ typedef struct VuHleBatch {
     uint32_t tmat[4][4];     /* qwords 16..19: the texture matrix */
     uint32_t tgm[4][4];      /* qwords 20..23: TEXGEN_SPHERICAL's matrix */
     uint32_t ctag[4];        /* VU_HLE_CULL: qword 25, a triangle's GIF tag */
+    uint32_t serial, pad[3]; /* the receiver's: new with every set of them */
+} VuHlePar;
+
+/* a model whose vertices are kept (gsvu.c, VtMdl) */
+typedef struct VuHleMdl {
+    float box[6];            /* the vertices' middle and half extent, x y z */
+    uint32_t cnt;            /* how many there are */
+    uint32_t gpu;            /* the GS back end's: where it keeps them; 0 when made */
+} VuHleMdl;
+
+/* a captured batch: this header, the parameters if npar (else they are the
+ * ones of the last batch that had them), ns GIF tag templates (4 words
+ * each), then nv vertices. The strips are consecutive: strip t has the
+ * NLOOP of its tag (low 15 bits of word 0) vertices. */
+typedef struct VuHleBatch {
+    uint32_t size;           /* bytes, everything; a multiple of 16 */
+    uint16_t kind, ns;       /* kind: VU_HLE_* */
+    uint16_t nv;
+    uint8_t  clip, npar;     /* clip: the chain had the clip stage */
+    uint32_t vf18w;          /* VIEWPORT's ST.w of even vertices */
     union {
         struct {
+            const VuHlePar *par;    /* vu_hle.c's, then the receiver's copy
+                                       (vu_hle_take) */
             const VuHleVtx *vx;     /* the vertices are here, not behind the
                                        tags (vu_hle_model); else NULL */
-            const float *box;       /* their middle and half extent, x y z */
+            VuHleMdl *mdl;          /* with vx */
         };
-        uint8_t pad[16];
+        uint8_t pad[sizeof(void *) == 4 ? 16 : 32];
     };
-} VuHleBatch;                 /* 576 bytes */
+} VuHleBatch;
 
 static inline const uint32_t *vu_hle_tags(const VuHleBatch *b)
 {
-    return (const uint32_t *)(const void *)(b + 1);
+    return (const uint32_t *)(const void *)((const uint8_t *)(b + 1) +
+                                            (b->npar ? sizeof(VuHlePar) : 0));
 }
 static inline const VuHleVtx *vu_hle_vtx(const VuHleBatch *b)
 {
     return b->vx ? b->vx : (const VuHleVtx *)(const void *)(vu_hle_tags(b) + 4u * b->ns);
 }
+/* the receiver of a batch (of every one, in order): its parameters */
+void vu_hle_take(VuHleBatch *b);
+/* the next batch has its parameters with it, whatever the last one had */
+void vu_hle_par_reset(void);
 
 typedef struct VuHleStats {
     uint32_t runs, verts;            /* taken over */
@@ -151,7 +172,7 @@ extern VuHleTmpl vu_hle_last;
  * the parameters now in VU memory: cnt vertices at vx, n and ns as its
  * header has them. 0: not done (run the program) */
 int vu_hle_model(VUState *vu, const VuHleTmpl *t, uint32_t top, uint32_t n,
-                 uint32_t ns, uint32_t cnt, const VuHleVtx *vx, const float *box);
+                 uint32_t ns, const VuHleVtx *vx, VuHleMdl *mdl);
 /* vu_exec, returning: the check of a chain run in mode 2 */
 extern int vu_hle_pending;
 void vu_hle_end(void);

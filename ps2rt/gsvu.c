@@ -190,8 +190,9 @@ static void hle_kick(void *user, const uint32_t *qw, uint32_t n)
     kick_exec((const uint8_t *)(const void *)qw, n, 0);
 }
 
-static void hle_exec(const VuHleBatch *b)
+static void hle_exec(VuHleBatch *b)
 {
+    vu_hle_take(b);
     if (gs_hw_hle_hook && !dump_f) {
         uint64_t t0 = prof_t0();
         int ok = gs_hw_hle_hook(b);
@@ -443,7 +444,7 @@ static int q2_run(void)
         tkh_n = h->a < GS_TRX_HINTS ? h->a : GS_TRX_HINTS;
         memcpy(tkh, d, tkh_n * 16u);
         break;
-    case R_HLE: hle_exec((const VuHleBatch *)(const void *)d); break;
+    case R_HLE: hle_exec((VuHleBatch *)(uintptr_t)d); break;
     case R_PRIV: {
         uint64_t v;
         memcpy(&v, d, 8);
@@ -1219,7 +1220,7 @@ static void hle_emit(const VuHleBatch *b)
     } else if (threaded) {
         hle_queue(b);
     } else {
-        hle_exec(b);
+        hle_exec((VuHleBatch *)(uintptr_t)b);
     }
 }
 
@@ -3106,7 +3107,7 @@ typedef struct VcEnt {
     uint32_t stale;             /* set by the VU thread: the memory differs */
     struct { uint32_t off, len, call, mask; uint8_t has_mask, use; } seg[VC_SEGS];
     const uint8_t *copy;        /* NULL: not learnt */
-    const struct VtMdl *mdl;    /* (vif_own) or NULL */
+    struct VtMdl *mdl;    /* (vif_own) or NULL */
     uint32_t samp[VC_SAMPLES][4];
 } VcEnt;
 
@@ -3114,15 +3115,15 @@ typedef struct VcRef {          /* an R_VIFREF's data, after the VrState */
     const uint8_t *copy, *live; /* live: the game's memory, to compare */
     uint32_t live_n;
     uint32_t *stale;
-    const struct VtMdl *mdl;    /* R_VIFTREF */
+    struct VtMdl *mdl;    /* R_VIFTREF */
 } VcRef;
 
 /* a model batch (vt_mdl): its vertices as the chain's capture would have
  * them, made once from the copy; behind it cnt VuHleVtx */
 typedef struct VtMdl {
-    uint32_t cnt, n, ns, call, mask;
+    uint32_t n, ns, call, mask;
     uint16_t pos, nrm, col, stq;    /* where it unpacks them, from TOP */
-    float    box[6];                /* middle, half extent */
+    VuHleMdl m;
 } __attribute__((aligned(16))) VtMdl;
 
 static VcEnt *vc_tab;
@@ -3679,7 +3680,8 @@ static uint32_t vt_mdl(const uint32_t *c, uint32_t nw, VtMdl *d)
             return 0;
     if (!d)
         return cnt;
-    d->cnt = cnt;
+    d->m.cnt = cnt;
+    d->m.gpu = 0;
     d->n = *hd & 0xffu;
     d->ns = *hd >> 8 & 0xffu;
     d->call = call;
@@ -3708,8 +3710,8 @@ static uint32_t vt_mdl(const uint32_t *c, uint32_t nw, VtMdl *d)
         }
     }
     for (int a = 0; a < 3; a++) {
-        d->box[a] = (lo[a] + hi[a]) * 0.5f;
-        d->box[3 + a] = (hi[a] - lo[a]) * 0.5f;
+        d->m.box[a] = (lo[a] + hi[a]) * 0.5f;
+        d->m.box[3 + a] = (hi[a] - lo[a]) * 0.5f;
     }
     return cnt;
 }
@@ -4019,7 +4021,7 @@ static VuHleBatch *chk_b;
 static uint32_t chk_n, chk_bad;
 static void chk_keep(const VuHleBatch *b)
 {
-    static uint32_t buf[(sizeof(VuHleBatch) + 16u * VU_HLE_MAXS) / 4u];
+    static uint32_t buf[(sizeof(VuHleBatch) + sizeof(VuHlePar) + 16u * VU_HLE_MAXS) / 4u];
     memcpy(buf, b, b->size);
     chk_b = (VuHleBatch *)(void *)buf;
 }
@@ -4028,7 +4030,7 @@ static void chk_cmp(const VuHleBatch *b)
     const VuHleBatch *k = chk_b;
     chk_n++;
     if (!k || k->kind != b->kind || k->ns != b->ns || k->nv != b->nv || k->clip != b->clip ||
-        memcmp(&k->vf18w, &b->vf18w, offsetof(VuHleBatch, vx) - offsetof(VuHleBatch, vf18w)) ||
+        k->vf18w != b->vf18w || !k->npar || !b->npar || memcmp(k + 1, b + 1, sizeof(VuHlePar)) ||
         memcmp(vu_hle_tags(k), vu_hle_tags(b), 16u * b->ns) ||
         memcmp(vu_hle_vtx(k), vu_hle_vtx(b), b->nv * sizeof(VuHleVtx)))
         if (chk_bad++ < 10)
@@ -4040,7 +4042,7 @@ static void chk_cmp(const VuHleBatch *b)
 }
 #endif
 
-static int vt_fast(Vif *v, const VtMdl *d)
+static int vt_fast(Vif *v, VtMdl *d)
 {
     if (v->need || v->mode || (v->cycle >> 8 & 0xffu) != (v->cycle & 0xffu) ||
         rt.vsync_count < rt.vu1_from)
@@ -4060,16 +4062,18 @@ static int vt_fast(Vif *v, const VtMdl *d)
     vu_hle_buf = NULL;
     vu_hle_emit = chk_keep;
     chk_b = NULL;
-    if (vu_hle_model(vus[1], t, v->tops, d->n, d->ns, d->cnt, (const VuHleVtx *)(const void *)(d + 1), d->box))
+    vu_hle_par_reset();
+    if (vu_hle_model(vus[1], t, v->tops, d->n, d->ns, (const VuHleVtx *)(const void *)(d + 1), &d->m))
         vu_hle_emit = chk_cmp;
     else
         vu_hle_emit = hle_emit;
+    vu_hle_par_reset();
     vu_hle_buf = buf;
     vu_hle_stats = st;
     return 0;
 #endif
-    if (!vu_hle_model(vus[1], t, v->tops, d->n, d->ns, d->cnt,
-                      (const VuHleVtx *)(const void *)(d + 1), d->box))
+    if (!vu_hle_model(vus[1], t, v->tops, d->n, d->ns,
+                      (const VuHleVtx *)(const void *)(d + 1), &d->m))
         return 0;
     /* what else the tag and its program leave */
     if (v->mask != d->mask) {

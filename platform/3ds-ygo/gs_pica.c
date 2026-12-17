@@ -68,8 +68,8 @@ static float s_hle_band = 1.0f;         /* the band's half-size, in target half-
 #define MAX_V (ARENA_BYTES / (int)sizeof(PV))
 #define MAX_I (3 * MAX_V * NSEG)
 #define MAX_TEX_FREE 256
-#define KICK_DRAWS 12                      /* a kick after this many draws */
-#define KICK_VERTS 6144                    /* or this many vertices */
+#define KICK_DRAWS s_kick_every                      /* a kick after this many draws */
+#define KICK_VERTS (512 * s_kick_every)                    /* or this many vertices */
 
 #define DISPLAY_TRANSFER_FLAGS                                                    \
     (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
@@ -100,8 +100,21 @@ static C3D_AttrInfo s_attr;
  * and fog), vertex format (VuHleVtx, as the VIF unpacked them) and arena;
  * the indices share s_idx. The uniforms are kept while they stay the same,
  * so consecutive batches of one object are one draw. */
-#define HARENA_BYTES (2048 * 1024)
-#define HMAX_V (HARENA_BYTES / (int)sizeof(VuHleVtx))
+#define HMAX_V 28672
+/* Behind the arena, for as long as it is not full: the vertices of the
+ * models gsvu.c keeps (VuHleMdl), each copied once and drawn from here
+ * every frame. One buffer with the arena, so that 16-bit indices reach
+ * both and a draw may mix them. Full, it is begun anew (s_pgen) at a frame
+ * begin, when the GPU is done with it, but not more often than every
+ * POOL_AGE frames: until then its models go through the arena. */
+#define VTX16 65535
+#define POOL_AGE 120u
+#define HARENA_BYTES (VTX16 * sizeof(VuHleVtx))
+static int s_pool = 1;                     /* gs_pica_set_pool */
+static int s_pused, s_pflushed, s_pfull;   /* from HMAX_V on */
+static u32 s_pgen = 1;                     /* 1..65535 */
+static u32 s_pmodels, s_presets;
+static u64 s_pat;                          /* the frame it was begun in */
 #define HLE_NU 26                          /* vec4 uniforms, from "cm" on */
 extern int (*gs_hw_hle_hook)(const VuHleBatch *b);   /* ps2rt/gsvu.c */
 static shaderProgram_s s_hprog;
@@ -155,6 +168,7 @@ static u64 s_busy_seen;
  * since the last kick */
 static int s_vflushed, s_iflushed;
 static int s_kick_draws, s_kick_verts;
+static int s_kick_every = 32;           /* gs_pica_set_kick */
 static int s_shot_pending;
 static char s_shot_path[96];
 static u32 s_combiner_key[8];
@@ -162,6 +176,9 @@ static C3D_Tex s_fogramp;              /* 256x8 L8: texel x = x (F/255) */
 static int s_combiner_ok;
 static u64 s_mip_texs;                 /* textures made with mipmaps */
 static u64 s_mip_draws[2];             /* draws with them: level 0 only, all levels */
+
+void gs_pica_set_pool(int on) { s_pool = on; }
+void gs_pica_set_kick(int draws) { s_kick_every = draws < 1 ? 1 : draws; }
 
 /* ---- tiling ---- */
 
@@ -226,6 +243,15 @@ static void frame_begin(void)
     s_in_frame = 1;
     s_used = s_iused = s_ifirst = 0;
     s_hused = s_hflushed = 0;
+    if (!s_pused) {
+        s_pused = s_pflushed = HMAX_V;
+    } else if (s_pfull && s_frames - s_pat >= POOL_AGE) {
+        s_pused = s_pflushed = HMAX_V;
+        s_pgen = s_pgen == 0xffffu ? 1 : s_pgen + 1;
+        s_pat = s_frames;
+        s_pfull = 0;
+        s_presets++;
+    }
     s_hle_on = 0;
     s_hle_cull = GPU_CULL_NONE;
     s_vflushed = s_iflushed = 0;
@@ -293,6 +319,10 @@ static void flush_arena(void)
         dcache_flush(s_harena + s_hflushed, (u32)(s_hused - s_hflushed) * sizeof(VuHleVtx));
         s_kick_verts += s_hused - s_hflushed;
         s_hflushed = s_hused;
+    }
+    if (s_pused > s_pflushed) {
+        dcache_flush(s_harena + s_pflushed, (u32)(s_pused - s_pflushed) * sizeof(VuHleVtx));
+        s_pflushed = s_pused;
     }
     if (s_iused > s_iflushed) {
         dcache_flush(s_idx + s_iflushed, (u32)(s_iused - s_iflushed) * sizeof(u16));
@@ -908,23 +938,24 @@ static void hle_compute(const VuHleBatch *b, const GSHwState *s, const GSHwHleIn
 {
     const PTarget *t = s->target;
     const unsigned k = b->kind;
+    const VuHlePar *p = b->par;
     float C[4][4];
     float kx = 2.0f * t->sx / s_rt_w, ky = 2.0f * t->sy / s_rt_h;
     float bx = (0.5f * t->sx) * (2.0f / s_rt_w) - 1.0f;
     float by = (0.5f * t->sy) * (2.0f / s_rt_h) - 1.0f;
-    float sx = fbits(b->vscale[0]), sy = fbits(b->vscale[1]), sz = fbits(b->vscale[2]);
-    float ox = fbits(b->voff[0]), oy = fbits(b->voff[1]), oz = fbits(b->voff[2]);
+    float sx = fbits(p->vscale[0]), sy = fbits(p->vscale[1]), sz = fbits(p->vscale[2]);
+    float ox = fbits(p->voff[0]), oy = fbits(p->voff[1]), oz = fbits(p->voff[2]);
     int gen = (k & VU_HLE_TEXGEN) != 0;
     /* C[j][l]: clip.l = sum_j C[j][l] * (p, 1).j; with MV, MP * (MV * p).xyz1 */
     for (int j = 0; j < 4; j++)
         for (int l = 0; l < 4; l++) {
             if (k & VU_HLE_MV) {
-                float c = j == 3 ? fbits(b->mp[3][l]) : 0.0f;
+                float c = j == 3 ? fbits(p->mp[3][l]) : 0.0f;
                 for (int i = 0; i < 3; i++)
-                    c += fbits(b->mat[j][i]) * fbits(b->mp[i][l]);
+                    c += fbits(p->mat[j][i]) * fbits(p->mp[i][l]);
                 C[j][l] = c;
             } else {
-                C[j][l] = fbits(b->mat[j][l]);
+                C[j][l] = fbits(p->mat[j][l]);
             }
         }
     /* GS window x = ox + sx * clip.x / clip.w - ofx, y alike, z = (oz + sz
@@ -941,34 +972,34 @@ static void hle_compute(const VuHleBatch *b, const GSHwState *s, const GSHwHleIn
     for (int l = 0; l < 4; l++) {
         int lit = (k & VU_HLE_LIGHT) != 0;
         for (int i = 0; i < 3; i++)
-            u[4 + i][l] = lit ? fbits(b->ldir[i][l]) : 0.0f;
+            u[4 + i][l] = lit ? fbits(p->ldir[i][l]) : 0.0f;
         for (int i = 0; i < 4; i++)
-            u[7 + i][l] = lit ? fbits(b->lcol[i][l]) : 0.0f;
-        u[11][l] = lit ? fbits(b->amb[l]) : 1.0f;
-        u[12][l] = lit ? fbits(b->emis[l]) : 0.0f;
-        u[13][l] = fbits(b->cscale[l]) * (1.0f / 255.0f);
+            u[7 + i][l] = lit ? fbits(p->lcol[i][l]) : 0.0f;
+        u[11][l] = lit ? fbits(p->amb[l]) : 1.0f;
+        u[12][l] = lit ? fbits(p->emis[l]) : 0.0f;
+        u[13][l] = fbits(p->cscale[l]) * (1.0f / 255.0f);
         if (l == 3 && (k & VU_HLE_LMAT)) {
             /* the vertices' alpha is 1: LIGHT_INFINITE_4's is constant */
-            float al = fbits(b->lcol[0][3]);
+            float al = fbits(p->lcol[0][3]);
             u[13][3] *= al > 255.0f ? 255.0f : al;
         }
     }
     /* F = 0 without FOG_LINEAR (STQ.w as TRANS leaves it) */
-    u[14][0] = s->fog && (k & VU_HLE_FOG) ? fbits(b->fog[0]) : 0.0f;
-    u[14][1] = !s->fog ? 255.0f : (k & VU_HLE_FOG) ? fbits(b->fog[1]) : 0.0f;
+    u[14][0] = s->fog && (k & VU_HLE_FOG) ? fbits(p->fog[0]) : 0.0f;
+    u[14][1] = !s->fog ? 255.0f : (k & VU_HLE_FOG) ? fbits(p->fog[1]) : 0.0f;
     u[14][2] = 1.0f / 256.0f;
     u[14][3] = 0.5f / 256.0f;
     /* tm[2] (15, 16), em[3] (17..19), nm[3] (20..22), tg[3] (23..25) */
     memset(u[15], 0, sizeof(float) * 4 * (HLE_NU - 15));
     for (int j = 0; j < 2; j++)
         for (int i = 0; i < 4; i++)
-            u[15 + j][i] = (k & VU_HLE_TEXMAT) ? fbits(b->tmat[i][j]) : (float)(i == j);
+            u[15 + j][i] = (k & VU_HLE_TEXMAT) ? fbits(p->tmat[i][j]) : (float)(i == j);
     if (gen)
         for (int j = 0; j < 3; j++)
             for (int i = 0; i < 4; i++) {
-                u[17 + j][i] = fbits(b->mat[i][j]);
-                u[20 + j][i] = i < 3 ? fbits(b->nmat[i][j]) : 0.0f;
-                u[23 + j][i] = fbits(b->tgm[i][j]);
+                u[17 + j][i] = fbits(p->mat[i][j]);
+                u[20 + j][i] = i < 3 ? fbits(p->nmat[i][j]) : 0.0f;
+                u[23 + j][i] = fbits(p->tgm[i][j]);
             }
 }
 
@@ -1185,67 +1216,69 @@ static void hle_uniforms(const float u[HLE_NU][4], int gen)
 static int hle_params_big(const VuHleBatch *b)
 {
     const unsigned k = b->kind;
-    return hle_big(&b->mat[0][0], 16) || hle_big(b->cscale, 4) ||
-           hle_big(b->vscale, 4) || hle_big(b->voff, 4) ||
-           ((k & VU_HLE_LIGHT) && (hle_big(&b->ldir[0][0], 12) || hle_big(&b->lcol[0][0], 16) ||
-                                   hle_big(b->amb, 4) || hle_big(b->emis, 4))) ||
-           ((k & VU_HLE_FOG) && hle_big(b->fog, 4)) ||
-           ((k & VU_HLE_MV) && hle_big(&b->mp[0][0], 16)) ||
-           ((k & VU_HLE_TEXGEN) && (hle_big(&b->nmat[0][0], 12) || hle_big(&b->tgm[0][0], 16))) ||
-           ((k & VU_HLE_TEXMAT) && hle_big(&b->tmat[0][0], 16));
-}
-
-static int words_eq(const uint32_t *a, const uint32_t *b, int n)
-{
-    uint32_t d = 0;
-    for (int i = 0; i < n && !d; i += 4)
-        d = (a[i] ^ b[i]) | (a[i + 1] ^ b[i + 1]) | (a[i + 2] ^ b[i + 2]) | (a[i + 3] ^ b[i + 3]);
-    return !d;
+    const VuHlePar *p = b->par;
+    return hle_big(&p->mat[0][0], 16) || hle_big(p->cscale, 4) ||
+           hle_big(p->vscale, 4) || hle_big(p->voff, 4) ||
+           ((k & VU_HLE_LIGHT) && (hle_big(&p->ldir[0][0], 12) || hle_big(&p->lcol[0][0], 16) ||
+                                   hle_big(p->amb, 4) || hle_big(p->emis, 4))) ||
+           ((k & VU_HLE_FOG) && hle_big(p->fog, 4)) ||
+           ((k & VU_HLE_MV) && hle_big(&p->mp[0][0], 16)) ||
+           ((k & VU_HLE_TEXGEN) && (hle_big(&p->nmat[0][0], 12) || hle_big(&p->tgm[0][0], 16))) ||
+           ((k & VU_HLE_TEXMAT) && hle_big(&p->tmat[0][0], 16));
 }
 
 /* b's uniforms in s_hu; 0 if the GPU cannot take its parameters. Most
- * batches (5 of 6 in the duel) have the parameters of the one before: then
- * s_hu holds them already. Only the fields b's kind reads are compared:
- * the others are whatever was in the queue. */
+ * batches have the parameters of the one before (VuHlePar's serial): then
+ * s_hu holds them already. */
 static float s_hu[HLE_NU][4];
 static struct {
     int ok;
     float ofx, ofy, zscale, sx, sy, w, h;
-    int fog;
-    VuHleBatch b;
+    int fog, kind;
+    uint32_t serial;
 } s_hup;
 
 static int hle_params(const VuHleBatch *b, const GSHwState *s, const GSHwHleInfo *h)
 {
-    const unsigned k = b->kind;
-    const VuHleBatch *p = &s_hup.b;
-    if (s_hup.ok && p->kind == b->kind && s_hup.ofx == h->ofx && s_hup.ofy == h->ofy &&
-        s_hup.zscale == h->zscale && s_hup.sx == ((const PTarget *)s->target)->sx && s_hup.sy == ((const PTarget *)s->target)->sy &&
-        s_hup.w == s_rt_w && s_hup.h == s_rt_h && s_hup.fog == (int)s->fog &&
-        words_eq(&p->mat[0][0], &b->mat[0][0], 16) && words_eq(p->cscale, b->cscale, 4) &&
-        words_eq(p->vscale, b->vscale, 4) && words_eq(p->voff, b->voff, 4) &&
-        (!(k & VU_HLE_LIGHT) ||
-         (words_eq(&p->ldir[0][0], &b->ldir[0][0], 12) &&
-          words_eq(&p->lcol[0][0], &b->lcol[0][0], 16) &&
-          words_eq(p->amb, b->amb, 4) && words_eq(p->emis, b->emis, 4))) &&
-        (!(k & VU_HLE_FOG) || words_eq(p->fog, b->fog, 4)) &&
-        (!(k & VU_HLE_MV) || words_eq(&p->mp[0][0], &b->mp[0][0], 16)) &&
-        (!(k & VU_HLE_TEXGEN) || (words_eq(&p->nmat[0][0], &b->nmat[0][0], 12) &&
-                                  words_eq(&p->tgm[0][0], &b->tgm[0][0], 16))) &&
-        (!(k & VU_HLE_TEXMAT) || words_eq(&p->tmat[0][0], &b->tmat[0][0], 16)))
+    const PTarget *t = s->target;
+    if (s_hup.ok && s_hup.serial == b->par->serial && s_hup.kind == b->kind &&
+        s_hup.ofx == h->ofx && s_hup.ofy == h->ofy &&
+        s_hup.zscale == h->zscale && s_hup.sx == t->sx && s_hup.sy == t->sy &&
+        s_hup.w == s_rt_w && s_hup.h == s_rt_h && s_hup.fog == (int)s->fog)
         return 1;
     s_hup.ok = 0;
     if (hle_params_big(b))
         return 0;
     hle_compute(b, s, h, s_hu);
     s_hu_serial++;
-    s_hup.b = *b;
+    s_hup.serial = b->par->serial;
+    s_hup.kind = b->kind;
     s_hup.ofx = h->ofx; s_hup.ofy = h->ofy; s_hup.zscale = h->zscale;
-    s_hup.sx = ((const PTarget *)s->target)->sx; s_hup.sy = ((const PTarget *)s->target)->sy;
+    s_hup.sx = t->sx; s_hup.sy = t->sy;
     s_hup.w = s_rt_w; s_hup.h = s_rt_h;
     s_hup.fog = (int)s->fog;
     s_hup.ok = 1;
     return 1;
+}
+
+/* where the GPU has the kept model m (its vertices v, nv of them used), or
+ * -1: copied there the first time */
+static int pool_at(VuHleMdl *m, const VuHleVtx *v, int nv)
+{
+    if (!m || !s_pool || nv > (int)m->cnt)
+        return -1;
+    if (m->gpu >> 16 == s_pgen)
+        return (int)(m->gpu & 0xffffu);
+    if (s_pused + (int)m->cnt > VTX16) {
+        s_pfull = 1;
+        return -1;
+    }
+    int at = s_pused;
+    qcpy(s_harena + at, v, (size_t)m->cnt * sizeof *v);
+    s_pused += (int)m->cnt;
+    m->gpu = s_pgen << 16 | (u32)at;
+    s_pmodels++;
+    return at;
 }
 
 /* a batch of a VU1 chain taken over, drawn here; 0: not (gsvu.c then
@@ -1286,7 +1319,7 @@ static int be_hle(const VuHleBatch *b)
     if (s_hle_clip) {
         if (nv > HC_V)
             goto no;
-        const int in = b->box ? hle_box(b->box, s_hu) : 0;
+        const int in = b->mdl ? hle_box(b->mdl->box, s_hu) : 0;
         if (in < 0) {
             s_hle_outside++;
             s_hle_tdrop += (u32)ni / 3u;
@@ -1336,7 +1369,12 @@ static int be_hle(const VuHleBatch *b)
         lo = 0;
         nu = nv;
     }
-    hle_need(nu + 8 * nx, ni + 18 * nx);
+    /* a kept model's vertices are with the GPU already; asked again after
+     * hle_need, whose new frame may have emptied the pool */
+    hle_need((pool_at(b->mdl, b->vx, nv) >= 0 ? 0 : nu) + 8 * nx, ni + 18 * nx);
+    const int pl = pool_at(b->mdl, b->vx, nv);
+    if (pl < 0 && s_hused + nu + 8 * nx > HMAX_V)
+        hle_need(nu + 8 * nx, ni + 18 * nx);
     if (!s_cur_ok || s->serial != s_cur.serial) {
         if (!s_cur_ok || memcmp(s, &s_cur, offsetof(GSHwState, serial))) {
             flush();
@@ -1353,13 +1391,16 @@ static int be_hle(const VuHleBatch *b)
      * after the viewport's scale, which may mirror */
     const int sw = (b->kind & VU_HLE_CULL) != 0;
     set_cull(!sw ? GPU_CULL_NONE
-             : ((b->vscale[0] ^ b->vscale[1]) >> 31) ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW);
+             : ((b->par->vscale[0] ^ b->par->vscale[1]) >> 31) ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW);
     /* ~27 MB a second in Area 1: qcpy, not newlib's memcpy (0.38 ticks a
      * byte against ~0.85; both word aligned) */
-    qcpy(s_harena + s_hused, vu_hle_vtx(b) + lo, (size_t)nu * sizeof(VuHleVtx));
+    if (pl < 0)
+        qcpy(s_harena + s_hused, vu_hle_vtx(b) + lo, (size_t)nu * sizeof(VuHleVtx));
+    else
+        s_kick_verts += nu;
     if (!cut) {
         u16 *ix = s_idx + s_iused;
-        int a = s_hused;
+        int a = pl < 0 ? s_hused : pl;
         for (uint32_t t = 0; t < b->ns; t++) {
             int nl = (int)(tg[4 * t] & 0x7fffu);
             for (int i = 0; i + 2 < nl; i++) {
@@ -1371,13 +1412,14 @@ static int be_hle(const VuHleBatch *b)
             }
             a += nl;
         }
-        s_hused += nv;
+        if (pl < 0)
+            s_hused += nv;
         s_iused += ni;
     } else {
         const VuHleVtx *v = vu_hle_vtx(b);
         u16 *ix = s_idx + s_iused;
         const uint8_t *c = s_hcode;
-        int base = s_hused - lo, nn = s_hused + nu, a = 0, w = 0;
+        int base = pl < 0 ? s_hused - lo : pl, nn = pl < 0 ? s_hused + nu : s_hused, a = 0, w = 0;
         for (uint32_t t = 0; t < b->ns; t++) {
             int nl = (int)(tg[4 * t] & 0x7fffu);
             for (int i = a; i + 2 < a + nl; i++) {
@@ -2010,6 +2052,9 @@ void gs_pica_stats(GSPicaStats *s)
     s->hle_tclip = s_hle_tclip;
     s->hle_tdrop = s_hle_tdrop;
     s->hle_unif = s_hle_unif;
+    s->pool_models = s_pmodels;
+    s->pool_verts = (uint32_t)(s_pused > HMAX_V ? s_pused - HMAX_V : 0);
+    s->pool_resets = s_presets;
     memcpy(s->cb_ticks, s_cb_ticks, sizeof s_cb_ticks);
     memcpy(s->cb_calls, s_cb_calls, sizeof s_cb_calls);
 }
