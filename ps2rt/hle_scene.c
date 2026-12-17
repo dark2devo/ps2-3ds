@@ -32,43 +32,13 @@
  *   number of each class
  * state: +8 its class (16 bits), +10 its number within it
  */
-#include "rt.h"
-#include "rt_hook.h"
 #include "hle.h"
-#include "ee_ops.h"
+#include "hle_mem.h"
 
 void f_0013a480(EECtx *ctx);    /* a list gets room for n, and count n */
 void f_0015f5d0(EECtx *ctx);    /* the last reference is gone */
 void f_001d97d0(EECtx *ctx);    /* a volume around another */
 void f_0022af20(EECtx *ctx);    /* a pool of objects grows */
-
-typedef uint32_t u32;
-
-/* The addresses are pointers the game follows, all in RAM; the PC build
- * tests each. */
-#ifdef __3DS__
-#define RD(a)       ee_rd32_s(ram, a)
-#define RDB(a)      ee_rd8_s(ram, a)
-#define RDH(a)      ((u32)(int32_t)(int16_t)ee_rd16_s(ram, a))
-#define WR(a, v)    ee_wr32_s(ram, a, v)
-#define WRB(a, v)   ee_wr8_s(ram, a, v)
-#define WRH(a, v)   ee_wr16_s(ram, a, v)
-#define WRD(a, v)   ee_wr64_s(ram, a, v)
-#else
-#define RD(a)       ee_rd32(ctx, a)
-#define RDB(a)      ee_rd8(ctx, a)
-#define RDH(a)      ((u32)(int32_t)(int16_t)ee_rd16(ctx, a))
-#define WR(a, v)    ee_wr32(ctx, a, v)
-#define WRB(a, v)   ee_wr8(ctx, a, v)
-#define WRH(a, v)   ee_wr16(ctx, a, v)
-#define WRD(a, v)   ee_wr64(ctx, a, v)
-#endif
-#define RAM         uint8_t *const ram = ctx->ram; (void)ram
-#define LOOP        EE_LOOP_HOOK(ctx)
-#define SX(v)       ((uint64_t)(int64_t)(int32_t)(v))
-#define ARG(n, v)   (ctx->r[3 + (n)].d[0] = SX(v))
-#define RET(v)      (ctx->r[2].d[0] = SX(v))
-#define RESULT      (ctx->r[2].w[0])
 
 /* what the game's globals point to: the classes' numbers ([p+8]) and the
  * types' ids */
@@ -172,17 +142,6 @@ static u32 list_find(EECtx *ctx, u32 l, u32 x, u32 *turns)
     return n && RD(p + 4 * (u32)lo) == x ? (u32)lo : ~0u;
 }
 
-/* k turns of a loop at once */
-static inline void turns(EECtx *ctx, u32 k)
-{
-    if (EE_LIKELY(rt_cycles + k * RT_LOOP_CYCLES < rt_next_event)) {
-        rt_cycles += k * RT_LOOP_CYCLES;
-        return;
-    }
-    while (k--)
-        LOOP;
-}
-
 /* ---- calls through pointers ----------------------------------------------- */
 
 static u32 walk(EECtx *ctx, u32 fn, u32 o, u32 node);
@@ -197,7 +156,7 @@ static inline u32 method(EECtx *ctx, u32 o, u32 vt)
 /* the type of an object ([table+80]). Nearly every class's method is
  *     lui at,H / jr ra / lw v0,L(at)
  * : remembered by its address, the load done here */
-static u32 type_of(EECtx *ctx, u32 o)
+u32 hle_type_of(EECtx *ctx, u32 o)
 {
     static struct { u32 fn, at; } seen[64];
     RAM;
@@ -454,7 +413,7 @@ static u32 visit(EECtx *ctx, u32 o, u32 node)
             if (r != 2)
                 return 0;
             u32 t = RD(G_T_NODE);
-            if (type_of(ctx, node) != t)
+            if (hle_type_of(ctx, node) != t)
                 return children(ctx, o, node) == 2 ? 2 : 0;
         }
     }
@@ -683,7 +642,7 @@ static u32 walk_in_view(EECtx *ctx, u32 o, u32 node)
     if (!(RD(o + 228) & 0x200u) || !(box = RD(node + 12)))
         return by_table(ctx, RD(G_PLAIN), o, node);
     u32 t = RD(G_T_BOX);
-    if (type_of(ctx, box) != t) {
+    if (hle_type_of(ctx, box) != t) {
         u32 b = RD(o + 472), gp = ctx->r[28].w[0];
         u32 lo = RD(gp - 32644u), hi = RD(gp - 32640u);
         WR(b + 8, lo);
@@ -777,7 +736,7 @@ static void draw_list(EECtx *ctx, u32 o, u32 models, u32 order, u32 out,
             for (u32 i = 0; (int32_t)i < (int32_t)ns; i++) {
                 LOOP;
                 u32 keyed = RD(G_T_KEYED), x = RD(from + 4 * i), num;
-                if (type_of(ctx, x) == keyed) {
+                if (hle_type_of(ctx, x) == keyed) {
                     u32 f = list_find(ctx, RD(s + 36), RD(x + 16), &k);
                     turns(ctx, k);
                     num = RD(RD(RD(s + 40) + 16) + 4 * f);

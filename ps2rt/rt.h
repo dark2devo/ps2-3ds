@@ -328,6 +328,8 @@ void rt_gsvu_init(void);
 void rt_gsvu_close(void);
 void rt_gif(int path, const uint8_t *p, uint32_t nqw);
 void rt_vif(int unit, const uint8_t *p, uint32_t nbytes, uint32_t ee_addr);
+int rt_vif1_own(void);      /* VIF1's data is parsed on the VU thread: */
+void rt_vif1_put(const uint8_t *p, uint32_t nbytes, uint32_t ee_addr);
 void rt_gs_priv_write(uint32_t off, uint64_t v);
 void rt_gs_vsync(void);
 /* frame skip (gsvu.c): a DISPFB change (the new value), a vblank */

@@ -3478,6 +3478,11 @@ static int vt_copy(uint32_t *restrict d, const uint32_t *restrict s, uint32_t n,
         d[1] = b;
         d[2] = c;
         d[3] = f;
+        /* what is looked for lies in 0x60..0x150007FF; nearly all data does
+         * not: floats, colours, zeros, UNPACKs */
+        if (__builtin_expect(a - 1u >= 0x150007FFu && b - 1u >= 0x150007FFu &&
+                      c - 1u >= 0x150007FFu && f - 1u >= 0x150007FFu, 1))
+            continue;
         /* an MSCAL(F): 0x14/0x15 and an address below 0x800 */
         if (!((a ^ 0x14000000u) & 0xfefff800u)) r++;
         if (!((b ^ 0x14000000u) & 0xfefff800u)) r++;
@@ -3785,6 +3790,18 @@ static void vt_put(const uint8_t *p, uint32_t nbytes, uint32_t ee)
         nbytes -= n;
         ee += n;
     }
+}
+
+/* dma.c: VIF1's DMA data goes to the VU thread as it is (rt_vif1_put) */
+int rt_vif1_own(void)
+{
+    irq_check_due = 1;
+    return vif_own;
+}
+
+void rt_vif1_put(const uint8_t *p, uint32_t nbytes, uint32_t ee)
+{
+    vt_put(p, nbytes, ee);
 }
 
 /* the EE, at a kick's end: what the VU thread should find raised since the

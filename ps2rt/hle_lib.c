@@ -198,7 +198,8 @@ void hle_0024d6b0(EECtx *ctx)
     if (ee_rd32(ctx, 0x0047a9d0u))
         return;
     /* bit 31 of a word is the sign to PLZCW, which counts past it */
-    if (!in_ram(p, 4096u) || (p & 15u) ||
+    if (!in_ram(p, 4096u) || (p & 15u) || (ee_rd32(ctx, GR_VALUES) & 7u) ||
+        !in_ram(ee_rd32(ctx, GR_VALUES), 512u) ||
         ((ee_rd32(ctx, GR_DIRTY) | ee_rd32(ctx, GR_DIRTY + 4u)) >> 31)) {
         orig_0024d6b0(ctx);
         return;
@@ -225,8 +226,12 @@ void hle_0024d6b0(EECtx *ctx)
                 more = 0;
                 break;
             }
-            ee_wr64(ctx, o, ee_rd64(ctx, tbl + i * 8u));
-            ee_wr64(ctx, o + 8u, ee_rd8(ctx, GR_ADDR + i));
+            uint32_t *d = (uint32_t *)(void *)(ram + o);
+            const uint32_t *v = (const uint32_t *)(const void *)(ram + tbl) + i * 2u;
+            d[0] = v[0];
+            d[1] = v[1];
+            d[2] = ram[GR_ADDR + i];
+            d[3] = 0;
             o += 16u;
             n++;
         }

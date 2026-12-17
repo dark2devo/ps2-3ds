@@ -11,6 +11,7 @@
  */
 #include <string.h>
 #include "rt.h"
+#include "hle.h"
 
 uint8_t *rt_ptr(uint32_t a, uint32_t len)
 {
@@ -292,6 +293,27 @@ void ee_cop0_op(EECtx *ctx, uint32_t pc, int op)
         return;
     default:
         return;     /* TLB ops: no TLB */
+    }
+}
+
+/* DIntr and EIntr, the library's: ~150 pairs a vsync in a 3D scene */
+void hle_0028b9a0(EECtx *ctx)
+{
+    int was = cur_ie();
+    if (was && rt.cur)
+        rt.cur->ie = 0;
+    ctx->r[2].d[0] = (uint64_t)was;
+}
+
+void hle_0028b9e8(EECtx *ctx)
+{
+    uint64_t was = (uint64_t)cur_ie();
+    ctx->r[2].d[0] = was;
+    if (rt.cur && !rt.in_irq) {
+        ctx->pc = 0x0028b9f4u;
+        rt.cur->ie = 1;
+        rt_poll(ctx);
+        ctx->r[2].d[0] = was;
     }
 }
 

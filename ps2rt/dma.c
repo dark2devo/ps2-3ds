@@ -75,15 +75,89 @@ static uint32_t run_normal(int ch)
     return qwc;
 }
 
+/* run_chain below for VIF1 when the VU thread parses its data: ~900 tags a
+ * vsync in a 3D scene, so the channel's registers are kept in locals.
+ * Returns at a tag it does not take (a bad address), for run_chain */
+static int chain_vif1(uint32_t *total)
+{
+    uint32_t ta = rt.dma[1].tadr, hi = rt.dma[1].chcr & 0xffffu, n = 0;
+    uint32_t madr = rt.dma[1].madr, top = 0;
+    uint32_t asr[2] = { rt.dma[1].asr0, rt.dma[1].asr1 };
+    int tie = (hi >> 7) & 1, asp = (int)((hi >> 4) & 3), end = 0;
+    EE_PROF_TAG_BEGIN(EE_TAG_VIF1);
+    while (!end && n < 1u << 20) {      /* (a chain without an end) */
+        if (ta >= 0x70000000u)          /* the scratchpad */
+            break;
+        ta &= 0x1ffffff0u;
+        if (ta >= EE_RAM_SIZE)
+            break;
+        uint32_t w[2], qwc, data, next = 0;
+        memcpy(w, rt.ram + ta, 8);
+        qwc = w[0] & 0xffffu;
+        data = ta + 16;
+        int up = 0;
+        switch (w[0] >> 28 & 7) {
+        case 0: data = w[1] & ~15u; end = 1; break;             /* REFE */
+        case 1: next = data + qwc * 16; break;                  /* CNT */
+        case 2: next = w[1] & ~15u; break;                      /* NEXT */
+        case 3: case 4: next = data; data = w[1] & ~15u; break; /* REF(S) */
+        case 5: next = w[1] & ~15u; up = 1; break;              /* CALL */
+        case 6:                                                 /* RET */
+            if (asp) {
+                up = -1;
+                next = asr[asp >= 2];
+            } else {
+                end = 1;
+            }
+            break;
+        case 7: end = 1; break;                                 /* END */
+        }
+        if (asp + up > 2) {
+            end = 0;
+            break;
+        }
+        if (qwc) {
+            uint32_t a = data & 0x1fffffffu;
+            if (data >= 0x70000000u || a >= EE_RAM_SIZE ||
+                qwc * 16 > EE_RAM_SIZE - a) {
+                end = 0;
+                break;
+            }
+            rt_vif1_put(rt.ram + a, qwc * 16, a);
+        }
+        if (up > 0)
+            asr[asp] = ta + 16 + qwc * 16;
+        asp += up;
+        n += qwc + 1;
+        madr = data + qwc * 16;
+        top = w[0] & 0xffff0000u;
+        ta = next;
+        if (w[0] >> 31 && tie)
+            end = 1;
+    }
+    EE_PROF_TAG_END();
+    if (n) {
+        rt.dma[1].tadr = ta;
+        rt.dma[1].madr = madr;
+        rt.dma[1].asr0 = asr[0];
+        rt.dma[1].asr1 = asr[1];
+        rt.dma[1].chcr = (hi & ~0x30u) | (uint32_t)asp << 4 | top;
+    }
+    *total += n;
+    return end;
+}
+
 static uint32_t run_chain(int ch)
 {
     uint32_t total = 0, chcr = rt.dma[ch].chcr;
     int tte = (chcr >> 6) & 1, tie = (chcr >> 7) & 1;
-    int asp = (int)((chcr >> 4) & 3);
     /* a non-zero QWC at start: that data goes first (MADR) */
     if (rt.dma[ch].qwc) {
         total += run_normal(ch);
     }
+    if (ch == 1 && !tte && rt_vif1_own() && chain_vif1(&total))
+        return total;
+    int asp = (int)((rt.dma[ch].chcr >> 4) & 3);
     for (int guard = 0; guard < 1 << 20; guard++) {
         uint32_t ta = rt.dma[ch].tadr;
         uint8_t *tp = dma_mem(ta, 16);
