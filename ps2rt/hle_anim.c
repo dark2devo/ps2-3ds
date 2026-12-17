@@ -269,3 +269,81 @@ void hle_0023c4b0(EECtx *ctx)
     unref(ctx, x);
     RET(1);
 }
+
+/*
+ * 0022d8e0: a keyframe path's matrix at a time, into out. The scene is
+ * walked once a view (three times a picture in a battle), and each walk
+ * asks every path again at the same time: what it answered last is kept.
+ * The answer depends on the time, the object's fields and the keys, which
+ * are the files' data and do not change. One that moved the object's place
+ * in the keys ([path+40]), or that took loops, is not kept: the next ask
+ * would not do the same.
+ */
+#define PATH_WORDS  22          /* [path+8] to [path+95] */
+
+struct path_kept {
+    u32 path, time[2];
+    u32 field[PATH_WORDS];
+    u32 out[16];
+};
+
+#ifdef PATH_CHECK               /* each answer against the original's */
+#include <stdio.h>
+#include <string.h>
+static unsigned long path_hits, path_asks, path_bad;
+static void path_check(EECtx *ctx, const struct path_kept *k, u32 path,
+                       u32 out)
+{
+    uint64_t c = rt_cycles;
+    orig_0022d8e0(ctx);
+    if (c != rt_cycles || memcmp(k->out, ctx->ram + out, 64) ||
+        memcmp(k->field, ctx->ram + path + 8, sizeof k->field) ||
+        RESULT != 1)
+        path_bad++;
+    path_hits++;
+}
+#endif
+
+void hle_0022d8e0(EECtx *ctx)
+{
+    static struct path_kept kept[512];
+    RAM;
+    u32 path = ctx->r[4].w[0], out = ctx->r[5].w[0];
+    u32 t0 = ctx->r[6].w[0], t1 = ctx->r[6].w[1], i;
+    struct path_kept *k = &kept[path * 0x9E3779B1u >> 23];
+
+#ifdef PATH_CHECK
+    if (++path_asks % 20000 == 0)
+        printf("paths: %lu asked, %lu kept, %lu bad\n", path_asks,
+               path_hits, path_bad);
+#endif
+    if (k->path == path && k->time[0] == t0 && k->time[1] == t1) {
+        for (i = 0; i < PATH_WORDS; i++)
+            if (RD(path + 8 + 4 * i) != k->field[i])
+                break;
+        if (i == PATH_WORDS) {
+#ifdef PATH_CHECK
+            path_check(ctx, k, path, out);
+            return;
+#endif
+            for (i = 0; i < 16; i++)
+                WR(out + 4 * i, k->out[i]);
+            RET(1);
+            return;
+        }
+    }
+
+    uint64_t cycles = rt_cycles;
+    u32 place = RD(path + 40);
+    k->path = 0;
+    orig_0022d8e0(ctx);
+    if (rt_cycles != cycles || RD(path + 40) != place)
+        return;
+    k->path = path;
+    k->time[0] = t0;
+    k->time[1] = t1;
+    for (i = 0; i < PATH_WORDS; i++)
+        k->field[i] = RD(path + 8 + 4 * i);
+    for (i = 0; i < 16; i++)
+        k->out[i] = RD(out + 4 * i);
+}

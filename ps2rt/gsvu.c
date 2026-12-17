@@ -3467,17 +3467,32 @@ static uint32_t vt_at, vt_end;      /* the open R_VIFTAG: positions in q1 */
 static int vt_any;                  /* tags since the last R_EXPECT */
 
 #if defined(__arm__) && !defined(__thumb__)
-/* vt_copy's bulk: copies blocks of 8 words up to the first with one of the
- * words looked for; returns the blocks left. ~19 instructions a quadword;
- * the zoom copies 9 200 of them a vsync, and GS register numbers (small
- * words) make a quicker test that only excludes most words useless. */
-uint32_t vt_copy8(uint32_t *d, const uint32_t *s, uint32_t blocks);
+/* vt_copy's bulk: copies n quadwords, two at a time after an odd one, up
+ * to the first with one of the words looked for; returns how many are left.
+ * ~19 instructions a quadword; the zoom copies 9 200 of them a vsync, and
+ * GS register numbers (small words) make a quicker test that only excludes
+ * most words useless. */
+uint32_t vt_copyq(uint32_t *d, const uint32_t *s, uint32_t n);
 __asm__(".text\n\t.align 2\n\t.arm\n"
-        "\t.type vt_copy8, %function\n"
-        "vt_copy8:\n"
+        "\t.type vt_copyq, %function\n"
+        "vt_copyq:\n"
         "\tpush {r4-r11, lr}\n"
         "\tldr r3, =0xfefff800\n"
-        "\tcmp r2, #0\n"
+        "\ttst r2, #1\n"
+        "\tbeq 3f\n"
+        "\tldmia r1!, {r4-r7}\n"
+        "\tand ip, r4, r3\n" "\tcmp ip, #0x14000000\n"
+        "\tbicne ip, r4, #3\n" "\tcmpne ip, #0x60\n"
+        "\tandne ip, r5, r3\n" "\tcmpne ip, #0x14000000\n"
+        "\tbicne ip, r5, #3\n" "\tcmpne ip, #0x60\n"
+        "\tandne ip, r6, r3\n" "\tcmpne ip, #0x14000000\n"
+        "\tbicne ip, r6, #3\n" "\tcmpne ip, #0x60\n"
+        "\tandne ip, r7, r3\n" "\tcmpne ip, #0x14000000\n"
+        "\tbicne ip, r7, #3\n" "\tcmpne ip, #0x60\n"
+        "\tbeq 2f\n"
+        "\tstmia r0!, {r4-r7}\n"
+        "\tsub r2, r2, #1\n"
+        "3:\tcmp r2, #0\n"
         "\tbeq 2f\n"
         "1:\tldmia r1!, {r4-r11}\n"
         "\tand ip, r4, r3\n" "\tcmp ip, #0x14000000\n"
@@ -3498,12 +3513,12 @@ __asm__(".text\n\t.align 2\n\t.arm\n"
         "\tbicne ip, r11, #3\n" "\tcmpne ip, #0x60\n"
         "\tbeq 2f\n"
         "\tstmia r0!, {r4-r11}\n"
-        "\tsubs r2, r2, #1\n"
+        "\tsubs r2, r2, #2\n"
         "\tbne 1b\n"
         "2:\tmov r0, r2\n"
         "\tpop {r4-r11, pc}\n"
         "\t.ltorg\n"
-        "\t.size vt_copy8, .-vt_copy8\n");
+        "\t.size vt_copyq, .-vt_copyq\n");
 #endif
 
 /* copies n bytes (of 16) and looks at the words: bit 0 a possible register
@@ -3516,11 +3531,11 @@ static int vt_copy(uint32_t *restrict d, const uint32_t *restrict s, uint32_t n,
     while (s != end) {
         const uint32_t *e = end;
 #if defined(__arm__) && !defined(__thumb__)
-        uint32_t k = (uint32_t)(end - s) >> 3, left = vt_copy8(d, s, k);
-        s += 8u * (k - left);
-        d += 8u * (k - left);
+        uint32_t k = (uint32_t)(end - s) >> 2, left = vt_copyq(d, s, k);
+        s += 4u * (k - left);
+        d += 4u * (k - left);
         if (left)
-            e = s + 8;
+            e = s + (left & 1u ? 4 : 8);
 #endif
         for (; s != e; s += 4, d += 4) {
             uint32_t a = s[0], b = s[1], c = s[2], f = s[3];
@@ -3847,6 +3862,38 @@ int rt_vif1_own(void)
 
 void rt_vif1_put(const uint8_t *p, uint32_t nbytes, uint32_t ee)
 {
+    /* most tags (2 200 a vsync in the zoom, 68 bytes each) are short and go
+     * on to the open record: vt_put's way for them, without its other ones */
+    uint32_t off = q1w - vt_at, at = vt_at & (q1.size - 1u);
+    if (nbytes < VC_MIN && !(nbytes & 15u) && vt_end == q1w &&
+        (int32_t)(q1.head - vt_at) <= 0 && off + nbytes <= VT_REC &&
+        at + off + nbytes <= q1.size && ee - VU_LIB_ADDR >= VU_LIB_SIZE &&
+        (int32_t)(__atomic_load_n(&q1.tail, __ATOMIC_RELAXED) -
+                  (q1w + nbytes - q1.size)) >= 0) {
+        QHdr *h = (QHdr *)(void *)(q1.buf + at);
+        uint32_t *d = (uint32_t *)(void *)(q1.buf + at + off);
+        const uint32_t *f = (const uint32_t *)(const void *)p;
+#if defined(__arm__) && !defined(__thumb__)
+        uint32_t left = vt_copyq(d, f, nbytes >> 4) * 16u;
+#else
+        uint32_t left = nbytes;
+#endif
+        if (left) {
+            uint32_t runs = 0, done = (nbytes - left) / 4u;
+            if (vt_copy(d + done, f + done, left, &runs))
+                vt_signal(p, nbytes);
+            rt_cycles += VT_RUNS(runs) * VU_RUN_CYCLES;
+        }
+#ifdef VT_EXACT
+        rt_cycles += vt_walk(p, nbytes) * VU_RUN_CYCLES;
+#endif
+        vt_any = 1;
+        h->size += nbytes;
+        h->a += nbytes;
+        vt_end = q1w + nbytes;
+        q1_publish(vt_end);
+        return;
+    }
     vt_put(p, nbytes, ee);
 }
 

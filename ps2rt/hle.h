@@ -25,6 +25,9 @@ void hle_0028bb18(EECtx *ctx);
 void hle_003bb040(EECtx *ctx);
 void hle_001d9b90(EECtx *ctx);
 void orig_001d9b90(EECtx *ctx);
+/* those for C (hle_vu0.c): d = b x a; a box's answer (00212ec0) */
+void rt_mul_matrix(EECtx *ctx, uint32_t d, uint32_t a, uint32_t b);
+uint32_t rt_box_view(EECtx *ctx, uint32_t m, uint32_t lo, uint32_t hi);
 void hle_00212ec0(EECtx *ctx);
 void orig_00212ec0(EECtx *ctx);
 void hle_001d9a20(EECtx *ctx);
@@ -69,6 +72,8 @@ void hle_0023d600(EECtx *ctx);
 void orig_0023c820(EECtx *ctx);
 void orig_0023cbf0(EECtx *ctx);
 void orig_0023d600(EECtx *ctx);
+void hle_0022d8e0(EECtx *ctx);
+void orig_0022d8e0(EECtx *ctx);
 /* hooks.c */
 void hle_0028b9a0(EECtx *ctx);
 void hle_0028b9e8(EECtx *ctx);

@@ -2,23 +2,7 @@
  * VU0 macro-mode library routines of the game, in C (ps2rt/hle_funcs.txt).
  *
  * 001d9b90, sceVu0MulMatrix(m0 = a0, m1 = a1, m2 = a2): m0 = m2 x m1, by
- * itself ~8 % of the main thread in Area 1 (the 3DS profile, perf.md):
- * 16 VMULA/VMADDA/VMADD, 112 float operations, each recompiled with the
- * EE's clamp of an infinity or NaN result (a float moved to an integer
- * register and tested). When all 32 inputs are below 2^62 in magnitude no
- * product or sum of four can overflow, so the clamps cannot change a
- * result: the same operations in the same order without them, and the
- * same bits. Otherwise the recompiled original.
- *
- * The fast path loads the matrices straight into vf1..vf8 (where the
- * original leaves them), checks the range on the words as they pass, and
- * computes from locals (the VFP's 32 single registers), unrolled: ~400
- * ARM instructions a call, from ~800.
- *
- * ~40 % of the calls have a matrix not 16-byte aligned: the original then
- * loads with LQ/QFSRV and stores word by word through r6/r7 (SW, PROT3W,
- * PCPYUD), and leaves SA, r6 and r7 as that path does; done here
- * with the same register helpers on the same values.
+ * itself ~8 % of the main thread in Area 1 (the 3DS profile, perf.md).
  */
 #include "rt.h"
 #include "hle.h"
@@ -28,88 +12,117 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* 1 when a float's magnitude is 2^62 or more (or it is an infinity or a
- * NaN): its bits shifted out of the sign, against 2^62's */
-#define BIG(w) ((uint32_t)((w) << 1) >= 0xBD000000u)
+/*
+ * The two that the scene walk calls the most, without the registers the
+ * originals leave (VU0's, ACC, CLIP, r6..r10), which nothing in the game
+ * reads: compiled code loads what its VU0 instructions use. The same float
+ * operations in the same order, hence the same bits.
+ *
+ * On the 3DS with the VFP's short vectors (FPSCR's LEN 4: an operation on
+ * s8 and up does four; with its last operand in s0..s7 that one is the
+ * same for all): 45 and 60 instructions in place of ~400 and ~500.
+ */
+#if defined(__arm__) && !defined(__thumb__)
+void vec_mul(float *to, const float *a, const float *b);
+void vec_corners(float *to, const float *m, const float *lo,
+                 const float *hi);
+#define MUL_ROW \
+        "\tvldmia r1!, {s0-s3}\n" \
+        "\tvmul.f32 s8, s16, s0\n" \
+        "\tvmla.f32 s8, s20, s1\n" \
+        "\tvmla.f32 s8, s24, s2\n" \
+        "\tvmla.f32 s8, s28, s3\n" \
+        "\tvstmia r0!, {s8-s11}\n"
+/* the two corners with this x and y */
+#define CORNERS(X, Y, AT0, AT1) \
+        "\tvmul.f32 s8, s16, " X "\n" \
+        "\tvmla.f32 s8, s20, " Y "\n" \
+        "\tvmov.f32 s12, s8\n" \
+        "\tvmla.f32 s12, s24, s2\n" \
+        "\tvmla.f32 s8, s24, s5\n" \
+        "\tvadd.f32 s12, s12, s28\n" \
+        "\tvadd.f32 s8, s8, s28\n" \
+        "\tadd ip, r0, #16*" #AT0 "\n" \
+        "\tvstmia ip, {s12-s15}\n" \
+        "\tadd ip, r0, #16*" #AT1 "\n" \
+        "\tvstmia ip, {s8-s11}\n"
+__asm__(".text\n\t.align 2\n\t.arm\n\t.fpu vfpv2\n"
+        "\t.type vec_mul, %function\n"
+        "vec_mul:\n"
+        "\tvpush {s16-s31}\n"
+        "\tvmrs r3, fpscr\n"
+        "\tvldmia r2, {s16-s31}\n"
+        "\torr ip, r3, #0x30000\n"
+        "\tvmsr fpscr, ip\n"
+        MUL_ROW MUL_ROW MUL_ROW MUL_ROW
+        "\tvmsr fpscr, r3\n"
+        "\tvpop {s16-s31}\n"
+        "\tbx lr\n"
+        "\t.size vec_mul, .-vec_mul\n"
+        "\t.type vec_corners, %function\n"
+        "vec_corners:\n"
+        "\tvpush {s16-s31}\n"
+        "\tvldmia r1, {s16-s31}\n"
+        "\tvldmia r2, {s0-s2}\n"
+        "\tvldmia r3, {s3-s5}\n"
+        "\tvmrs r3, fpscr\n"
+        "\torr ip, r3, #0x30000\n"
+        "\tvmsr fpscr, ip\n"
+        CORNERS("s0", "s1", 0, 3)
+        CORNERS("s3", "s1", 1, 5)
+        CORNERS("s0", "s4", 2, 6)
+        CORNERS("s3", "s4", 4, 7)
+        "\tvmsr fpscr, r3\n"
+        "\tvpop {s16-s31}\n"
+        "\tbx lr\n"
+        "\t.size vec_corners, .-vec_corners\n");
+#else
+static void vec_mul(float *to, const float *a, const float *b)
+{
+    float q[16];
+    memcpy(q, b, 64);
+    for (int i = 0; i < 4; i++) {
+        float t[4];
+        memcpy(t, a + 4 * i, 16);
+        for (int l = 0; l < 4; l++)
+            to[4 * i + l] = q[l] * t[0] + q[4 + l] * t[1] +
+                            q[8 + l] * t[2] + q[12 + l] * t[3];
+    }
+}
+
+/* x, y, z from hi where bit 0, 1, 2 of sel[k] */
+static void vec_corners(float *to, const float *m, const float *lo,
+                        const float *hi)
+{
+    static const uint8_t sel[8] = { 0, 1, 2, 4, 3, 5, 6, 7 };
+    for (int k = 0; k < 8; k++)
+        for (int l = 0; l < 4; l++)
+            to[4 * k + l] = m[l] * (sel[k] & 1 ? hi : lo)[0] +
+                            m[4 + l] * (sel[k] & 2 ? hi : lo)[1] +
+                            m[8 + l] * (sel[k] & 4 ? hi : lo)[2] +
+                            m[12 + l];
+}
+#endif
+
+/* m0 = m2 x m1 */
+void rt_mul_matrix(EECtx *ctx, uint32_t d, uint32_t a, uint32_t b)
+{
+    if (EE_UNLIKELY(d >= EE_RAM_SIZE - 64u || a >= EE_RAM_SIZE - 64u ||
+                    b >= EE_RAM_SIZE - 64u || ((d | a | b) & 3u))) {
+        ctx->r[4].d[0] = d;
+        ctx->r[5].d[0] = a;
+        ctx->r[6].d[0] = b;
+        orig_001d9b90(ctx);
+        return;
+    }
+    vec_mul((float *)(void *)(ctx->ram + d),
+            (const float *)(const void *)(ctx->ram + a),
+            (const float *)(const void *)(ctx->ram + b));
+}
 
 void hle_001d9b90(EECtx *ctx)
 {
-    uint32_t d = ctx->r[4].w[0], a = ctx->r[5].w[0], b = ctx->r[6].w[0];
-    if (d >= EE_RAM_SIZE - 96u || a >= EE_RAM_SIZE - 96u ||
-        b >= EE_RAM_SIZE - 96u || ((d | a | b) & 3u)) {
-        orig_001d9b90(ctx);
-        return;
-    }
-    /* m1 = vf1..vf4, m2 = vf5..vf8 as the original loads them (the range
-     * check reads them there; on the way out they hold the same) */
-    ee_vf *m1 = &ctx->vf[1], *m2 = &ctx->vf[5], *out = &ctx->vf[9];
-    const uint32_t *sa = (const uint32_t *)(const void *)(ctx->ram + a);
-    const uint32_t *sb = (const uint32_t *)(const void *)(ctx->ram + b);
-    uint32_t big = 0;
-#pragma GCC unroll 16
-    for (int i = 0; i < 16; i++) {
-        uint32_t x = sa[i], y = sb[i];
-        m1[i >> 2].u[i & 3] = x;
-        m2[i >> 2].u[i & 3] = y;
-        big |= BIG(x) | BIG(y);
-    }
-#if EE_FPU_CLAMP
-    if (big) {
-        orig_001d9b90(ctx);
-        return;
-    }
-#else
-    (void)big;                      /* no clamps: the same floats always */
-#endif
-    /* out[i] = m2[0]*m1[i].x + m2[1]*m1[i].y + m2[2]*m1[i].z + m2[3]*m1[i].w
-     * in VMULA/VMADDA/VMADDA/VMADD's order; ACC keeps the last row's
-     * first three terms */
-    float q[16], o[16], c[4];
-    memcpy(q, m2, 64);
-#pragma GCC unroll 4
-    for (int i = 0; i < 4; i++) {
-        float t0, t1, t2, t3;
-        memcpy(&t0, &sa[4 * i], 4);
-        memcpy(&t1, &sa[4 * i + 1], 4);
-        memcpy(&t2, &sa[4 * i + 2], 4);
-        memcpy(&t3, &sa[4 * i + 3], 4);
-#pragma GCC unroll 4
-        for (int l = 0; l < 4; l++) {
-            float s = q[l] * t0;
-            s = s + q[4 + l] * t1;
-            s = s + q[8 + l] * t2;
-            c[l] = s;
-            o[4 * i + l] = s + q[12 + l] * t3;
-        }
-    }
-    memcpy(out, o, 64);
-    memcpy(ctx->vacc.f, c, 16);
-    ctx->r[3].d[0] = ctx->r[6].d[0];
-    if (!((d | a | b) & 15u)) {
-        memcpy(ctx->ram + d, o, 64);
-        return;
-    }
-    /* the unaligned path's registers after its loads */
-    ctx->sa = b & 15u;
-    ee_rd128(ctx, b + 0x40u, &ctx->r[6]);
-    ctx->r[7].d[0] = (uint64_t)m2[3].u[1] << 32 | m2[3].u[0];
-    ctx->r[7].d[1] = (uint64_t)m2[3].u[3] << 32 | m2[3].u[2];
-    if (!(d & 15u)) {
-        memcpy(ctx->ram + d, o, 64);
-        ctx->r[6].d[0] = 0;
-        return;
-    }
-    for (int i = 0; i < 4; i++) {
-        uint32_t o = d + 16u * (uint32_t)i;
-        memcpy(&ctx->r[6], &out[i], 16);
-        ee_wr32(ctx, o, (uint32_t)ctx->r[6].d[0]);
-        ee_prot3w(&ctx->r[7], ctx->r[0], ctx->r[6]);
-        ee_wr32(ctx, o + 4u, (uint32_t)ctx->r[7].d[0]);
-        ee_pcpyud(&ctx->r[6], ctx->r[6], ctx->r[6]);
-        ee_wr32(ctx, o + 8u, (uint32_t)ctx->r[6].d[0]);
-        ee_prot3w(&ctx->r[6], ctx->r[0], ctx->r[6]);
-        ee_wr32(ctx, o + 12u, (uint32_t)ctx->r[6].d[0]);
-    }
+    rt_mul_matrix(ctx, ctx->r[4].w[0], ctx->r[5].w[0], ctx->r[6].w[0]);
 }
 
 /*
@@ -284,6 +297,74 @@ static void bbox_212ec0(EECtx *ctx)
     ctx->r[6].d[0] = (uint64_t)(int64_t)(int32_t)r6;
     if (w7)
         ctx->r[7].d[0] = (uint64_t)(int64_t)(int32_t)r7;
+}
+
+/* the same answer, for the scene walk (hle_scene.c). A corner is outside
+ * where |x| > |w|: compared as integers, the sign shifted out. */
+static int scaled_out(const float cv[8][4], float by)
+{
+    for (int k = 0; k < 8; k++) {
+        float w = fabsf(cv[k][3]);
+        if (fabsf(cv[k][0] * by) > w || fabsf(cv[k][1] * by) > w)
+            return 1;
+    }
+    return 0;
+}
+
+static uint32_t box_answer(EECtx *ctx, uint32_t m, uint32_t lo, uint32_t hi,
+                           float cv[8][4])
+{
+    vec_corners(cv[0], (const float *)(const void *)(ctx->ram + m),
+                (const float *)(const void *)(ctx->ram + lo),
+                (const float *)(const void *)(ctx->ram + hi));
+    uint32_t any = 0, all = ~0u;
+    const uint32_t *p = (const uint32_t *)(const void *)cv;
+    for (int k = 0; k < 8; k++, p += 4) {
+        uint32_t w = p[3] << 1, c = 0;
+        if (p[0] << 1 > w)
+            c |= 1u << (p[0] >> 31);
+        if (p[1] << 1 > w)
+            c |= 4u << (p[1] >> 31);
+        if (p[2] << 1 > w)
+            c |= 16u << (p[2] >> 31);
+        any |= c;
+        all &= c;
+    }
+    if (!any)
+        return 1;
+    if (all)
+        return 2;
+    if (any & 0x30u)
+        return 3;
+    float k1 = ee_f(ee_rd32(ctx, 0x003f6878u));
+    if (k1 != 1.0f && !scaled_out((const float (*)[4])cv, k1))
+        return 5;
+    return scaled_out((const float (*)[4])cv,
+                      ee_f(ee_rd32(ctx, 0x003f6880u))) ? 3 : 4;
+}
+
+uint32_t rt_box_view(EECtx *ctx, uint32_t m, uint32_t lo, uint32_t hi)
+{
+    float cv[8][4] __attribute__((aligned(8)));
+    uint32_t r;
+#ifdef PATH_CHECK
+    static unsigned long n, bad;
+    int strips = rt_view_strips;
+    rt_view_strips = 0;
+    ctx->r[4].d[0] = m;
+    ctx->r[5].d[0] = lo;
+    ctx->r[6].d[0] = hi;
+    bbox_212ec0(ctx);
+    rt_view_strips = strips;
+    bad += box_answer(ctx, m, lo, hi, cv) != ctx->r[2].w[0] ||
+           memcmp(cv, &ctx->vf[20], sizeof cv);
+    if (++n % 20000 == 0)
+        printf("boxes: %lu, %lu bad\n", n, bad);
+#endif
+    r = box_answer(ctx, m, lo, hi, cv);
+    if (rt_view_strips && r != 2 && rt_view_hides((const float (*)[4])cv))
+        r = 2;                          /* (hle_view.c) */
+    return r;
 }
 
 static int hle_check_212 = -1;

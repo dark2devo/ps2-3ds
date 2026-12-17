@@ -155,24 +155,36 @@ static inline u32 method(EECtx *ctx, u32 o, u32 vt)
 
 /* the type of an object ([table+80]). Nearly every class's method is
  *     lui at,H / jr ra / lw v0,L(at)
- * : remembered by its address, the load done here */
-u32 hle_type_of(EECtx *ctx, u32 o)
+ * : remembered by the table (one a class), the load done here */
+static struct { u32 table, at; } type_seen[64];
+
+static __attribute__((noinline)) u32 type_ask(EECtx *ctx, u32 o, u32 h)
 {
-    static struct { u32 fn, at; } seen[64];
     RAM;
-    u32 fn = method(ctx, o, 80), h = (fn >> 4 ^ fn >> 10) & 63u;
-    if (EE_UNLIKELY(seen[h].fn != fn)) {
-        u32 a = RD(fn), b = RD(fn + 4), c = RD(fn + 8);
-        seen[h].fn = fn;
-        seen[h].at = a >> 16 == 0x3c01u && b == 0x03e00008u &&
-                     c >> 16 == 0x8c22u
-                     ? (a << 16) + (u32)(int32_t)(int16_t)c : 0;
+    u32 fn = method(ctx, o, 80);
+    u32 a = RD(fn), b = RD(fn + 4), c = RD(fn + 8);
+    if (a >> 16 == 0x3c01u && b == 0x03e00008u && c >> 16 == 0x8c22u) {
+        type_seen[h].table = RD(o);
+        type_seen[h].at = (a << 16) + (u32)(int32_t)(int16_t)c;
+        return RD(type_seen[h].at);
     }
-    if (EE_LIKELY(seen[h].at))
-        return RD(seen[h].at);
     ARG(1, o);
     ee_call_indirect(ctx, fn);
     return RESULT;
+}
+
+static inline u32 type_of(EECtx *ctx, u32 o)
+{
+    RAM;
+    u32 t = RD(o), h = (t >> 4 ^ t >> 9) & 63u;
+    if (EE_LIKELY(type_seen[h].table == t))
+        return RD(type_seen[h].at);
+    return type_ask(ctx, o, h);
+}
+
+u32 hle_type_of(EECtx *ctx, u32 o)
+{
+    return type_of(ctx, o);
 }
 
 /* ---- the stacks of states -------------------------------------------------- */
@@ -223,15 +235,24 @@ static inline u32 state_top(EECtx *ctx, u32 st)
     return RD(RD(st + 16) + 4 * (u32)k);
 }
 
+/* where a state was pushed: its stack, and the stack's number << 32 */
+typedef uint64_t slot;
+
 /* 00201a90 */
-static void state_push(EECtx *ctx, u32 s, u32 o)
+static __attribute__((noinline)) slot state_push(EECtx *ctx, u32 s, u32 o)
 {
+    RAM;
     u32 i = state_number(ctx, s, o), st = state_stack(ctx, s, i);
     list_push(ctx, st, o);
-    state_changed(ctx, s, st, i);
+    if (RDB(st + 32) & RDB(st + 40))
+        WRB(s + 8, 1);
+    else
+        state_changed(ctx, s, st, i);
+    return (slot)i << 32 | st;
 }
 
-static void state_pop_number(EECtx *ctx, u32 s, u32 i)
+static __attribute__((noinline)) void state_pop_number(EECtx *ctx, u32 s,
+                                                       u32 i)
 {
     RAM;
     u32 st = state_stack(ctx, s, i), done = RD(st + 28);
@@ -241,13 +262,26 @@ static void state_pop_number(EECtx *ctx, u32 s, u32 i)
         ee_call_indirect(ctx, done);
     }
     WR(st + 8, RD(st + 8) - 1);
-    state_changed(ctx, s, st, i);
+    if (RDB(st + 32) & RDB(st + 40))
+        WRB(s + 8, 1);
+    else
+        state_changed(ctx, s, st, i);
 }
 
 /* 00201b60 */
 static void state_pop(EECtx *ctx, u32 s, u32 o)
 {
     state_pop_number(ctx, s, state_number(ctx, s, o));
+}
+
+/* what state_push pushed; a new key in between can have moved the stacks
+ * to other numbers */
+static inline void state_pop_slot(EECtx *ctx, u32 s, slot at)
+{
+    u32 i = (u32)(at >> 32);
+    while (EE_UNLIKELY(state_stack(ctx, s, i) != (u32)at))
+        i++;
+    state_pop_number(ctx, s, i);
 }
 
 /* 00201120: a state whose stack is found by its key [o+16]; held: until
@@ -413,7 +447,7 @@ static u32 visit(EECtx *ctx, u32 o, u32 node)
             if (r != 2)
                 return 0;
             u32 t = RD(G_T_NODE);
-            if (hle_type_of(ctx, node) != t)
+            if (type_of(ctx, node) != t)
                 return children(ctx, o, node) == 2 ? 2 : 0;
         }
     }
@@ -445,9 +479,12 @@ static u32 walk_states(EECtx *ctx, u32 o, u32 node)
     RAM;
     u32 l = RD(node + 32), s = RD(o + 52);
     u32 p = RD(l + 16), end = p + 4 * RD(l + 8);
-    for (; p < end; p += 4) {
+    slot at[8];
+    for (u32 k = 0; p < end; p += 4, k++) {
         LOOP;
-        state_push(ctx, s, RD(p));
+        slot x = state_push(ctx, s, RD(p));
+        if (k < 8)
+            at[k] = x;
     }
     if (RDB(node + 36)) {
         u32 out = RD(o + 64);
@@ -459,10 +496,12 @@ static u32 walk_states(EECtx *ctx, u32 o, u32 node)
     }
     u32 r = children(ctx, o, node);
     if (p) {
-        u32 first = RD(l + 16);
-        for (p -= 4; p >= first; p -= 4) {
+        for (u32 k = (p - RD(l + 16)) >> 2; k--;) {
             LOOP;
-            state_pop(ctx, s, RD(p));
+            if (k < 8)
+                state_pop_slot(ctx, s, at[k]);
+            else
+                state_pop(ctx, s, RD(RD(l + 16) + 4 * k));
         }
     }
     return r == 2 ? 2 : 0;
@@ -487,12 +526,21 @@ static u32 walk_keyed(EECtx *ctx, u32 o, u32 node)
     return 0;
 }
 
-static void mul_matrix(EECtx *ctx, u32 to, u32 a, u32 b)
+/* the traverser's time, its method 96: 00203a30 keeps it, or has a stack */
+static uint64_t time_of(EECtx *ctx, u32 o)
 {
-    ARG(1, to);
-    ARG(2, a);
-    ARG(3, b);
-    hle_001d9b90(ctx);
+    RAM;
+    u32 fn = method(ctx, o, 96);
+    if (EE_LIKELY(fn == 0x00203a30u)) {
+        u32 l = RD(o + 240), n = RD(l + 8), a = o + 40;
+        if (n)
+            a = RD(l + 16) + 8 * (n - 1);
+        if (n || RDB(o + 48))
+            return (uint64_t)RD(a + 4) << 32 | RD(a);
+    }
+    ARG(1, o);
+    ee_call_wide(ctx, fn);
+    return ctx->r[2].d[0];
 }
 
 /* the next object of a pool; make: what makes one */
@@ -533,12 +581,10 @@ static struct matrix_kind kind_of(u32 k)
     return m;
 }
 
-static void matrix_push(EECtx *ctx, u32 o, u32 node)
+static slot matrix_push(EECtx *ctx, u32 o, u32 node)
 {
     RAM;
-    ARG(1, o);
-    ee_call_wide(ctx, method(ctx, o, 96));
-    ctx->r[5].d[0] = ctx->r[2].d[0];
+    ctx->r[5].d[0] = time_of(ctx, o);
     ARG(1, node);
     ee_call_wide(ctx, method(ctx, node, 148));
     struct matrix_kind m = kind_of(RD(node + 96));
@@ -563,28 +609,26 @@ static void matrix_push(EECtx *ctx, u32 o, u32 node)
         ee_call_indirect(ctx, method(ctx, x, 92));
     }
     if (by) {
-        mul_matrix(ctx, x + (m.ofs ? RD(RD(m.ofs) + 8) : 12), node + 32, by);
+        rt_mul_matrix(ctx, x + (m.ofs ? RD(RD(m.ofs) + 8) : 12), node + 32, by);
     } else {
         ARG(1, x);
         ARG(2, node + 32);
         ee_call_indirect(ctx, method(ctx, x, 120));
     }
-    state_push(ctx, s, x);
+    slot at = state_push(ctx, s, x);
     ref(ctx, x);
     unref(ctx, RD(node + 100));
     WR(node + 100, x);
+    return at;
 }
 
 /* 0020a800 */
 static u32 walk_matrix(EECtx *ctx, u32 o, u32 node)
 {
     RAM;
-    matrix_push(ctx, o, node);
-    u32 s = RD(o + 52);
-    struct matrix_kind m = kind_of(RD(node + 96));
+    slot at = matrix_push(ctx, o, node);
     u32 r = children(ctx, o, node);
-    state_pop_number(ctx, s, m.number +
-                     state_first(ctx, s, RD(RD(m.class) + 8)));
+    state_pop_slot(ctx, RD(o + 52), at);
     return r == 2 ? 2 : 0;
 }
 
@@ -593,9 +637,7 @@ static u32 walk_value(EECtx *ctx, u32 o, u32 node)
 {
     RAM;
     u32 s = RD(o + 52), x = pool_next(ctx, RD(o + 76), 0x00103ac0u);
-    ARG(1, o);
-    ee_call_wide(ctx, method(ctx, o, 96));
-    ctx->r[5].d[0] = ctx->r[2].d[0];
+    ctx->r[5].d[0] = time_of(ctx, o);
     ARG(1, node);
     ee_call_wide(ctx, method(ctx, node, 156));
     uint64_t v = ctx->r[2].d[0];
@@ -603,9 +645,9 @@ static u32 walk_value(EECtx *ctx, u32 o, u32 node)
     ARG(1, o);
     ee_call_wide(ctx, method(ctx, o, 120));
     WRD(x + 16, v);
-    state_push(ctx, s, x);
+    slot at = state_push(ctx, s, x);
     u32 r = children(ctx, o, node);
-    state_pop(ctx, s, x);
+    state_pop_slot(ctx, s, at);
     ARG(1, o);
     ee_call_indirect(ctx, method(ctx, o, 124));
     return r == 2 ? 2 : 0;
@@ -622,15 +664,11 @@ static u32 box_view(EECtx *ctx, u32 o, u32 box)
     u32 b = 12 + state_top(ctx, state_stack(ctx, s,
                 state_first(ctx, s, RD(RD(G_VIEW) + 8))));
     if (RD(o + 540) != a || RD(o + 544) != b) {
-        mul_matrix(ctx, o + 476, a, b);
+        rt_mul_matrix(ctx, o + 476, a, b);
         WR(o + 540, a);
         WR(o + 544, b);
     }
-    ARG(1, o + 476);
-    ARG(2, box + 8);
-    ARG(3, box + 20);
-    hle_00212ec0(ctx);
-    return RESULT;
+    return rt_box_view(ctx, o + 476, box + 8, box + 20);
 }
 
 /* 00213700, 002132f0: a node visited only as far as it is in the view:
@@ -642,7 +680,7 @@ static u32 walk_in_view(EECtx *ctx, u32 o, u32 node)
     if (!(RD(o + 228) & 0x200u) || !(box = RD(node + 12)))
         return by_table(ctx, RD(G_PLAIN), o, node);
     u32 t = RD(G_T_BOX);
-    if (hle_type_of(ctx, box) != t) {
+    if (type_of(ctx, box) != t) {
         u32 b = RD(o + 472), gp = ctx->r[28].w[0];
         u32 lo = RD(gp - 32644u), hi = RD(gp - 32640u);
         WR(b + 8, lo);
@@ -662,7 +700,7 @@ static u32 walk_in_view(EECtx *ctx, u32 o, u32 node)
     in = r == 1 || r == 5;
     if (!in && r != 4)
         return 0;
-    state_push(ctx, RD(o + 52), RD(o + 548));
+    slot at = state_push(ctx, RD(o + 52), RD(o + 548));
     if (in) {
         u32 plain = RD(G_PLAIN);
         was = RD(o + 28);
@@ -676,7 +714,7 @@ static u32 walk_in_view(EECtx *ctx, u32 o, u32 node)
         unref(ctx, RD(o + 28));
         WR(o + 28, was);
     }
-    state_pop(ctx, RD(o + 52), RD(o + 548));
+    state_pop_slot(ctx, RD(o + 52), at);
     return r == 2 ? 2 : 0;
 }
 
@@ -736,7 +774,7 @@ static void draw_list(EECtx *ctx, u32 o, u32 models, u32 order, u32 out,
             for (u32 i = 0; (int32_t)i < (int32_t)ns; i++) {
                 LOOP;
                 u32 keyed = RD(G_T_KEYED), x = RD(from + 4 * i), num;
-                if (hle_type_of(ctx, x) == keyed) {
+                if (type_of(ctx, x) == keyed) {
                     u32 f = list_find(ctx, RD(s + 36), RD(x + 16), &k);
                     turns(ctx, k);
                     num = RD(RD(RD(s + 40) + 16) + 4 * f);
