@@ -698,9 +698,21 @@ int rt_sound_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
     if (!spu)
         rt_sound_init();
     advance();
-    snd_lock();
+    /* the mixer holds the lock for a block at a time, and the EE spun on it
+     * for 2.7 % of its time: the calls the game makes every frame go
+     * without. SetParam (volume, pitch: one aligned store each, which the
+     * mixer reads only), the queries, "may push?" and the voice clip's
+     * status (one load each) */
+    uint32_t cmd = fno >> 16 & 0xffu;
+    int free_ = sid == 0x80000701 ? (fno & 0xfff0u) == 0x8010u ||
+                                    (fno & 0xfff0u) == 0x8020u ||
+                                    (fno & 0xfff0u) == 0x8040u
+                                  : cmd == 0x0d || cmd == 0x15 || cmd == 0x1b;
+    if (!free_)
+        snd_lock();
     int r = sound_rpc(sid, fno, send, ssize, recv, rsize);
-    snd_unlock();
+    if (!free_)
+        snd_unlock();
     return r;
 }
 

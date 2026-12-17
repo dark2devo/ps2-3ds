@@ -18,7 +18,7 @@
  * thread runs (interrupt handlers called from the scheduler loop) */
 static ee_prof_stack ee_prof_sched;
 ee_prof_stack *volatile ee_prof_cur = &ee_prof_sched;
-volatile uint32_t ee_prof_tag;
+__thread volatile uint32_t ee_prof_tag;
 #endif
 
 Rt rt;

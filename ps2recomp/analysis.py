@@ -425,6 +425,21 @@ class Analysis(object):
         f.codeptrs = out
         return out
 
+    def addresses(self, f):
+        """every address the function could make with a lui and an addiu or
+        ori, whatever is between them (more than it does make)"""
+        hi, lo = set(), set()
+        for a in f.body:
+            w = self.w(a)
+            if w >> 26 == 0x0F:
+                hi.add((w & 0xFFFF) << 16)
+            elif w >> 26 == 0x09 and simm16(w):
+                lo.add(simm16(w))
+            elif w >> 26 == 0x0D:
+                lo.add(w & 0xFFFF)
+        return set((h + x) & 0xFFFFFFFF for h in hi for x in lo
+                   if self.in_text((h + x) & 0xFFFFFFFF))
+
     def run(self, extra=()):
         prog = self.prog
         self.add(prog.entry, "entry")

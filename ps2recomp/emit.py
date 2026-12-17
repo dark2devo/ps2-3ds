@@ -22,11 +22,56 @@ from decoder import (decode, branch_target, jump_target, disasm, K_NORMAL,
                      K_BAL_LIKELY, K_ERET, K_INVALID,
                      is_unconditional_branch)
 import os
+import re
 import codegen
 from regcache import regcache
 from regcache32 import regcache32, parse
 from framesave import framesave
 from memform import memform
+
+
+SHL = re.compile(r"R\((\d+)\)\.d\[0\] = R\((\d+)\)\.d\[0\] << (\d+);")
+SHR = re.compile(r"R\((\d+)\)\.d\[0\] = (?:R\((\d+)\)\.d\[0\] >> (\d+)|"
+                 r"\(uint64_t\)\(R\((\d+)\)\.sd\[0\] >> (\d+)\));")
+LEAVES = re.compile(r"\bgoto\b|\breturn;|^L_|\bf_[0-9a-f]{8}\(ctx\)|"
+                    r"ee_call_indirect|ee_syscall|ee_break|ee_cop0_op|"
+                    r"ee_bad_insn|\bswitch\b", re.M)
+
+
+def narrow(text):
+    """dsll32 r, s, k then dsrl32 / dsra32 r, r, k is how the compiler
+    extends a bool or a short: 64-bit shifts that keep 32 - k bits of the
+    low word. As two shifts of words."""
+    if not os.environ.get("PS2RECOMP_NO_SX"):
+        pos = 0
+        while True:
+            m = SHL.search(text, pos)
+            if not m:
+                break
+            pos = m.end()
+            n, k = m.group(1), int(m.group(3))
+            if k <= 32 or n == "0":
+                continue
+            reg = re.compile(r"R\(%s\)" % n)
+            u = reg.search(text, pos)
+            v = text.rfind("R(", 0, u.end()) if u else -1
+            e = SHR.match(text, v) if u else None
+            if not e or e.group(1) != n or LEAVES.search(text, pos, v):
+                continue
+            src, j = e.group(2) or e.group(4), int(e.group(3) or e.group(5))
+            if src != n or j != k:
+                continue
+            a = "R(%s).d[0] = EE_S32(R(%s).w[0] << %d);" % (
+                n, m.group(2), k - 32)
+            b = "R(%s).d[0] = EE_S32(R(%s).%s[0] >> %d);" % (
+                n, n, "w" if e.group(2) else "sw", k - 32)
+            text = text[:m.start()] + a + text[pos:e.start()] + b + \
+                text[e.end():]
+            pos = m.start() + len(a)
+        # what stays of a 64-bit shift left by 32 or more is the low word
+        text = re.sub(r"(= )R\((\d+)\)\.d\[0\] (<< (?:3[2-9]|[4-6]\d);)",
+                      r"\1(uint64_t)R(\2).w[0] \3", text)
+    return text
 
 
 class FuncEmitter(object):
@@ -41,7 +86,7 @@ class FuncEmitter(object):
     def prepare(self, f):
         """(for liveness.py) f's C before the register passes, its homed
         registers, and the parsed form: kept for emit"""
-        text, homed, p = self.text(f, "\x05"), set(), None
+        text, homed, p = narrow(self.text(f, "\x05")), set(), None
         lo, hi = (int(x, 16) for x in os.environ.get(
             "PS2RECOMP_RC32_RANGE", "0:ffffffff").split(":"))
         if not os.environ.get("PS2RECOMP_NO_RC32") and lo <= f.addr < hi:
@@ -53,10 +98,10 @@ class FuncEmitter(object):
             homed, p = set(), parse(text)
         return text, homed, p
 
-    def finish(self, prep, live, cname):
+    def finish(self, prep, live, cname, sx=None, addr=0):
         """the C of what prepare gave, with its solved liveness.Flow"""
         text, homed, p = prep
-        out = regcache32(text, homed, p, live) if p is not None else None
+        out = regcache32(text, homed, p, live, sx, addr) if p is not None else None
         if out is None:
             if live is not None:        # its callers count on the flow
                 raise RuntimeError("%s: parsed, but not emitted" % cname)
@@ -171,7 +216,7 @@ class FuncEmitter(object):
                     rs, rd = (w >> 21) & 31, (w >> 11) & 31
                     need_t = True
                     ra = "R(%d).d[0] = 0x%08xull; " % (rd, pc + 8) if rd else ""
-                    lines.append("    t_ = %s; %s%sctx->pc = 0x%08xu; "
+                    lines.append("    t_ = %s; %s%sEE_CALL_PC(ctx, 0x%08xu); "
                                  "ee_call_indirect(ctx, t_);"
                                  % (codegen.u32(rs), ra, ds, pc))
                     succ = pc + 8
@@ -246,17 +291,17 @@ class FuncEmitter(object):
             return "goto L_%08x;" % t
         if t in self.funcs:
             return "{ f_%08x(ctx); return; }" % t
-        return "{ ctx->pc = 0x%08xu; ee_call_indirect(ctx, 0x%08xu); return; }" \
+        return "{ EE_CALL_PC(ctx, 0x%08xu); ee_call_indirect(ctx, 0x%08xu); return; }" \
             % (pc, t)
 
     def _call(self, t, pc):
         if t in self.funcs:
             return "f_%08x(ctx);" % t
-        return "{ ctx->pc = 0x%08xu; ee_call_indirect(ctx, 0x%08xu); }" % (pc, t)
+        return "{ EE_CALL_PC(ctx, 0x%08xu); ee_call_indirect(ctx, 0x%08xu); }" % (pc, t)
 
     def _switch(self, f, pc):
         tbl = f.jumptables.get(pc)
-        tail = "ctx->pc = 0x%08xu; ee_call_indirect(ctx, t_); return;" % pc
+        tail = "EE_CALL_PC(ctx, 0x%08xu); ee_call_indirect(ctx, t_); return;" % pc
         if not tbl:
             return tail
         cases = []

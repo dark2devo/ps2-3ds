@@ -73,6 +73,20 @@ static void logPrintf(const char* fmt, ...)
     fflush(s_log);
 }
 
+// "log=0" in the config file: no log file at all.
+static bool logWanted(void)
+{
+    char  line[128];
+    bool  yes = true;
+    FILE* f = fopen("sdmc:/ygocmc_config.txt", "r");
+
+    if (!f) return true;
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, "log=0", 5)) yes = false;
+    fclose(f);
+    return yes;
+}
+
 // The top screen as a text console, for the error screens.
 static void topConsole(void)
 {
@@ -242,7 +256,7 @@ static void runUi(const YgoUi* ui)
 
 int main(void)
 {
-    bool     isNew3DS = false;
+    bool     isNew3DS = false, wantLog;
     int      found, rc;
     YgoDisc  disc;
     YgoUi    ui;
@@ -253,7 +267,8 @@ int main(void)
     gfxInitDefault();
     consoleInit(GFX_BOTTOM, &s_bottom);
 
-    s_log = fopen(LOG_PATH, "w");
+    wantLog = logWanted();
+    s_log = wantLog ? fopen(LOG_PATH, "w") : NULL;
     logPrintf("YGO-CMC-3DS v%s boot\n", YGO_VERSION);
 
     // The port is for the New 3DS alone, as the NFSHP2 port is.
@@ -294,9 +309,9 @@ int main(void)
         // stdout becomes the log (ps2rt logs there); the bottom console
         // keeps stderr
         logPrintf("game: booting the recompiled SLUS_209.40\n");
-        fclose(s_log);
+        if (s_log) fclose(s_log);
         s_log = NULL;
-        if (ygo_log_open(LOG_PATH)) {
+        if (ygo_log_open(wantLog ? LOG_PATH : NULL)) {
             topConsole();
             printf("\n Cannot write %s\n", LOG_PATH);
             waitForExit();

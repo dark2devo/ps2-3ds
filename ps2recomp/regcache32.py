@@ -47,12 +47,16 @@ does not take is left to regcache.py.
 import os
 import re
 
+import liveness
+import signext
+
 CALL = re.compile(r"\bf_[0-9a-f]{8}\(ctx\)|\bee_call_indirect\(|"
                   r"\bee_(?:syscall|break|cop0_op|bad_insn)\(")
 SAVED = set(range(16, 24)) | {28, 29, 30}
 SP = 29
 ACC = re.compile(r"R\((\d+)\)(?:\.(d|sd|w|sw)\[0\])?")
 B_, S_, C_ = 0, 1, 2            # join = max
+CHECK = os.environ.get("PS2RECOMP_SX_CHECK")            # signext.py
 POISON = os.environ.get("PS2RECOMP_LIVE_POISON")        # liveness.py
 
 
@@ -153,7 +157,7 @@ class P(object):
             return ("goto", m.group(1))
         if s.startswith("return;", i):
             self.i += 7
-            return ("return",)
+            return ("return", i)            # (i: no two nodes are the same)
         if s[i] == ";":
             self.i += 1
             return ("block", [])
@@ -192,6 +196,9 @@ def _const(e):
     m = re.fullmatch(r"(0x[0-9a-f]+|\d+)ull", e)
     if m:
         return int(m.group(1), 0)
+    m = re.fullmatch(r"0ull \+ (0x[0-9a-f]+|\d+)ull", e)
+    if m:
+        return int(m.group(1), 0)
     m = re.fullmatch(r"\(uint64_t\)-(\d+)ll", e)
     if m:
         return (-int(m.group(1))) & (2 ** 64 - 1)
@@ -208,7 +215,8 @@ def _sx(e, st):
     e = e.strip()
     for p in ("EE_S32(", "(uint64_t)(int64_t)(int32_t)",
               "(uint64_t)(int64_t)(int16_t)", "(uint64_t)(int64_t)(int8_t)",
-              "(uint64_t)ee_rd8(", "(uint64_t)ee_rd16("):
+              "(uint64_t)ee_rd8(", "(uint64_t)ee_rd16(", "ee_mult(",
+              "ee_multu(", "ee_madd(", "ee_maddu("):
         if p.endswith("("):
             if _whole_call(e, p):
                 return True
@@ -225,6 +233,8 @@ def _sx(e, st):
     v = _const(e)
     if v is not None:
         return _fits(v)
+    if e in ("ctx->lo.d[0]", "ctx->hi.d[0]"):
+        return True                         # mult and div leave words
     m = re.fullmatch(r"R\((\d+)\)\.d\[0\]", e)
     if m:
         n = int(m.group(1))
@@ -248,7 +258,8 @@ def _sext(n):
 
 
 class Pass(object):
-    def __init__(self, regs, homed=frozenset(), live=None):
+    def __init__(self, regs, homed=frozenset(), live=None, sx=None):
+        self.sx = sx                        # signext.SignExt, or None
         self.live = live                    # liveness.Flow, or None
         self.now = -1                       # what is needed at this point
         self.bit = {n: 2 * (n + 32 if n in homed else n) for n in regs}
@@ -270,6 +281,8 @@ class Pass(object):
                 st[n] = B_
 
     def join_into(self, lab, st):
+        if self.out is not None:            # (all joins are known)
+            return
         cur = self.label_in.get(lab)
         if cur is None:
             new = dict(st)
@@ -284,7 +297,7 @@ class Pass(object):
         code = []
         for n in sorted(self.regs if which is None else which):
             if st.get(n) == S_:
-                if self.now >> self.bit[n] & 2:
+                if self.now >> self.bit[n] & 2 or CHECK:
                     code.append("R(%d).d[0] = %s;" % (n, _sext(n)))
                 else:
                     code.append("R(%d).w[0] = r%d;" % (n, n))
@@ -320,8 +333,16 @@ class Pass(object):
 
     # simple statements ------------------------------------------------------------
 
-    def simple(self, s, st):
+    def simple(self, s, st, nd=None):
         """(code before, the statement's C, code after); updates st"""
+        known = nxt = 0
+        wide_call = False
+        if self.sx and nd is not None:
+            op = self.live.at[id(nd)][0]
+            if op.call is not None and op.sx != -1:
+                known = self.sx.after(op)
+                nxt = self.live.after(nd)
+                wide_call = "wide" if op.wide else "wret" if op.wret else ""
         pre, post = [], []
         regs = self.regs
         m = re.fullmatch(r"R\((\d+)\)\.d\[0\] = (.*)", s, re.S)
@@ -333,7 +354,8 @@ class Pass(object):
             if sx:
                 code = "r%d = (uint32_t)(%s);" % (n, e)
                 if n == SP:
-                    code += " R(%d).d[0] = %s;" % (n, _sext(n))
+                    # (in RAM: the upper half stays 0)
+                    code += " R(%d).w[0] = r%d;" % (n, n)
                     st[n] = B_
                 else:
                     st[n] = S_
@@ -355,6 +377,12 @@ class Pass(object):
                 else:
                     st[n] = S_
             return pre, code, post
+        m = re.fullmatch(r"R\((\d+)\) = R\(0\)", s)
+        if m and int(m.group(1)) in regs:
+            n = int(m.group(1))
+            st[n] = B_ if n == SP else S_
+            return pre, "R(%d).d[1] = 0; r%d = 0;%s" % (
+                n, n, " R(%d).d[0] = 0;" % n if n == SP else ""), post
         m = re.fullmatch(r"ee_(wr|rd)128\(ctx, ([^;&]*), &R\((\d+)\)\)", s)
         if m and int(m.group(3)) in regs and not self._wide(m.group(2)):
             n = int(m.group(3))
@@ -363,7 +391,7 @@ class Pass(object):
                 st[n] = C_
                 return pre, "ee_rd128(ctx, %s, &R(%d)); r%d = R(%d).w[0];" \
                     % (a, n, n, n), post
-            if st[n] == S_:
+            if st[n] != C_:
                 return pre, "ee_wr128_lh(ctx, %s, %s, R(%d).d[1]);" \
                     % (a, _sext(n), n), post
             return pre, "ee_wr128(ctx, %s, &R(%d));" % (a, n), post
@@ -375,6 +403,8 @@ class Pass(object):
             pre += self.flush(st, self.regs - self.homed)
         else:
             pre += self.flush(st, wide | writes)
+        if wide_call:
+            s = s.replace("ee_call_indirect(", "ee_call_%s(" % wide_call)
         code = self.reads(self._hide_lvalues(s), st)
         code = self._show_lvalues(code) + ";"
         for n in sorted(writes):
@@ -386,7 +416,14 @@ class Pass(object):
                 if n not in SAVED and n not in writes and \
                         n not in self.homed:
                     post.append("r%d = R(%d).w[0];" % (n, n))
-                    st[n] = C_
+                    st[n] = C_ if not known >> n & 1 else \
+                        S_ if nxt >> 2 * n & 2 else B_
+            if CHECK:
+                for n in sorted(regs):
+                    if known >> n & 1 and n not in SAVED and \
+                            n not in self.homed and \
+                            self.live.at[id(nd)][1].live >> 2 * n & 1:
+                        post.append(signext.check(n, self.pc))
         return pre, code, post
 
     def _wide(self, s):
@@ -427,7 +464,16 @@ class Pass(object):
         k = nd[0]
         if k == "comment":
             self.emit("    " + nd[1])
+            self.pc = int(nd[1][3:11], 16)
             return st
+        if self.sx and st is not None and self.out is not None:
+            op = self.live.at[id(nd)][0]
+            if op.sx != -1:
+                need = op.live | op.live >> liveness.ASSUMED
+                for n, b in self.bit.items():
+                    if st[n] == C_ and op.sx >> b // 2 & 1 and need >> b & 3:
+                        raise RuntimeError("%08x r%d: known for a word at %s, "
+                                           "not here" % (self.pc, n, nd[:2]))
         if self.live and st is not None:
             self.at(st, self.live.before(nd))
         if k == "label":
@@ -440,6 +486,8 @@ class Pass(object):
             self.emit("L_%s:;" % lab)
             li = self.label_in.get(lab)
             return dict(li) if li is not None else None
+        if st is None and self.out is None:
+            return None                     # not reached yet, or never
         if st is None:
             st = {n: C_ for n in self.regs}     # not reached: any is right
             dead = True
@@ -464,7 +512,7 @@ class Pass(object):
             self.emit("    }")
             return st2
         if k == "simple":
-            pre, code, post = self.simple(nd[1], st)
+            pre, code, post = self.simple(nd[1], st, nd)
             self.emit("    " + " ".join(pre + [code] + post))
             return st
         if k == "if":
@@ -575,19 +623,42 @@ def parse(text, entry_marker="EE_FUNC_ENTRY("):
     return head + sep + entry, nodes, regs
 
 
-def regcache32(text, homed=frozenset(), parsed=None, live=None):
+def passed(live, start, sx):
+    """the registers that come in, or from a call, as a word and go on to
+    where the upper half is read: to be made here, though nothing here may
+    touch them"""
+    v = start & signext.regs_h(live.before_op(live.entry))
+    for op, nxt in live.at.values():
+        if op.call not in (None, "ret") and op.sx != -1:
+            v |= sx.after(op) & ~signext.SAVED & \
+                signext.regs_h(nxt.live)
+    v &= signext.GPRS & ~signext.ALWAYS
+    return set(n for n in range(1, 32) if v >> n & 1)
+
+
+def regcache32(text, homed=frozenset(), parsed=None, live=None, sx=None,
+               addr=0):
     """the function's C with its registers in locals; None when the parser
     does not take it. parsed: parse(text), if done; live: liveness.Flow of
-    its nodes, solved"""
+    its nodes, solved; sx: signext.SignExt, with the function's address"""
     parsed = parsed or parse(text)
     if parsed is None:
         return None
     top, nodes, regs = parsed
+    if sx:
+        regs = regs | passed(live, sx.start[addr], sx) - set(homed)
     if not regs:
         return text.replace("\x01", "").replace("\x02", "")
     homed = set(homed) & regs
-    ps = Pass(regs, homed, live)
+    ps = Pass(regs, homed, live, sx)
+    ps.pc = addr
     start = {n: C_ for n in regs}
+    if sx:
+        for n in regs - homed:
+            # (S: something here needs the upper half, and has to make it)
+            if sx.start[addr] >> n & 1:
+                start[n] = S_ if live.before_op(live.entry) >> 2 * n & 2 \
+                    and n != SP else B_
     try:
         for _ in range(64):
             ps.changed = False
@@ -602,6 +673,10 @@ def regcache32(text, homed=frozenset(), parsed=None, live=None):
         return None
     decl = "    uint32_t %s;\n" % ", ".join(
         "r%d = R(%d).w[0]" % (n, n) for n in sorted(regs))
+    if sx and CHECK:
+        decl += "".join(
+            "    %s\n" % signext.check(n, addr) for n in sorted(regs - homed)
+            if sx.start[addr] >> n & 1 and live.entry.live >> 2 * n & 1)
     out = decl + "\n".join(ps.out) + "\n}\n"
     if homed:
         out = re.sub(r"R\((\d+)\)", lambda m: "h_%s" % m.group(1)

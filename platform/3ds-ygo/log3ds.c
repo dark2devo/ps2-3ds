@@ -100,6 +100,21 @@ static ssize_t log_write_r(struct _reent *r, void *fd, const char *ptr,
     return (ssize_t)len;
 }
 
+/* no log: the text goes nowhere */
+static ssize_t drop_write_r(struct _reent *r, void *fd, const char *ptr,
+                            size_t len)
+{
+    (void)r;
+    (void)fd;
+    (void)ptr;
+    return (ssize_t)len;
+}
+
+static const devoptab_t s_dropdotab = {
+    .name = "nolog",
+    .write_r = drop_write_r,
+};
+
 static const devoptab_t s_dotab = {
     .name = "ygolog",
     .write_r = log_write_r,
@@ -259,6 +274,12 @@ static void at_exit(void)
 
 int ygo_log_open(const char *path)
 {
+    if (!path) {
+        fflush(stdout);
+        devoptab_list[STD_OUT] = &s_dropdotab;
+        setvbuf(stdout, NULL, _IOFBF, 4096);
+        return 0;
+    }
     /* not O_APPEND: the offset is ours (one FS request per write) */
     s_fd = open(path, O_WRONLY | O_CREAT, 0644);
     if (s_fd < 0)

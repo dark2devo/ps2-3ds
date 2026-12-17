@@ -134,6 +134,9 @@ void     ee_bad_insn(EECtx *ctx, uint32_t pc, uint32_t word);
 /* Call the function at guest address addr (jalr, jr to a non-ra register,
  * unresolved tail calls); ee_unresolved_call() if there is none. */
 void      ee_call_indirect(EECtx *ctx, uint32_t addr);
+/* the same where 64-bit values may go through (ps2recomp/signext.py) */
+void      ee_call_wide(EECtx *ctx, uint32_t addr);
+void      ee_call_wret(EECtx *ctx, uint32_t addr);
 /* The recompiled function starting at addr, or NULL. */
 ee_func_t ee_lookup_func(uint32_t addr);
 extern const uint32_t ee_func_count;

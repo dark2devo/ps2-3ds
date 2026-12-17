@@ -2371,3 +2371,50 @@ without any drawing the main thread alone does about 50 vsync/s in a battle
 (with prof=1), which is also what the battle has to gain next. Not drawing
 the camera views either is faster, but the game then plays differently: its
 animations advance when their objects are drawn.
+
+## Azahar, 2026-12-17: upper halves over the whole program, the scene walk in C
+
+On the console the main thread waits for its instruction cache more than it
+computes, so what helps is less code.
+
+**Sign-extended words (`ps2recomp/signext.py`).** The recompiled functions
+kept the 64-bit registers of the EE though nearly every value is an int or a
+pointer: the upper half was stored at calls, copied and compared. Now a
+forward pass over the whole program finds where a register holds a
+sign-extended word (at function starts, after calls, at joins), and
+`liveness.py` drops the upper halves nobody reads. In the generated C: whole
+stores of words 103,400 -> 59,500, 64-bit copies 25,700 -> ~4,500, 64-bit
+shifts 14,000 -> ~3,000. Two mistakes found by the pictures on the way, both
+in the rules for what passes through a function untouched:
+
+* a 64-bit id returned by one call through a pointer and given to the next
+  (00208a40, 0020b540): an argument of a pointer call is a use of 64 bits
+  where a function whose address is taken reads it so;
+* an argument a function never touches but hands on (00326840 -> 00214590):
+  known for a word, so nobody made its upper half. `passed()` in
+  `regcache32.py` has it made there.
+
+`PS2RECOMP_SX_CHECK=1` tests the facts as the game runs;
+`PS2RECOMP_LIVE_POISON=1` writes garbage into each half left out.
+
+**The scene walk (`ps2rt/hle_scene.c`).** The traversal of the scene graph,
+the stacks of drawing state it pushes and pops, the culling around
+00212ec0 and the list of states per model (002281e0): 16 functions in C,
+3,000 ARM instructions for what was ~28 % + 4 % of the main thread in a
+battle. Native code does not save the registers a callee keeps, so
+`liveness.py` passes its callers' needs on to what it calls.
+
+Checked on the PC: the battle route of 9800 vsyncs draws the same 3273
+pictures and ends at the same cycle, also with the poison build.
+
+Azahar, `threads=2 pace=0 prof=0`, vsync/s (60 is full speed):
+
+| | before | now |
+|---|---|---|
+| menus | 168.4 | 189.9 |
+| Select Area | 70.9 | 75.6 |
+| Area 1 | 63.7 | 71.2 |
+| duel arena | 64.3 | 74.2 |
+| dialogue | 62.7 | 73.6 |
+| zoom | 43.5 | 50.6 |
+| battle | 60.2 | 65.5 |

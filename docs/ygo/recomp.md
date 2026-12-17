@@ -137,6 +137,15 @@ void f_002b16c0(EECtx *ctx)
   and the stores merge as on a little-endian R5900 (`lwr` keeps bits 63..32
   unless it loads a whole word).
 
+### Upper halves
+
+The passes after `emit.py`: `framesave.py`, then `regcache32.py` (registers
+in 32-bit locals) with `liveness.py` (backward: what is read later) and
+`signext.py` (forward: what is a sign-extended word), both over the whole
+program. `PS2RECOMP_NO_SX` / `PS2RECOMP_NO_LIVE` turn them off,
+`PS2RECOMP_SX_CHECK=1` / `PS2RECOMP_LIVE_POISON=1` make test builds.
+Functions in `--hle`'s list marked `words` read their arguments as words.
+
 ### `include/ee_ctx.h` -- the runtime interface
 
 `EECtx` holds the 32 128-bit GPRs, HI and LO as 128-bit registers (HI1/LO1

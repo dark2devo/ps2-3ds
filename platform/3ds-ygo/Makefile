@@ -45,6 +45,7 @@ CTRULIB ?= $(DEVKITPRO)/libctru
 ARCH    := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 OPT     ?= -O2
 GENOPT  ?= -O2
+PROBE   ?= 0
 VUOPT   ?= -O2
 INC     := -I$(ROOT)/ps2recomp/include -I$(ROOT)/ps2rt -I$(ROOT)/ps2recomp/vu \
            -I$(ROOT)/gs -I$(CTRULIB)/include
@@ -52,7 +53,7 @@ CFLAGS  := $(ARCH) $(OPT) -g -std=gnu99 -Wall -Wno-unused-parameter \
            -Wno-format-truncation -ffunction-sections -D__3DS__ -DEE_PROF=$(PROF) $(INC)
 # a section a function: the app is linked with the hot ones together
 # (hot_funcs.txt, tools/ygo_hot_order.py; $(OUT)/order.ld)
-GENFLAGS := $(ARCH) $(GENOPT) -ffunction-sections -std=gnu99 -w -fno-strict-aliasing -DEE_PROF=$(PROF) \
+GENFLAGS := $(ARCH) $(GENOPT) -ffunction-sections -std=gnu99 -w -fno-strict-aliasing -DEE_PROF=$(PROF) -DEE_PROBE=$(PROBE) \
            -I$(ROOT)/ps2recomp/include -I$(GEN) -include $(ROOT)/ps2rt/rt_hook.h
 VUFLAGS := $(ARCH) $(VUOPT) -std=gnu99 -w -fno-math-errno -ffp-contract=off \
            -I$(ROOT)/ps2recomp/vu -I$(VUGEN)

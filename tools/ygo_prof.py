@@ -38,10 +38,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("file")
     ap.add_argument("-n", type=int, default=40)
+    ap.add_argument("--range", help="samples A:B only (the log's counts)")
     ap.add_argument("--edges", action="store_true")
     ap.add_argument("--under", type=lambda s: int(s, 16))
     a = ap.parse_args()
     samples = read(a.file)
+    if a.range:
+        lo, hi = a.range.split(":")
+        samples = samples[int(lo or 0):int(hi) if hi else None]
     if a.under is not None:
         samples = [(t, c[c.index(a.under) + 1:]) for t, c in samples
                    if a.under in c]

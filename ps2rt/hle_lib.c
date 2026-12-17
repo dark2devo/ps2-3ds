@@ -82,18 +82,28 @@ static uint32_t copy_loops(uint32_t n, int aligned, uint32_t first,
     return k + (n ? n - 1 : 0);
 }
 
+/* the callers count on words only ("words" in hle_funcs.txt: the upper
+ * halves of a0-a2 may be anything), the originals on whole registers */
+static void word_args(EECtx *ctx)
+{
+    for (int i = 4; i <= 6; i++)
+        ctx->r[i].d[0] = (uint64_t)(int64_t)(int32_t)ctx->r[i].w[0];
+}
+
 /* memcpy(a0, a1, a2) */
 void hle_0029ba08(EECtx *ctx)
 {
     uint32_t d = ctx->r[4].w[0], s = ctx->r[5].w[0], n = ctx->r[6].w[0];
-    if (ctx->r[6].w[1] || !in_ram(d, n) || !in_ram(s, n) || d - s < n ||
+    if (!in_ram(d, n) || !in_ram(s, n) || d - s < n ||
         s - d < n) {                    /* (overlapping: as it copies) */
+        word_args(ctx);
         orig_0029ba08(ctx);
         return;
     }
     uint8_t *dp = ctx->ram + d;
     const uint8_t *sp = ctx->ram + s;
     if (EE_UNLIKELY(checking())) {
+        word_args(ctx);
         orig_0029ba08(ctx);
         counted(memcmp(dp, sp, n) != 0 || ctx->r[2].w[0] != d, "memcpy", ctx);
         return;
@@ -102,7 +112,7 @@ void hle_0029ba08(EECtx *ctx)
         qcpy(dp, sp, n);
     else
         memcpy(dp, sp, n);
-    ctx->r[2].d[0] = ctx->r[4].d[0];
+    ctx->r[2].d[0] = (uint64_t)(int64_t)(int32_t)d;
     loops(ctx, copy_loops(n, ((d | s) & 15u) == 0, 32u, 1u));
 }
 
@@ -110,13 +120,15 @@ void hle_0029ba08(EECtx *ctx)
 void hle_0029bbbc(EECtx *ctx)
 {
     uint32_t d = ctx->r[4].w[0], n = ctx->r[6].w[0];
-    if (ctx->r[6].w[1] || !in_ram(d, n)) {
+    if (!in_ram(d, n)) {
+        word_args(ctx);
         orig_0029bbbc(ctx);
         return;
     }
     if (EE_UNLIKELY(checking())) {
         uint8_t v = ctx->r[5].b[0];
         int bad = 0;
+        word_args(ctx);
         orig_0029bbbc(ctx);
         for (uint32_t i = 0; i < n; i++)
             bad |= ctx->ram[d + i] != v;
@@ -124,7 +136,7 @@ void hle_0029bbbc(EECtx *ctx)
         return;
     }
     memset(ctx->ram + d, ctx->r[5].b[0], n);
-    ctx->r[2].d[0] = ctx->r[4].d[0];
+    ctx->r[2].d[0] = (uint64_t)(int64_t)(int32_t)d;
     loops(ctx, copy_loops(n, (d & 15u) == 0, 8u, 0u));
 }
 

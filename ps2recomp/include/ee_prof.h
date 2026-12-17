@@ -42,7 +42,7 @@ typedef struct ee_prof_stack {
 } ee_prof_stack;
 
 extern ee_prof_stack *volatile ee_prof_cur;
-extern volatile uint32_t ee_prof_tag;
+extern __thread volatile uint32_t ee_prof_tag;  /* the VIF1 parser also runs on the VU thread */
 
 static inline void ee_prof_in(uint32_t a)
 {

@@ -55,6 +55,25 @@ void hle_0024d6b0(EECtx *ctx);
 void orig_0024d6b0(EECtx *ctx);
 void hle_0024db90(EECtx *ctx);
 void orig_0024db90(EECtx *ctx);
+/* hle_scene.c */
+void hle_0013a8e0(EECtx *ctx);
+void hle_00200c80(EECtx *ctx);
+void hle_00200e80(EECtx *ctx);
+void hle_00201120(EECtx *ctx);
+void hle_002014d0(EECtx *ctx);
+void hle_00201a90(EECtx *ctx);
+void hle_00201b60(EECtx *ctx);
+void hle_00201ef0(EECtx *ctx);
+void hle_00209de0(EECtx *ctx);
+void hle_0020a800(EECtx *ctx);
+void hle_0020aa80(EECtx *ctx);
+void hle_0020b4d0(EECtx *ctx);
+void hle_00213700(EECtx *ctx);
+void hle_0022ea60(EECtx *ctx);
+void hle_0022ed40(EECtx *ctx);
+void hle_002281e0(EECtx *ctx);
+void orig_00201120(EECtx *ctx);
+void orig_002014d0(EECtx *ctx);
 void orig_002b6c80(EECtx *ctx);
 /* hle_view.c: while views with strips are drawn */
 extern int rt_view_strips;

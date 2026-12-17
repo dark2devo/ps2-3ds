@@ -50,6 +50,10 @@
 #ifndef EE_FUNC_ENTRY
 #define EE_FUNC_ENTRY(ctx, addr) ((void)0)
 #endif
+/* before a call through a pointer: its pc, for messages */
+#ifndef EE_CALL_PC
+#define EE_CALL_PC(ctx, addr) ((ctx)->pc = (addr))
+#endif
 
 #define R(n) (ctx->r[n])
 

@@ -1,6 +1,7 @@
 # Functions of SLUS_209.40 that ps2rt replaces by native code
 # (ps2recomp --hle): f_X calls hle_X(ctx); the recompiled body is orig_X.
-# Keep in step with hle.h.
+# Keep in step with hle.h. "words": the native code reads its arguments as
+# 32-bit words though the original handles all their bits (signext.py).
 002854a8  # sceSifInitRpc
 00284dd8  # sceSifInitCmd
 00285be8  # sceSifBindRpc
@@ -26,8 +27,8 @@
 002a5f60  # __floatdisf (hle_float.c)
 002a6300  # __fixsfdi (hle_float.c)
 002a64e8  # __fixunssfsi (hle_float.c)
-0029ba08  # memcpy (hle_lib.c)
-0029bbbc  # memset (hle_lib.c)
+0029ba08 words  # memcpy (hle_lib.c)
+0029bbbc words  # memset (hle_lib.c)
 002a46a8  # __divdi3 (hle_lib.c)
 002a4d40  # __moddi3 (hle_lib.c)
 002a53d0  # __udivdi3 (hle_lib.c)
@@ -35,3 +36,19 @@
 0024d6b0  # dirty GS registers into a packet (hle_lib.c)
 0024db90  # listed GS registers into a packet (hle_lib.c)
 002a9e20  # the scene's draw call: views under full panels are skipped (hle_view.c)
+0013a8e0  # a list gets more items (hle_scene.c)
+00200c80  # the changed states collected (hle_scene.c)
+00200e80  # and those not at their default (hle_scene.c)
+00201120  # a keyed state pushed (hle_scene.c)
+002014d0  # and popped (hle_scene.c)
+00201a90  # a state pushed (hle_scene.c)
+00201b60  # and popped (hle_scene.c)
+00201ef0  # a state's stack marked as changed (hle_scene.c)
+00209de0  # scene walk: a node with states (hle_scene.c)
+0020a800  # scene walk: with a matrix (hle_scene.c)
+0020aa80  # scene walk: with keyed states (hle_scene.c)
+0020b4d0  # scene walk: with a value (hle_scene.c)
+00213700  # scene walk: culled by its box (hle_scene.c)
+0022ea60  # scene walk: a node (hle_scene.c)
+0022ed40  # scene walk: a node's children (hle_scene.c)
+002281e0  # the states and packets of the models to draw (hle_scene.c)

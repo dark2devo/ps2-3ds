@@ -4,7 +4,7 @@
  *
  * A thread above the main thread on its core wakes every millisecond and
  * copies the running EE thread's shadow call stack and the runtime tag
- * (ee_prof.h), from vsync PROF_FROM to PROF_TO (Area 1 of the bench run),
+ * (ee_prof.h), in the vsyncs of PROF_WINS (the bench run's zoom and battle),
  * then writes them to sdmc:/ygocmc_prof.bin for tools/ygo_prof.py:
  * "YPF1", u32 samples, u32 words; per sample u32 (tag << 16 | k), then k
  * addresses, outermost first. Being above the main thread, it sees the
@@ -18,23 +18,31 @@
 void ygo_prof_start(void);
 
 #if EE_PROF
-#define PROF_FROM 4450u
-#define PROF_TO   5050u
-#define PROF_WORDS (512u * 1024u)
+/* the windows, first and end vsync; the log tells each one's samples */
+static const uint32_t wins[][2] = { { 7640u, 8040u }, { 9550u, 10150u } };
+#define PROF_WINS (sizeof wins / sizeof wins[0])
+#define PROF_WORDS (1024u * 1024u)
 
 static uint32_t *buf;
+static volatile uint32_t *main_tag;     /* the main thread's ee_prof_tag */
 static uint32_t nw, ns;
 
 static void sampler(void *arg)
 {
     (void)arg;
+    uint32_t w = 0;
     for (;;) {
         svcSleepThread(1000000);
         uint32_t v = rt.vsync_count;
-        if (v < PROF_FROM)
+        if (v >= wins[w][1]) {
+            printf("prof: %u samples up to vsync %u\n", (unsigned)ns,
+                   (unsigned)wins[w][1]);
+            if (++w == PROF_WINS)
+                break;
             continue;
-        if (v >= PROF_TO)
-            break;
+        }
+        if (v < wins[w][0])
+            continue;
         ee_prof_stack *s = ee_prof_cur;
         uint32_t n = s->n, k = n < EE_PROF_DEPTH ? n : EE_PROF_DEPTH;
         /* a deep chain (the scene graph's recursion): its 16 outermost and
@@ -42,7 +50,7 @@ static void sampler(void *arg)
         uint32_t head = k > 64 ? 16 : k, tail = k > 64 ? 47 : 0;
         if (nw + 2 + head + tail > PROF_WORDS)
             break;
-        buf[nw++] = ee_prof_tag << 16 | (head + (tail ? 1 + tail : 0));
+        buf[nw++] = *main_tag << 16 | (head + (tail ? 1 + tail : 0));
         for (uint32_t i = 0; i < head; i++)
             buf[nw++] = s->a[i];
         if (tail) {
@@ -69,13 +77,14 @@ void ygo_prof_start(void)
         printf("prof: no memory for the samples\n");
         return;
     }
+    main_tag = &ee_prof_tag;
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     if (!threadCreate(sampler, NULL, 16 * 1024, prio > 0x18 ? prio - 1 : prio,
                       0, true))
         printf("prof: no sampler thread\n");
     else
-        printf("prof: sampling vsyncs %u-%u\n", PROF_FROM, PROF_TO);
+        printf("prof: sampling\n");
 }
 #else
 void ygo_prof_start(void) {}
