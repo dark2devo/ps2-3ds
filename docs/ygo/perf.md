@@ -2571,6 +2571,12 @@ run 29 35.5, 31A 38.6, 31B (`vucore=1`, the GS thread on core 2) 39.4;
 250-300: 31.8, 34.6, 35.8. The GS thread no longer waits for nothing (31A 2 %
 idle, 31B 20 %), but the GPU's busy time a frame went 16 -> 41 ms (GX queue
 not empty: 29 % -> 80 % of the time), in every 3D scene, about 9 ms a kick
-against 1.6. `abtest=N` switches between the three suspects (kept models in
+against 1.6. The cause, seen first as grainier greenery: the texture budget raised to
+26 MB left linear memory under MIP_RESERVE, so textures came without
+mipmaps (run 29 3451 made with them, run 31A 311; linear memory free at the
+end 17.6 -> 8.7 MB), and minified textures without them make the GPU read
+all over FCRAM (as in run 10). Back to 20 MB; the log counts textures left
+without mipmaps for want of memory. Azahar: 0 such, the arena pictures as
+before 81b4a0f. `abtest=N` switches between the other suspects (kept models in
 the GPU's memory, 32-draw kicks, the new chains) every N seconds in one run.
 

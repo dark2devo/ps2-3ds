@@ -175,6 +175,7 @@ static u32 s_combiner_key[8];
 static C3D_Tex s_fogramp;              /* 256x8 L8: texel x = x (F/255) */
 static int s_combiner_ok;
 static u64 s_mip_texs;                 /* textures made with mipmaps */
+static u64 s_mip_short;                /* and without, linear memory short */
 static u64 s_mip_draws[2];             /* draws with them: level 0 only, all levels */
 
 void gs_pica_set_pool(int on) { s_pool = on; }
@@ -1498,8 +1499,11 @@ static void *tex_create(const uint32_t *rgba, int w, int h, int cap, int mip)
     PTex *x = calloc(1, sizeof *x);
     if (!x)
         return NULL;
-    mip = mip && s_mip && pw >= MIP_MIN && ph >= MIP_MIN &&
-          linearSpaceFree() > MIP_RESERVE + (u32)pw * ph * 6;
+    mip = mip && s_mip && pw >= MIP_MIN && ph >= MIP_MIN;
+    if (mip && linearSpaceFree() <= MIP_RESERVE + (u32)pw * ph * 6) {
+        mip = 0;
+        s_mip_short++;
+    }
     if (mip && C3D_TexInitMipmap(&x->tex, (u16)pw, (u16)ph, GPU_RGBA8)) {
         s_mip_texs++;
     } else if (!C3D_TexInit(&x->tex, (u16)pw, (u16)ph, GPU_RGBA8)) {
@@ -2007,16 +2011,18 @@ int gs_pica_init(int res_full, int texmax)
     gs_hw_set_log(hw_log);
     /* the Free Battle loading screen streams ~20 MB (decoded) of textures
      * through VRAM each frame: 26 MB keeps them all (gs_hw.c finds them
-     * again by content) */
+     * again by content). Not more: at 26 MB (run 31) the linear memory
+     * left fell under MIP_RESERVE and most textures came without mipmaps,
+     * grainy, and the GPU's time a frame went 16 -> 41 ms */
     /* the budget in the linear memory the textures take (be_tex_bytes;
      * it counted the GS's RGBA8 size before, up to 4x the stored size at
      * texmax 256: the card selection re-created ~60 textures a frame,
      * run 19); tex_create failing drops more */
-    gs_hw_set_tex_budget(26u << 20);
+    gs_hw_set_tex_budget(20u << 20);
     gs_hw_tex_bytes = be_tex_bytes;
     gs_hw_set_backend(&s_be);
     printf("gspica: GS on the GPU (res %s: targets %dx%d, texmax %d, mipmaps %s, arena %d KB, "
-           "texture budget 26 MB), linear %u KB free, VRAM %u KB free\n",
+           "texture budget 20 MB), linear %u KB free, VRAM %u KB free\n",
            res_full ? "full" : "native", s_rt_w, s_rt_h, texmax, s_mip ? "on" : "off", (NSEG * ARENA_BYTES) >> 10,
            (unsigned)(linearSpaceFree() >> 10), (unsigned)(vramSpaceFree() >> 10));
     return 1;
@@ -2035,6 +2041,7 @@ void gs_pica_stats(GSPicaStats *s)
     s->splits = s_splits;
     s->kicks = s_kicks;
     s->mip_texs = s_mip_texs;
+    s->mip_short = s_mip_short;
     s->mip_draws_2d = s_mip_draws[0];
     s->mip_draws_3d = s_mip_draws[1];
     s->gpu_draw_us = s_gpu_draw_us;
