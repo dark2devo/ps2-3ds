@@ -2580,3 +2580,19 @@ without mipmaps for want of memory. Azahar: 0 such, the arena pictures as
 before 81b4a0f. `abtest=N` switches between the other suspects (kept models in
 the GPU's memory, 32-draw kicks, the new chains) every N seconds in one run.
 
+### Run 32, run 33 (console, `abtest=8`)
+
+Run 32 (the 26 MB build): battle 48.8 vsync/s and the GPU 14.9 ms a frame in
+the first two minutes, while textures still got mipmaps; then 20-36 vsync/s
+and 47-78 ms, in all eight settings alike.
+
+Run 33 (20 MB, 7d82a83): mean over the run 45.2 vsync/s (run 29 36.9, 31A
+40.7); the battle at 200-250 HLE batches a vsync, median 49.3 (run 29 35.5);
+the GPU 15-19 ms a frame throughout; 7 textures without mipmaps in 11
+minutes. Per setting, battle median vsync/s: models copied 44.8 / 44.0 /
+42.5 / 48.2, from the GPU's copy 51.4 / 49.2 / 48.1 / 51.6 (k12 old, k32
+old, k12 new, k32 new). Kept: all three on (the default). Slow still: one
+scene of ~2 minutes (also in runs 29-32) at ~25 vsync/s, where 10-12 MB a
+second of put-off transfers are copied after all and texture compares read
+12 MB; the GS thread's upload 26 %, gifref records 25 %.
+
