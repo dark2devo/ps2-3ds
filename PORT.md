@@ -55,6 +55,8 @@ console, [AZ] in Azahar only. Details: `docs/ygo/perf.md`, `3ds.md`, `gs.md`,
 8. **Textures**: mipmaps for 3D draws only (with draws sent in pieces: GPU
    43-65 -> 11 ms a frame [HW]; 2D goes blurry with them); render at 320x240;
    never read a render target back (140 ms), copy it on the GPU.
+   Keep linear memory free for the mipmaps: a bigger texture cache that
+   eats it loses them silently (run 31: GPU 16 -> 41 ms a frame, grainy).
 9. **Send draws in pieces** (every 12 draws): the GPU works while the CPU
    builds the rest.
 10. citro3d: set only state that changed; its per-draw cost shows at 3 000
