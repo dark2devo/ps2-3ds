@@ -189,11 +189,13 @@ static const TpEntry *tp_find(u64 key)
 /* ---- transfers learnt while running (gs_texlearn) ---- */
 
 /* the blocks of a whole transfer from 0, 0 (offsets from BP), by its
- * shape; n 0 if it does not write whole blocks, each once */
+ * shape: those of its rows 0..hb, hb its height rounded down to whole
+ * blocks (the rows below are written by pixels: gs_texpack_blit's 2); n 0
+ * if its width is not whole blocks or a block comes twice */
 #define SHAPES 64
 typedef struct Shape {
     int psm;
-    u32 bw, w, h, n;
+    u32 bw, w, h, n, hb;
     int run;                        /* the blocks are one run, in order */
     u16 *off;
 } Shape;
@@ -204,7 +206,7 @@ static const Shape *shape_get(const GSTransfer *t)
 {
     static u8 seen[GS_BLOCKS / 8];
     Shape *s;
-    u32 i, n = 0, cw, ch, sh, x, y, twice = 0;
+    u32 i, n = 0, cw, ch, sh, x, y, twice = 0, hb;
     for (i = 0; i < nshapes; i++)
         if (shapes[i].psm == t->psm && shapes[i].bw == t->bw && shapes[i].w == t->w &&
             shapes[i].h == t->h)
@@ -214,15 +216,17 @@ static const Shape *shape_get(const GSTransfer *t)
     s = &shapes[nshapes];
     s->psm = t->psm; s->bw = t->bw; s->w = t->w; s->h = t->h; s->n = 0;
     gs_blk_geom(t->psm, &cw, &ch, &sh);
-    if (!(t->w & (cw - 1)) && !(t->h & (ch - 1)) && t->w <= 2048 && t->h <= 2048 &&
-        (u64)(t->w / cw) * (t->h / ch) <= GS_BLOCKS) {
-        n = (t->w / cw) * (t->h / ch);
+    hb = t->h & ~(ch - 1);
+    s->hb = hb;
+    if (!(t->w & (cw - 1)) && hb && t->w <= 2048 && t->h <= 2048 &&
+        (u64)(t->w / cw) * (hb / ch) <= GS_BLOCKS) {
+        n = (t->w / cw) * (hb / ch);
         s->off = (u16 *)malloc(n * sizeof *s->off);
         if (!s->off)
             return NULL;
         memset(seen, 0, sizeof seen);
         i = 0;
-        for (y = 0; y < t->h; y += ch)
+        for (y = 0; y < hb; y += ch)
             for (x = 0; x < t->w; x += cw) {
                 u32 b = (gs_mem_addr(t->psm, 0, t->bw, (int)x, (int)y) >> sh) &
                         (GS_BLOCKS - 1);
@@ -298,6 +302,21 @@ static int lt_evict(void)
     return 1;
 }
 
+/* why a transfer written by pixels was not learnt */
+enum { LT_FIRST, LT_SHAPE, LT_BIG, LT_FULL, LT_PSM, LT_MEM };
+static void lt_refuse(const GSTransfer *t, int why)
+{
+    gs_tp_stats.refused[why]++;
+    if ((u64)t->w * t->h * (u32)gs_psm_bits(t->psm) >= 64u * 1024u * 8u) {
+        gs_tp_stats.ref_psm = (u32)t->psm; gs_tp_stats.ref_bw = t->bw;
+        gs_tp_stats.ref_w = t->w; gs_tp_stats.ref_h = t->h; gs_tp_stats.ref_why = (u32)why;
+#ifndef __3DS__
+        if (getenv("YGO_LEARNLOG"))
+            fprintf(stderr, "LT refuse %d psm %d bw %u %ux%u bp %u\n", why, t->psm, t->bw, t->w, t->h, t->bp);
+#endif
+    }
+}
+
 /* a transfer just written to VRAM pixel by pixel */
 static void lt_learn(const GSTransfer *t, u64 key)
 {
@@ -309,20 +328,34 @@ static void lt_learn(const GSTransfer *t, u64 key)
     lt_tick++;
     if (*sn != (u32)key) {
         *sn = (u32)key;
+        lt_refuse(t, LT_FIRST);
         return;
     }
     s = shape_get(t);
-    if (!s || !s->n || s->n * 256u > lt_budget / 4u || lt_find(key))
+    if (!s || !s->n) {
+        lt_refuse(t, LT_SHAPE);
+        return;
+    }
+    if (s->n * 256u > lt_budget / 4u) {
+        lt_refuse(t, LT_BIG);
+        return;
+    }
+    if (lt_find(key))
         return;
     while (lt_bytes + s->n * 256u > lt_budget)
-        if (!lt_evict())
+        if (!lt_evict()) {
+            lt_refuse(t, LT_FULL);
             return;
+        }
     e = (Learnt *)malloc(sizeof *e);
-    if (!e)
+    if (!e) {
+        lt_refuse(t, LT_MEM);
         return;
+    }
     e->data = (u8 *)malloc(s->n * 256u);
     if (!e->data) {
         free(e);
+        lt_refuse(t, LT_MEM);
         return;
     }
     for (i = 0; i < s->n; i++)
@@ -344,7 +377,7 @@ static void lt_learn(const GSTransfer *t, u64 key)
 typedef struct Prep {
     const u16 *off;
     const u8 *d;
-    u32 n;
+    u32 n, hb;
     int run;
 } Prep;
 
@@ -359,6 +392,7 @@ static int prep_get(const GSTransfer *t, u64 key, Prep *p)
         p->d = tp_buf + e->data;
         p->n = e->nblk;
         p->run = (int)e->run;
+        p->hb = t->h;
         return 1;
     }
     l = lt_budget ? lt_find(key) : NULL;
@@ -369,11 +403,14 @@ static int prep_get(const GSTransfer *t, u64 key, Prep *p)
         p->d = l->data;
         p->n = l->s->n;
         p->run = l->s->run;
+        p->hb = l->s->hb;
         gs_tp_stats.learnt_hits++;
         return 1;
     }
     return 0;
 }
+
+u32 gs_tp_tail_y;
 
 int gs_texpack_blit(const GSTransfer *t, u64 key)
 {
@@ -411,6 +448,10 @@ int gs_texpack_blit(const GSTransfer *t, u64 key)
         }
     }
     gs_tp_stats.hit_bytes += (u64)p.n * 256u;
+    if (p.hb < t->h) {
+        gs_tp_tail_y = p.hb;
+        return 2;
+    }
     return 1;
 }
 
@@ -418,7 +459,7 @@ int gs_texpack_unchanged(const GSTransfer *t, u64 key, u32 g)
 {
     Prep p;
     u32 i, bp = t->bp;
-    if (tp_check || !prep_get(t, key, &p))
+    if (tp_check || !prep_get(t, key, &p) || p.hb < t->h)
         return 0;
     for (i = 0; i < p.n; i++) {
         u32 b = (bp + p.off[i]) & (GS_BLOCKS - 1);

@@ -2596,3 +2596,16 @@ scene of ~2 minutes (also in runs 29-32) at ~25 vsync/s, where 10-12 MB a
 second of put-off transfers are copied after all and texture compares read
 12 MB; the GS thread's upload 26 %, gifref records 25 %.
 
+### Select Monster (after run 33)
+
+The screen the user found slow (run 33: ~25 vsync/s for its 2 minutes). Every
+frame the game sends a PSMT4 image 1024x1023 (bw 16, 512 KB) that is not in
+the pack, and learning took only transfers of whole blocks: 1023 rows are
+63 block rows and 15 rows. So it went by pixels each frame, after copying the
+put-off blocks under it. Now (gs_texpack.c, shape_get, gs_texpack_blit's 2)
+the whole blocks are learnt and the rows below written by pixels; and a
+transfer forgets the put-off blocks it writes whole instead of copying them
+(gs_lazy_over). The log says why transfers are not learnt ("not learnt last
+s"). Azahar, the route's Select Monster (vsync 10400-12000): 30 -> 44.7
+vsync/s (19.6 with texlearn=0 texlazy=0); its menu identical to that.
+

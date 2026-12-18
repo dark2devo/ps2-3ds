@@ -71,6 +71,7 @@ static inline void gs_lazy_blk(u32 blk)
 void gs_blk_geom(int psm, u32 *bw, u32 *bh, u32 *sh);
 void gs_lazy_rect(int psm, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h);
 void gs_lazy_sync(void);                /* all of them */
+void gs_lazy_over(int psm, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h);
 void gs_lazy_reset(void);               /* forget them (VRAM cleared) */
 
 /* Addresses. bp: block pointer (256-byte units), bw: buffer width in 64
@@ -189,7 +190,10 @@ int gs_trx_key(u32 bp, u32 bw, int psm, u32 w, u32 h, u64 *key, u32 *gen);
  * (1), or 0; a transfer just written, to the capture file */
 extern int gs_texpack_on;
 int gs_texpack_psm_ok(int psm);
+/* 1: written; 2: rows 0..gs_tp_tail_y written, the rest to write by
+ * pixels; 0: not prepared */
 int gs_texpack_blit(const GSTransfer *t, u64 key);
+extern u32 gs_tp_tail_y;
 /* key's blocks at bp, none written after gen G (already in place) */
 int gs_texpack_unchanged(const GSTransfer *t, u64 key, u32 g);
 void gs_texpack_record(const GSTransfer *t, u64 key);

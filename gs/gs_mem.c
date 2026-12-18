@@ -180,6 +180,30 @@ void gs_lazy_rect(int psm, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h)
             gs_lazy_blk(gs_mem_addr(psm, bp, bw, (int)x, (int)y) >> sh);
 }
 
+/* before a host-to-local transfer writes x0, y0, w x h: the blocks it
+ * writes whole (every bit: not CT24 and the H formats) are forgotten, the
+ * others copied */
+void gs_lazy_over(int psm, u32 bp, u32 bw, u32 x0, u32 y0, u32 w, u32 h)
+{
+    u32 cw, ch, sh, x, y;
+    int whole = psm == GS_PSMCT32 || psm == GS_PSMCT16 || psm == GS_PSMCT16S ||
+                psm == GS_PSMT8 || psm == GS_PSMT4 || psm == GS_PSMZ32 ||
+                psm == GS_PSMZ16 || psm == GS_PSMZ16S;
+    if (!gs_lazy_n || !w || !h) return;
+    gs_blk_geom(psm, &cw, &ch, &sh);
+    for (y = y0 & ~(ch - 1); y < y0 + h; y += ch)
+        for (x = x0 & ~(cw - 1); x < x0 + w; x += cw) {
+            u32 b = (gs_mem_addr(psm, bp, bw, (int)x, (int)y) >> sh) & (GS_BLOCKS - 1);
+            if (!gs_lazy[b]) continue;
+            if (whole && x >= x0 && x + cw <= x0 + w && y >= y0 && y + ch <= y0 + h) {
+                gs_lazy[b] = NULL;
+                gs_lazy_n--;
+            } else {
+                gs_lazy_put(b);
+            }
+        }
+}
+
 void gs_lazy_sync(void)
 {
     u32 i;
@@ -752,7 +776,23 @@ void gs_trx_write(const u8 *d, size_t n)
                 tk_end(t);
                 return;
             }
-            if (gs_texpack_blit(t, key)) {
+            int r = gs_texpack_blit(t, key);
+            if (r == 2) {
+                /* the rows below the whole blocks: by pixels, from the
+                 * bytes for them (whole rows: the width is whole blocks) */
+                u32 y = gs_tp_tail_y;
+                size_t off = (size_t)y * t->w * (u32)trx_bits(t->psm) / 8u;
+                gs_lazy_rect(t->psm, t->bp, t->bw, 0, y, t->w, t->h - y);
+                t->x = 0;
+                t->y = y;
+                trx_write(t, d + off, n - off);
+                t->x = 0;
+                t->y = t->h;
+                t->dir = 3;
+                tk_end(t);
+                return;
+            }
+            if (r) {
                 t->x = 0;
                 t->y = t->h;
                 t->dir = 3;
@@ -777,7 +817,7 @@ static void trx_write(GSTransfer *t, const u8 *d, size_t n)
     size_t i = 0;
     int bits = trx_bits(t->psm);
     if (!t->x && !t->y && !t->npend)    /* the first of the transfer */
-        gs_lazy_rect(t->psm, t->bp, t->bw, t->x0, t->y0, t->w, t->h);
+        gs_lazy_over(t->psm, t->bp, t->bw, t->x0, t->y0, t->w, t->h);
     switch (bits) {
     case 32:
         if (t->psm == GS_PSMCT32) {

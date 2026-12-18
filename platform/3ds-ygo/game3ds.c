@@ -1142,6 +1142,21 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
                (unsigned long long)((b->tp_lazy - a->tp_lazy) >> 2),
                (unsigned long long)((b->tp_puts - a->tp_puts) >> 2),
                b->tp_fails != a->tp_fails ? ", CHECK FAILED" : "");
+    if (what[0] == 'l') {
+        /* transfers written by pixels and not learnt (gs_texpack.c,
+         * lt_refuse): seen once, shape, too big, budget in use, psm, memory */
+        static uint64_t rp[6];
+        const uint64_t *r = gs_tp_stats.refused;
+        if (r[1] != rp[1] || r[2] != rp[2] || r[3] != rp[3] || r[5] != rp[5])
+            printf("  not learnt last s: once %llu, shape %llu, big %llu, budget %llu, memory %llu; "
+                   "last big one psm %u bw %u %ux%u (why %u)\n",
+                   (unsigned long long)(r[0] - rp[0]), (unsigned long long)(r[1] - rp[1]),
+                   (unsigned long long)(r[2] - rp[2]), (unsigned long long)(r[3] - rp[3]),
+                   (unsigned long long)(r[5] - rp[5]), (unsigned)gs_tp_stats.ref_psm,
+                   (unsigned)gs_tp_stats.ref_bw, (unsigned)gs_tp_stats.ref_w,
+                   (unsigned)gs_tp_stats.ref_h, (unsigned)gs_tp_stats.ref_why);
+        memcpy(rp, r, sizeof rp);
+    }
     if (b->pica.hle_batches + b->pica.hle_fallback != a->pica.hle_batches + a->pica.hle_fallback)
         printf("  vu hle %s: %llu batches (%llu vertices, %llu uniform sets), %llu as packets; %llu leaving the target (%llu wholly; %llu triangles clipped, %llu dropped)\n", what,
                (unsigned long long)(b->pica.hle_batches - a->pica.hle_batches),

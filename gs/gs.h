@@ -249,6 +249,10 @@ typedef struct gs_texpack_stats {
     uint64_t learnt, learnt_hits;   /* textures learnt; hits on them */
     uint64_t lazy_blocks, lazy_puts;/* blocks noted; copied after all */
     uint64_t learnt_bytes;          /* kept now */
+    /* transfers written by pixels and not learnt, by why (GS_LT_*), and
+     * the last such of 64 KB or more */
+    uint64_t refused[6];
+    uint32_t ref_psm, ref_bw, ref_w, ref_h, ref_why;
     uint32_t entries;
     uint64_t bytes;
 } gs_texpack_stats;
