@@ -630,7 +630,10 @@ static void *texture(u64 t0)
         scratch_n = scratch ? n : 0;
         if (!scratch) return NULL;
     }
-    for (k = 0; k < n; k++) {
+    if (psm == GS_PSMT8 || psm == GS_PSMT4) {
+        const u8 *q = (const u8 *)raw->data;
+        for (k = 0; k < n; k++) scratch[k] = pal[q[k]];
+    } else for (k = 0; k < n; k++) {
         u32 v;
         switch (psm) {
         case GS_PSMT8: case GS_PSMT4: v = pal[((const u8 *)raw->data)[k]]; break;

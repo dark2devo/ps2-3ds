@@ -2609,3 +2609,28 @@ transfer forgets the put-off blocks it writes whole instead of copying them
 s"). Azahar, the route's Select Monster (vsync 10400-12000): 30 -> 44.7
 vsync/s (19.6 with texlearn=0 texlazy=0); its menu identical to that.
 
+
+### Run 34 (console, 239f2e9), and the texture stalls
+
+Mean 43.7 vsync/s (run 29 36.9; run 33 45.2, other scenes); the battle at
+200-250 HLE batches a vsync, median 44.6; the GPU 14-15 ms a frame there. The
+user's marks: dialogue ~39, Select Monster 34 then 47-55, the flooded stage
+42-50, the attack scene 15-25, the last dialogue 48.
+
+* **The attack scene** (vsync 60030-60320): the GS thread 65 % in "upload",
+  ~45 stretches a second of up to 17 ms. Some 6 MB a second of transfers are
+  in neither the prepared nor the "not prepared" count, so they are in a
+  format the pack does not take, or come in pieces; which one the log did not
+  say. All formats but CT32, T8 and T4 went through gs_mem_write a pixel at a
+  time; now all go by rows (gs_mem.c, trx_row32x, trx_row16). "by pixels last
+  s" in the log names the formats. Not measured: no route gets to the attack.
+* **Battle pictures of 130-460 ms**: up to 30 textures made in a second,
+  20-50 ms each. "at mipmaps" in the log is only the last label set: the time
+  is the whole of reading, filling and mipmaps. Now the mipmaps and the fill
+  go in the tiled order, the halving and the clear texels' colours without
+  divisions (the ARM11 has none), and T8/T4 are read out by rows. Azahar, the
+  route to the battle, ns a texel: raw 72 -> 53, create 301 -> 177; stretches
+  from the arena on, mean of the seconds' longest 41 -> 28 ms. Mean speed as
+  before. The screenshots are identical to the old build's.
+* Left: SD reads of 100-360 ms on the main thread (vsync 33200-34300), and
+  the log's own writes, 270-340 ms on average, which may slow those reads.

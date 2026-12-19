@@ -1143,6 +1143,22 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
                (unsigned long long)((b->tp_puts - a->tp_puts) >> 2),
                b->tp_fails != a->tp_fails ? ", CHECK FAILED" : "");
     if (what[0] == 'l') {
+        /* 256 KB or more in the second written by pixels, by format */
+        static u64 px[64], ll;
+        int any = 0;
+        for (int i = 0; i < 64; i++) {
+            u64 d = gs_tp_stats.px_bytes[i] - px[i];
+            px[i] = gs_tp_stats.px_bytes[i];
+            if (d >= 256u << 10)
+                printf("%s psm %02x %llu KB", any++ ? "," : "  by pixels last s:", i,
+                       (unsigned long long)(d >> 10));
+        }
+        if (gs_tp_stats.ll_bytes - ll >= 64u << 10)
+            printf("%s local to local %llu KB", any++ ? "," : "  by pixels last s:",
+                   (unsigned long long)((gs_tp_stats.ll_bytes - ll) >> 10));
+        ll = gs_tp_stats.ll_bytes;
+        if (any)
+            printf("\n");
         /* transfers written by pixels and not learnt (gs_texpack.c,
          * lt_refuse): seen once, shape, too big, budget in use, psm, memory */
         static uint64_t rp[6];

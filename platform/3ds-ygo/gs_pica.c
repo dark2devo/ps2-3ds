@@ -1462,19 +1462,7 @@ static void mip_fill(C3D_Tex *t)
     for (int lv = 1; lv <= t->maxLevel; lv++) {
         u32 *dst = C3D_Tex2DGetImagePtr(t, lv, NULL);
         int w2 = w >> 1, h2 = h >> 1;
-        for (int y = 0; y < h2; y++)
-            for (int x = 0; x < w2; x++) {
-                u32 a = src[tile_off(2 * x, 2 * y, w, h)];
-                u32 b = src[tile_off(2 * x + 1, 2 * y, w, h)];
-                u32 c = src[tile_off(2 * x, 2 * y + 1, w, h)];
-                u32 d = src[tile_off(2 * x + 1, 2 * y + 1, w, h)];
-                u32 lo = (a & 0x00ff00ffu) + (b & 0x00ff00ffu) + (c & 0x00ff00ffu) +
-                         (d & 0x00ff00ffu) + 0x00020002u;
-                u32 hi = ((a >> 8) & 0x00ff00ffu) + ((b >> 8) & 0x00ff00ffu) +
-                         ((c >> 8) & 0x00ff00ffu) + ((d >> 8) & 0x00ff00ffu) + 0x00020002u;
-                dst[tile_off(x, y, w2, h2)] = ((lo >> 2) & 0x00ff00ffu) |
-                                              (((hi >> 2) & 0x00ff00ffu) << 8);
-            }
+        gs_pica_mip_fill(src, w, h, dst);
         src = dst;
         w = w2;
         h = h2;

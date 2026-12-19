@@ -235,7 +235,7 @@ IMR masks the callback.
 
 ## Tests
 
-`make -C gs test`: 267 checks in `gs/tests/gs_tests.c`, and
+`make -C gs test`: 560 checks in `gs/tests/gs_tests.c`, 69 in `gs_hw_tests.c`, and
 `gs/tests/swizzle_ref.py`.
 
 * swizzle: every layout is a bijection on its page; for every PSM pair

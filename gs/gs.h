@@ -253,6 +253,8 @@ typedef struct gs_texpack_stats {
      * the last such of 64 KB or more */
     uint64_t refused[6];
     uint32_t ref_psm, ref_bw, ref_w, ref_h, ref_why;
+    uint64_t px_bytes[64];          /* written by pixels, by PSM */
+    uint64_t ll_bytes;              /* local to local */
     uint32_t entries;
     uint64_t bytes;
 } gs_texpack_stats;

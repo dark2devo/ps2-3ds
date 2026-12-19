@@ -141,6 +141,14 @@ static void packed_run(int k, uint64_t prim, int flat)
     gs_hw_flush();   /* a batch may still be open */
 }
 
+/* where texel (x, y) is in a tiled w x h picture */
+static int tiled(int x, int y, int w, int h)
+{
+    int m = h - 1 - y, i, o = 0;
+    for (i = 0; i < 3; i++) o |= (x >> i & 1) << (2 * i) | (m >> i & 1) << (2 * i + 1);
+    return (((m >> 3) * (w >> 3) + (x >> 3)) << 6) + o;
+}
+
 int main(void)
 {
     gs_init();
@@ -328,6 +336,86 @@ int main(void)
         CHECK(v[9].x == 2.0f && v[9].w == 2.0f && v[9].s == 3.5f && v[9].r == 70,
               "clip: attributes interpolated in clip space (%g %g %g %d)", v[9].x, v[9].w,
               v[9].s, v[9].r);
+    }
+    /* gs_pica_tex_fill by tiles and gs_pica_mip_fill: the plain formulas */
+    {
+        static const int sz[][2] = { { 256, 256 }, { 64, 128 }, { 16, 32 }, { 512, 16 } };
+        static uint32_t in[512 * 256], out[512 * 256], mip[256 * 128];
+        unsigned k, r = 1;
+        for (k = 0; k < 4; k++) {
+            int w = sz[k][0], h = sz[k][1], x, y, bad = 0, i, j;
+            for (i = 0; i < w * h; i++) {
+                r = r * 1103515245u + 12345u;
+                in[i] = (r >> 8) * 2654435761u;
+                if (r >> 29 == 0) in[i] &= 0xffffffu;       /* clear texels */
+            }
+            gs_pica_tex_fill(in, w, h, 0, out);
+            for (y = 0; y < h; y++)
+                for (x = 0; x < w; x++) {
+                    uint32_t v = in[y * w + x], s[3] = { 0, 0, 0 }, n = 0, g;
+                    for (j = -1; !(v >> 24) && j < 2; j++)
+                        for (i = -1; i < 2; i++)
+                            if (x + i >= 0 && x + i < w && y + j >= 0 && y + j < h &&
+                                (g = in[(y + j) * w + x + i]) >> 24) {
+                                s[0] += g & 255; s[1] += g >> 8 & 255; s[2] += g >> 16 & 255; n++;
+                            }
+                    if (n) v = s[0] / n | (s[1] / n) << 8 | (s[2] / n) << 16;
+                    bad += out[tiled(x, y, w, h)] != (v >> 24 | (v >> 8 & 0xff00u) | (v << 8 & 0xff0000u) | v << 24);
+                }
+            CHECK(!bad, "tex_fill %dx%d: %d texels wrong", w, h, bad);
+            gs_pica_mip_fill(out, w, h, mip);
+            bad = 0;
+            for (y = 0; y < h / 2; y++)
+                for (x = 0; x < w / 2; x++) {
+                    uint32_t v = 0;
+                    for (i = 0; i < 32; i += 8)
+                        v |= (((out[tiled(2 * x, 2 * y, w, h)] >> i & 255) +
+                               (out[tiled(2 * x + 1, 2 * y, w, h)] >> i & 255) +
+                               (out[tiled(2 * x, 2 * y + 1, w, h)] >> i & 255) +
+                               (out[tiled(2 * x + 1, 2 * y + 1, w, h)] >> i & 255) + 2) >> 2) << i;
+                    bad += mip[tiled(x, y, w / 2, h / 2)] != v;
+                }
+            CHECK(!bad, "mip_fill %dx%d: %d texels wrong", w, h, bad);
+        }
+    }
+    /* over the cap: the alpha-weighted mean by divisions, then the fill of
+     * the smaller picture (checked above) */
+    {
+        static const int sz[][2] = { { 64, 64 }, { 64, 32 }, { 32, 64 } };
+        static uint32_t in[64 * 64], half[32 * 32], a[32 * 32], b[32 * 32];
+        unsigned k, r = 7;
+        int pass;
+        for (pass = 0; pass < 24; pass++) {
+            int w, h, bx, by, x, y, i, j;
+            k = (unsigned)pass % 3;
+            w = sz[k][0]; h = sz[k][1]; bx = w > 32 ? 2 : 1; by = h > 32 ? 2 : 1;
+            for (i = 0; i < w * h; i++) {
+                r = r * 1103515245u + 12345u;
+                in[i] = (r >> 8) * 2654435761u;
+                if (pass < 6) in[i] = (in[i] & 0xffffffu) | 0x80000000u;
+                else if (pass < 12) in[i] &= r >> 30 ? 0x03ffffffu : 0xffffffu;
+                else if (r >> 30 == 0) in[i] &= 0xffffffu;
+            }
+            for (y = 0; y < 32; y++)
+                for (x = 0; x < 32; x++) {
+                    uint32_t s[3] = { 0, 0, 0 }, p[3] = { 0, 0, 0 }, al = 0, n = (uint32_t)(bx * by);
+                    for (j = 0; j < by; j++)
+                        for (i = 0; i < bx; i++) {
+                            uint32_t c = in[(y * by + j) * w + x * bx + i], t;
+                            al += c >> 24;
+                            for (t = 0; t < 3; t++) {
+                                p[t] += c >> 8 * t & 255;
+                                s[t] += (c >> 8 * t & 255) * (c >> 24);
+                            }
+                        }
+                    half[y * 32 + x] = (al / n) << 24;
+                    for (i = 0; i < 3; i++)
+                        half[y * 32 + x] |= (al ? s[i] / al : p[i] / n) << 8 * i;
+                }
+            gs_pica_tex_fill(in, w, h, 32, a);
+            gs_pica_tex_fill(half, 32, 32, 0, b);
+            CHECK(!memcmp(a, b, sizeof a), "tex_fill %dx%d capped, pass %d", w, h, pass);
+        }
     }
     printf("gs_hw: %d checks, %d failed\n", checks, fails);
     return fails != 0;

@@ -257,6 +257,26 @@ const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h)
     e->used = ++tc_tick;
     gs_tc_texels += (u64)w * (u64)h;
     gs_lazy_rect(psm, bp, bw, 0, 0, (u32)w, (u32)h);
+    if ((psm == GS_PSMT8 || psm == GS_PSMT4) && w <= 2048 && h <= 2048) {
+        /* raw_texel's addresses, the row's part once */
+        for (v = 0; v < h; v++) {
+            u8 *o = (u8 *)e->data + ((size_t)v << tw);
+            if (psm == GS_PSMT8) {
+                u32 base = bp * 256u + ((u32)v >> 6) * (bw >> 1) * 8192u;
+                const u16 *tab = gs_tab8[v & 63];
+                for (u = 0; u < w; u++)
+                    o[u] = gs_mem.b[(base + ((u32)u >> 7) * 8192u + tab[u & 127]) & 0x3fffffu];
+            } else {
+                u32 base = bp * 512u + ((u32)v >> 7) * (bw >> 1) * 16384u;
+                const u16 *tab = gs_tab4[v & 127];
+                for (u = 0; u < w; u++) {
+                    u32 a = (base + ((u32)u >> 7) * 16384u + tab[u & 127]) & 0x7fffffu;
+                    o[u] = (u8)(gs_mem.b[a >> 1] >> ((a & 1) * 4) & 15);
+                }
+            }
+        }
+        return e;
+    }
     for (v = 0; v < h; v++)
         for (u = 0; u < w; u++) {
             u32 r = raw_texel(psm, bp, bw, u, v), k = ((u32)v << tw) | (u32)u;

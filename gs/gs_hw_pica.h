@@ -26,6 +26,10 @@ void gs_pica_tex_size(int w, int h, int cap, int *pw, int *ph);
  * Returns 0 when out of memory (dst untouched). */
 int gs_pica_tex_fill(const uint32_t *rgba, int w, int h, int cap, uint32_t *dst);
 
+/* The next mipmap level of a tiled w x h RGBA8 picture (both multiples of
+ * 16): each texel the mean of its four, rounded, per byte. */
+void gs_pica_mip_fill(const uint32_t *src, int w, int h, uint32_t *dst);
+
 /* Clipping to the render target. The PICA clips only against w and z:
  * x/y are taken to the rasteriser's fixed point as they come, and a
  * vertex far outside the target (the GS's 4096x4096 primitive space, at

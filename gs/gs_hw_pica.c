@@ -11,9 +11,16 @@ typedef uint32_t u32;
 static unsigned char morton[64];
 static int morton_ok;
 
+/* n / d without a division (the ARM11 has none): n * ceil(2^30 / d) >> 30
+ * is exact for n <= 255 * d, d <= 1020 (the error is n / 2^30 < 1 / d) */
+static u32 recip[1021];
+static u32 qdiv(u32 n, u32 d) { return (u32)((uint64_t)n * recip[d] >> 30); }
+
 static void morton_init(void)
 {
     int x, y;
+    for (x = 1; x <= 1020; x++)
+        recip[x] = ((1u << 30) + (u32)x - 1) / (u32)x;
     for (y = 0; y < 8; y++)
         for (x = 0; x < 8; x++)
             morton[y * 8 + x] = (unsigned char)((x & 1) | (y & 1) << 1 | (x & 2) << 1 |
@@ -53,6 +60,19 @@ static u32 edge_rgb(const uint32_t *p, int w, int h, int x, int y)
         if (!((c[-w - 1] | c[-w] | c[-w + 1] | c[-1] | c[1] | c[w - 1] |
                c[w] | c[w + 1]) >> 24))
             return *c;
+        {
+            /* (red and blue summed in one word: 8 * 255 < 65536) */
+            u32 q[8], rb = 0;
+            q[0] = c[-w - 1]; q[1] = c[-w]; q[2] = c[-w + 1]; q[3] = c[-1];
+            q[4] = c[1]; q[5] = c[w - 1]; q[6] = c[w]; q[7] = c[w + 1];
+            for (i = 0; i < 8; i++)
+                if (q[i] >> 24) {
+                    rb += q[i] & 0x00ff00ffu;
+                    g += q[i] >> 8 & 255;
+                    n++;
+                }
+            return qdiv(rb & 0xffffu, n) | qdiv(g, n) << 8 | qdiv(rb >> 16, n) << 16;
+        }
     }
     for (j = y > 0 ? -1 : 0; j <= (y + 1 < h ? 1 : 0); j++) {
         const uint32_t *row = p + (size_t)(y + j) * w;
@@ -65,7 +85,7 @@ static u32 edge_rgb(const uint32_t *p, int w, int h, int x, int y)
     }
     if (!n)
         return p[(size_t)y * w + x];
-    return r / n | (g / n) << 8 | (b / n) << 16;
+    return qdiv(r, n) | qdiv(g, n) << 8 | qdiv(b, n) << 16;
 }
 
 /* halved at most once: the 3DS's picture has half the GS's pixels each
@@ -108,27 +128,62 @@ static int tex_fill_(const uint32_t *rgba, int w, int h, int cap, uint32_t *d)
         while ((1 << sh) < bx * by) sh++;
         for (y = 0; y < dh; y++)
             for (x = 0; x < dw; x++) {
-                u32 r = 0, g = 0, b = 0, al = 0, wr = 0, wg = 0, wb = 0, v;
-                int i, j;
-                for (j = 0; j < by; j++) {
-                    const uint32_t *q = rgba + (size_t)(y * by + j) * w + (size_t)x * bx;
-                    for (i = 0; i < bx; i++) {
-                        u32 c = q[i], a = c >> 24;
-                        r += c & 255; g += (c >> 8) & 255; b += (c >> 16) & 255; al += a;
-                        wr += (c & 255) * a; wg += ((c >> 8) & 255) * a;
-                        wb += ((c >> 16) & 255) * a;
-                    }
+                const uint32_t *q = rgba + (size_t)(y * by) * w + (size_t)x * bx;
+                u32 c[4], wr = 0, wg = 0, wb = 0, al = 0;
+                int i, n = 0;
+                c[n++] = q[0];
+                if (bx > 1) c[n++] = q[1];
+                if (by > 1) {
+                    c[n++] = q[w];
+                    if (bx > 1) c[n++] = q[w + 1];
                 }
-                /* colour weighted by alpha; the plain mean if all clear */
-                v = al ? wr / al | (wg / al) << 8 | (wb / al) << 16
-                       : (r >> sh) | (g >> sh) << 8 | (b >> sh) << 16;
-                small[(size_t)y * dw + x] = v | (al >> sh) << 24;
+                /* colour weighted by alpha; the plain mean if all clear,
+                 * which the weighted one also is at one alpha */
+                for (i = 1; i < n && !((c[i] ^ c[0]) >> 24); i++)
+                    ;
+                if (i == n) {
+                    u32 m = 0x00ff00ffu, lo = 0, hi = 0;
+                    for (i = 0; i < n; i++) {
+                        lo += c[i] & m;
+                        hi += c[i] >> 8 & m;
+                    }
+                    small[(size_t)y * dw + x] = (lo >> sh & m) | (hi >> sh & m) << 8;
+                    continue;
+                }
+                for (i = 0; i < n; i++) {
+                    u32 p = c[i] >> 24;
+                    al += p;
+                    wr += (c[i] & 255) * p;
+                    wg += (c[i] >> 8 & 255) * p;
+                    wb += (c[i] >> 16 & 255) * p;
+                }
+                small[(size_t)y * dw + x] = qdiv(wr, al) | qdiv(wg, al) << 8 | qdiv(wb, al) << 16 |
+                                            (al >> sh) << 24;
             }
         rgba = small;
         w = dw;
         h = dh;
     }
     fx = pw / w; fy = ph / h;   /* small textures: each texel repeated */
+    if (fx == 1 && fy == 1 && !((w | h) & 7)) {
+        /* by tiles: the same texels in the buffer's order */
+        static const unsigned char mx[8] = { 0, 1, 4, 5, 16, 17, 20, 21 };
+        for (y = h - 1; y >= 0; y--) {
+            int ym = h - 1 - y;
+            const uint32_t *row = rgba + (size_t)y * w;
+            uint32_t *o = d + ((size_t)(ym >> 3) * (w >> 3) << 6) + mx[ym & 7] * 2;
+            for (x = 0; x < w; x += 8, o += 64) {
+                int i;
+                for (i = 0; i < 8; i++) {
+                    u32 v = row[x + i];
+                    if (!(v >> 24))
+                        v = edge_rgb(rgba, w, h, x + i, y);
+                    o[mx[i]] = to_pica(v);
+                }
+            }
+        }
+        return 1;
+    }
     for (y = 0; y < ph; y++) {
         const uint32_t *row = rgba + (size_t)(y / fy) * w;
         for (x = 0; x < pw; x++) {
@@ -139,6 +194,29 @@ static int tex_fill_(const uint32_t *rgba, int w, int h, int cap, uint32_t *d)
         }
     }
     return 1;
+}
+
+/* In the tiled order a texel's four below it are four words in a row, and
+ * the four 8x8 tiles under one tile give its quarters in turn. */
+void gs_pica_mip_fill(const uint32_t *src, int w, int h, uint32_t *dst)
+{
+    int tw = w >> 3, x, y, q, i;
+    for (y = 0; y < h >> 4; y++)
+        for (x = 0; x < w >> 4; x++)
+            for (q = 0; q < 4; q++) {
+                const uint32_t *s = src + ((size_t)((2 * y + (q >> 1)) * tw + 2 * x + (q & 1)) << 6);
+                for (i = 0; i < 16; i++, s += 4) {
+                    u32 a = s[0], b = s[1], c = s[2], d = s[3], m = 0x00ff00ffu;
+                    u32 lo, hi;
+                    if (a == b && c == d && a == c) {
+                        *dst++ = a;
+                        continue;
+                    }
+                    lo = (a & m) + (b & m) + (c & m) + (d & m) + 0x00020002u;
+                    hi = (a >> 8 & m) + (b >> 8 & m) + (c >> 8 & m) + (d >> 8 & m) + 0x00020002u;
+                    *dst++ = (lo >> 2 & m) | (hi >> 2 & m) << 8;
+                }
+            }
 }
 
 /* ---- clipping to the target (gs_hw_pica.h) ---- */

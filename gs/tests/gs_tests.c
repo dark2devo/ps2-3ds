@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "../gs.h"
+#include "../gs_internal.h"
 
 static int fails, checks;
 
@@ -286,6 +287,80 @@ static void test_trx_columns(void)
         CHECK(!memcmp(a, gs_vram(), GS_VRAM_SIZE), "columns = rows: psm %#x %dx%d at (%d, %d)",
               c[0], c[5], c[6], c[3], c[4]);
     }
+}
+
+/* the texture cache's T8/T4 texels: gs_mem_read's, over random contents */
+static void test_tc_rows(void)
+{
+    static const int cs[][5] = {    /* psm, bp, bw, w, h */
+        { GS_PSMT8, 0x23, 4, 256, 128 }, { GS_PSMT8, 0x3fe0, 2, 128, 64 }, { GS_PSMT8, 0, 1, 64, 64 },
+        { GS_PSMT4, 0x23, 4, 256, 256 }, { GS_PSMT4, 0x3fe0, 2, 128, 64 }, { GS_PSMT4, 0, 16, 1024, 512 },
+    };
+    unsigned k, i;
+    for (k = 0; k < sizeof cs / sizeof cs[0]; k++) {
+        const int *c = cs[k];
+        const TexEntry *e;
+        uint8_t *m;
+        int x, y, bad = 0;
+        gs_init();
+        m = gs_vram();
+        for (i = 0; i < GS_VRAM_SIZE; i++) m[i] = (uint8_t)rnd();
+        e = gs_tc_get(c[0], (uint32_t)c[1], (uint32_t)c[2], c[3], c[4]);
+        CHECK(e != NULL, "texture %u", k);
+        if (!e) continue;
+        for (y = 0; y < c[4]; y++)
+            for (x = 0; x < c[3]; x++)
+                bad += ((const uint8_t *)e->data)[((size_t)y << e->tw) + (size_t)x] !=
+                       gs_mem_read(c[0], (uint32_t)c[1], (uint32_t)c[2], x, y);
+        CHECK(!bad, "texture %u: %d texels wrong", k, bad);
+    }
+}
+
+/* every format's uploads, aligned and not, in chunks of several sizes: the
+ * memory gs_mem_write leaves a pixel at a time, over random contents */
+static void test_trx_rows(void)
+{
+    static const struct { int psm, bits; } fm[] = {
+        { GS_PSMCT32, 32 }, { GS_PSMCT24, 24 }, { GS_PSMCT16, 16 }, { GS_PSMCT16S, 16 },
+        { GS_PSMT8, 8 }, { GS_PSMT4, 4 }, { GS_PSMT8H, 8 }, { GS_PSMT4HL, 4 }, { GS_PSMT4HH, 4 },
+        { GS_PSMZ32, 32 }, { GS_PSMZ24, 24 }, { GS_PSMZ16, 16 }, { GS_PSMZ16S, 16 },
+    };
+    static const int rc[][6] = {   /* bp, bw, x, y, w, h */
+        { 0, 4, 0, 0, 256, 64 }, { 0x23, 4, 16, 3, 64, 37 }, { 0x3ff0, 2, 5, 7, 90, 41 },
+        { 0x40, 2, 8, 0, 24, 9 }, { 0, 2, 3, 1, 12, 5 }, { 0x100, 10, 600, 30, 40, 40 },
+        { 0x10, 4, 2040, 2040, 16, 16 },
+    };
+    static const size_t chunk[] = { 1, 3, 1u << 20 };
+    static uint8_t data[256 * 64 * 4 + 16], bg[GS_VRAM_SIZE], a[GS_VRAM_SIZE];
+    unsigned f, r, c, i;
+    for (i = 0; i < sizeof bg; i++) bg[i] = (uint8_t)rnd();
+    for (i = 0; i < sizeof data; i++) data[i] = (uint8_t)rnd();
+    for (f = 0; f < sizeof fm / sizeof fm[0]; f++)
+        for (r = 0; r < sizeof rc / sizeof rc[0]; r++) {
+            const int *q = rc[r];
+            int bits = fm[f].bits, x, y;
+            size_t k = 0;
+            gs_init();
+            memcpy(gs_vram(), bg, GS_VRAM_SIZE);
+            for (y = 0; y < q[5]; y++)
+                for (x = 0; x < q[4]; x++, k++) {
+                    size_t o = k * (size_t)bits / 8;
+                    uint32_t v = data[o] | (uint32_t)data[o + 1] << 8 | (uint32_t)data[o + 2] << 16 |
+                                 (uint32_t)data[o + 3] << 24;
+                    if (bits == 4) v = v >> ((k & 1) * 4) & 15;
+                    gs_mem_write(fm[f].psm, (uint32_t)q[0], (uint32_t)q[1], (q[2] + x) & 2047, (q[3] + y) & 2047,
+                                 bits == 32 ? v : v & ((1u << bits) - 1));
+                }
+            memcpy(a, gs_vram(), GS_VRAM_SIZE);
+            for (c = 0; c < sizeof chunk / sizeof chunk[0]; c++) {
+                gs_init();
+                memcpy(gs_vram(), bg, GS_VRAM_SIZE);
+                upload_in(fm[f].psm, (uint32_t)q[0], (uint32_t)q[1], q[2], q[3], q[4], q[5], data,
+                          (k * (size_t)bits + 7) / 8, chunk[c]);
+                CHECK(!memcmp(a, gs_vram(), GS_VRAM_SIZE), "rows = pixels: psm %#x rect %u chunk %u",
+                      fm[f].psm, r, c);
+            }
+        }
 }
 
 /* a 64x64 CT32 frame at FBP 0, Z32 at FBP 0x40, context 1 */
@@ -939,6 +1014,8 @@ int main(void)
     test_gif_modes();
     test_transfers();
     test_trx_columns();
+    test_trx_rows();
+    test_tc_rows();
     test_coverage();
     test_shading();
     test_blend();
