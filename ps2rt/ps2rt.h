@@ -27,6 +27,11 @@ typedef struct Ps2rtThreadOps {
      * joined; NULL: the SPU2 is mixed on the EE's thread, in step with
      * the EE's time (deterministic) */
     int   (*start_snd)(void (*fn)(void *arg), void *arg);
+    /* optional (both or neither): a host thread for the disc reads
+     * (cdvd.c); fn returns when the run ends. NULL, or start_io refusing:
+     * sceCdRead reads on the EE's thread (deterministic) */
+    int   (*start_io)(void (*fn)(void *arg), void *arg);
+    void  (*join_io)(void);
 } Ps2rtThreadOps;
 
 typedef struct Ps2rtConfig {
@@ -79,6 +84,9 @@ typedef struct Ps2rtConfig {
      * platform does not show (ps2rt_frame_shown); the EE sees nothing of
      * it */
     int         frameskip;
+    /* a test of late disc data: without a disc thread, sceCdRead's data
+     * arrives this many EE cycles a sector after the call (0: at once) */
+    uint32_t    cd_delay;
 } Ps2rtConfig;
 
 /* "syscalls,rpc,dma,gs,irq,thread,hw,file,all" -> trace bits */

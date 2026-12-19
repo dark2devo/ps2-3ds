@@ -17,6 +17,12 @@
 
 void ygo_prof_start(void);
 
+/* "profmark=N" (on the console): no windows; each tap of the bottom screen
+ * starts N seconds, written to sdmc:/ygocmc_prof1.bin, 2, ... */
+int ygo_prof_by_mark;
+volatile int ygo_prof_mark;
+unsigned ygo_prof_at;          /* "profat=V": one such tap at vsync V (a test) */
+
 #if EE_PROF
 /* the windows, first and end vsync; the log tells each one's samples */
 static const uint32_t wins[][2] = { { 7640u, 8040u }, { 9550u, 10150u } };
@@ -27,10 +33,67 @@ static uint32_t *buf;
 static volatile uint32_t *main_tag;     /* the main thread's ee_prof_tag */
 static uint32_t nw, ns;
 
+static int take(void)
+{
+    ee_prof_stack *s = ee_prof_cur;
+    uint32_t n = s->n, k = n < EE_PROF_DEPTH ? n : EE_PROF_DEPTH;
+    /* a deep chain (the scene graph's recursion): its 16 outermost and
+     * 47 innermost entries, a gap word (~0) between */
+    uint32_t head = k > 64 ? 16 : k, tail = k > 64 ? 47 : 0;
+    if (nw + 2 + head + tail > PROF_WORDS)
+        return 0;
+    buf[nw++] = *main_tag << 16 | (head + (tail ? 1 + tail : 0));
+    for (uint32_t i = 0; i < head; i++)
+        buf[nw++] = s->a[i];
+    if (tail) {
+        buf[nw++] = ~0u;
+        for (uint32_t i = k - tail; i < k; i++)
+            buf[nw++] = s->a[i];
+    }
+    ns++;
+    return 1;
+}
+
+static void save(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        uint32_t h[3] = { 0x31465059u, ns, nw };    /* "YPF1" */
+        fwrite(h, 4, 3, f);
+        fwrite(buf, 4, nw, f);
+        fclose(f);
+    }
+    printf("prof: %u samples %s %s\n", (unsigned)ns,
+           f ? "written to" : "not written to", path);
+}
+
+static void by_marks(void)
+{
+    for (int file = 1;; file++) {
+        while (!ygo_prof_mark && !(ygo_prof_at && rt.vsync_count >= ygo_prof_at))
+            svcSleepThread(50000000);
+        ygo_prof_at = 0;
+        nw = ns = 0;
+        uint32_t v0 = rt.vsync_count;
+        u64 end = svcGetSystemTick() + (u64)ygo_prof_by_mark * SYSCLOCK_ARM11;
+        do
+            svcSleepThread(1000000);
+        while (take() && svcGetSystemTick() < end);
+        char path[40];
+        snprintf(path, sizeof path, "sdmc:/ygocmc_prof%d.bin", file);
+        printf("prof: vsync %u to %u\n", (unsigned)v0,
+               (unsigned)rt.vsync_count);
+        save(path);
+        ygo_prof_mark = 0;
+    }
+}
+
 static void sampler(void *arg)
 {
     (void)arg;
     uint32_t w = 0;
+    if (ygo_prof_by_mark > 0)
+        by_marks();
     for (;;) {
         svcSleepThread(1000000);
         uint32_t v = rt.vsync_count;
@@ -43,31 +106,10 @@ static void sampler(void *arg)
         }
         if (v < wins[w][0])
             continue;
-        ee_prof_stack *s = ee_prof_cur;
-        uint32_t n = s->n, k = n < EE_PROF_DEPTH ? n : EE_PROF_DEPTH;
-        /* a deep chain (the scene graph's recursion): its 16 outermost and
-         * 47 innermost entries, a gap word (~0) between */
-        uint32_t head = k > 64 ? 16 : k, tail = k > 64 ? 47 : 0;
-        if (nw + 2 + head + tail > PROF_WORDS)
+        if (!take())
             break;
-        buf[nw++] = *main_tag << 16 | (head + (tail ? 1 + tail : 0));
-        for (uint32_t i = 0; i < head; i++)
-            buf[nw++] = s->a[i];
-        if (tail) {
-            buf[nw++] = ~0u;
-            for (uint32_t i = k - tail; i < k; i++)
-                buf[nw++] = s->a[i];
-        }
-        ns++;
     }
-    FILE *f = fopen("sdmc:/ygocmc_prof.bin", "wb");
-    if (f) {
-        uint32_t h[3] = { 0x31465059u, ns, nw };    /* "YPF1" */
-        fwrite(h, 4, 3, f);
-        fwrite(buf, 4, nw, f);
-        fclose(f);
-    }
-    printf("prof: %u samples written\n", (unsigned)ns);
+    save("sdmc:/ygocmc_prof.bin");
 }
 
 void ygo_prof_start(void)

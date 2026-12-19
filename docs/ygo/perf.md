@@ -2634,3 +2634,46 @@ user's marks: dialogue ~39, Select Monster 34 then 47-55, the flooded stage
   before. The screenshots are identical to the old build's.
 * Left: SD reads of 100-360 ms on the main thread (vsync 33200-34300), and
   the log's own writes, 270-340 ms on average, which may slow those reads.
+
+### Run 35 (console, 8de4b7c): the main thread is the limit
+
+A: `prof=1`, 391 s, mean 48.0 vsync/s; B: `prof=0`, 356 s, mean 49.4. No
+marks, and no second like run 34's attack scene (there ~6 MB/s of transfers
+neither prepared nor counted as not prepared; here at most 2), so its speed
+is still not known. The battle, median vsync/s:
+
+| HLE batches a vsync | run 34 | 35A | 35B |
+|---|---|---|---|
+| 200-250 | 44.6 | 45.4 | 53.0 |
+| 250-300 | 41.7 | 40.1 | 40.1 |
+| 300-400 | 39.5 | 40.0 | 42.2 |
+
+* In the slow stretches the main thread takes 23-26 ms a vsync (16.7 is full
+  speed) and waits 0-1 %. Without the profiler the GS thread is 10-25 % idle
+  and the VU thread 20-30 %; the GPU is busy ~40 % of the time.
+* Pictures of 100 ms or more: 32 seconds in A, 33 in B, so the log's
+  writes are not their cause (4 of A's 32 had a slow write in the same second).
+  In A about half of those seconds had 80-280 ms of disc reads; most of the
+  others made textures.
+* The disc: 444 reads, 13.7 s, all on the main thread, 31 ms each on average.
+  The music alone is a 64 KB read (~30 ms) every second or two.
+
+**The disc thread (`cdasync=1`, the default).** sceCdRead only starts the read
+now, as on the PS2: a thread reads 256 KB at a time into a buffer of its own
+and copies it, and the call's end function runs once all of it is there
+(cdvd.c, sif.c, sched.c). The game's request queue (002b1b10) asks once a
+frame, so it needs nothing else. `cdasync=0`: on the main thread as before.
+On the PC `--cd-delay N` hands the data over N EE cycles a sector late.
+
+**The profile by taps.** In a PROF=1 build `profmark=N` samples N seconds of
+the main thread from each tap of the bottom screen, to
+sdmc:/ygocmc_prof1.bin, 2, ...; `profat=V` taps at vsync V.
+
+Checked: on the PC the battle route (9800 vsyncs) with no delay draws the
+pictures of the build before, 0 differ; with the data at the PS2 drive's speed
+(`--cd-delay 111000`) and at a slow card's (400000) it gets to the same
+battle, loading screens and animations a little shifted. Azahar, the same
+route with the profiler on, `cdasync=0` -> 1: seconds with a picture of 100 ms
+or more 40 -> 34, the whole route 160 -> 145 s, the battle 46.4 -> 47.1
+vsync/s; with `cdasync=0` the 11 screenshots are the old build's. Not yet
+measured on the console.

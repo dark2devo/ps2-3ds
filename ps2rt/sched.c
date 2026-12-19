@@ -327,6 +327,13 @@ void rt_deliver_irqs(void)
                 i++;
                 continue;
             }
+            if (rt.cbs[i].io && !rt_cd_ready()) {
+                /* the disc thread still reads: look again later */
+                rt.cbs[i].when = rt_cycles + RT_VSYNC_CYCLES / 16;
+                rt_soft_changed();
+                i++;
+                continue;
+            }
             RtCallback cb = rt.cbs[i];
             memmove(&rt.cbs[i], &rt.cbs[i + 1],
                     (size_t)(rt.ncbs - i - 1) * sizeof cb);

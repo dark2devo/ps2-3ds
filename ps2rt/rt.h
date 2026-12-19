@@ -101,6 +101,7 @@ typedef struct RtCallback {
     uint64_t when;
     uint32_t func, arg, gp;
     uint32_t cd;            /* the SifRpcClientData: busy until it ran */
+    int      io;            /* waits for the disc read too (rt_cd_ready) */
 } RtCallback;
 
 
@@ -244,6 +245,7 @@ typedef struct Rt {
      * "slow io" log line per call that took 100 ms or more */
     uint64_t clock_hz;
     uint64_t io_ticks[2], io_bytes[2];
+    uint32_t cd_delay;      /* Ps2rtConfig's */
     uint32_t io_calls[2], io_slow;
 
     /* for the stall sampler (ps2rt_sample_end): EE syscalls so far, the
@@ -383,6 +385,16 @@ void rt_io_end(int kind, uint64_t t0, uint32_t bytes, const char *fmt, ...);
 int  rt_cd_init(const char *disc_dir);
 int  rt_cd_search(const char *name, uint32_t *lsn, uint32_t *size);
 int  rt_cd_read(uint32_t lsn, uint32_t sectors, uint8_t *dst);
+/* sceCdRead's reads beside the EE: rt_cd_start() returns 0 when the read is
+ * done already, else the cycles to wait before asking rt_cd_ready(), which
+ * is 1 once the data is in memory; rt_cd_finish() waits for it */
+void     rt_cd_thread_init(void);
+void     rt_cd_thread_exit(void);
+uint32_t rt_cd_start(uint32_t lsn, uint32_t sectors, uint8_t *dst);
+int      rt_cd_ready(void);
+void     rt_cd_finish(void);
+/* 1 once after a read that was begun and not finished */
+uint32_t rt_cd_taken(void);
 /* host path of a disc file ("cdrom0:\X\Y.Z;1" or "\X\Y.Z;1"), case-insensitive */
 int  rt_cd_host_path(const char *name, char *out, size_t cap);
 

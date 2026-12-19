@@ -13,6 +13,10 @@
  * EE memory, i.e. one read call on the host. With stdio's default buffer
  * (BUFSIZ, 1 KB on newlib) a 2 MB read became ~2 000 calls, each a file
  * system request on the 3DS -- fast on a PC, very slow on a real SD card.
+ *
+ * With a disc thread (Ps2rtThreadOps.start_io; the 3DS) sceCdRead only
+ * starts the read, as on the PS2, and its end function runs when the data is
+ * there: the game's request queue (002b1b10) asks once a frame.
  */
 #include <stdarg.h>
 #include <ctype.h>
@@ -21,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include "ps2rt.h"
 #include "rt.h"
 #include "hle.h"
 
@@ -242,6 +247,114 @@ int rt_cd_read(uint32_t lsn, uint32_t sectors, uint8_t *dst)
     return 0;
 }
 
+/* ---- reads beside the EE --------------------------------------------------- */
+
+/* One read at a time, as the drive. The thread reads into a buffer of its
+ * own: the EE goes on using the rest of its memory meanwhile. */
+#define JOB_CHUNK 128u      /* sectors */
+
+static struct {
+    int      thread;        /* the disc thread runs */
+    void    *go, *done;     /* events */
+    uint8_t *buf;
+    uint32_t lsn, sectors;
+    uint8_t *dst;
+    int      busy;          /* atomic: set by the EE, cleared by the thread */
+    int      quit;
+    int      late;          /* cd_delay: to be read by rt_cd_ready() */
+    uint32_t taken;
+} job;
+
+static void cd_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        rt.gs_thread->event_wait(job.go);
+        if (__atomic_load_n(&job.quit, __ATOMIC_ACQUIRE))
+            return;
+        if (!__atomic_load_n(&job.busy, __ATOMIC_ACQUIRE))
+            continue;
+        for (uint32_t i = 0; i < job.sectors; i += JOB_CHUNK) {
+            uint32_t k = job.sectors - i < JOB_CHUNK ? job.sectors - i : JOB_CHUNK;
+            rt_cd_read(job.lsn + i, k, job.buf);
+            memcpy(job.dst + i * 2048u, job.buf, k * 2048u);
+        }
+        __atomic_store_n(&job.busy, 0, __ATOMIC_RELEASE);
+        rt.gs_thread->event_signal(job.done);
+    }
+}
+
+void rt_cd_thread_init(void)
+{
+    const Ps2rtThreadOps *th = rt.gs_thread;
+    memset(&job, 0, sizeof job);
+    if (!th || !th->start_io)
+        return;
+    job.go = th->event_new();
+    job.done = th->event_new();
+    job.buf = (uint8_t *)malloc(JOB_CHUNK * 2048u);
+    job.thread = job.go && job.done && job.buf &&
+                 th->start_io(cd_thread, NULL) == 0;
+    if (!job.thread) {
+        free(job.buf);
+        job.buf = NULL;
+    }
+}
+
+void rt_cd_thread_exit(void)
+{
+    if (!job.thread)
+        return;
+    rt_cd_finish();
+    __atomic_store_n(&job.quit, 1, __ATOMIC_RELEASE);
+    rt.gs_thread->event_signal(job.go);
+    rt.gs_thread->join_io();
+    job.thread = 0;
+    free(job.buf);
+    job.buf = NULL;
+}
+
+int rt_cd_ready(void)
+{
+    if (job.late) {
+        job.late = 0;
+        rt_cd_read(job.lsn, job.sectors, job.dst);
+    }
+    return !__atomic_load_n(&job.busy, __ATOMIC_ACQUIRE);
+}
+
+void rt_cd_finish(void)
+{
+    while (!rt_cd_ready())
+        rt.gs_thread->event_wait(job.done);
+}
+
+uint32_t rt_cd_taken(void)
+{
+    uint32_t t = job.taken;
+    job.taken = 0;
+    return t;
+}
+
+uint32_t rt_cd_start(uint32_t lsn, uint32_t sectors, uint8_t *dst)
+{
+    if (!sectors || (!job.thread && !rt.cd_delay)) {
+        rt_cd_read(lsn, sectors, dst);
+        return 0;
+    }
+    rt_cd_finish();
+    job.lsn = lsn;
+    job.sectors = sectors;
+    job.dst = dst;
+    if (job.thread) {
+        __atomic_store_n(&job.busy, 1, __ATOMIC_RELEASE);
+        rt.gs_thread->event_signal(job.go);
+        return job.taken = 1;
+    }
+    job.late = 1;
+    return job.taken = sectors * rt.cd_delay;
+}
+
 /* ---- sceCdSearchFile(sceCdlFILE *fp, const char *name, mode) ------------- */
 /* sceCdlFILE: lsn 0, size 4, name[16] 8, date[8] 24 */
 void hle_0028c860(EECtx *ctx)
@@ -310,7 +423,7 @@ int rt_cd_rpc(uint32_t sid, uint32_t fno, uint8_t *send, uint32_t ssize,
                 rt_log("sceCdRead: bad buffer %08x\n", buf);
                 return 0;
             }
-            rt_cd_read(lsn, n, dst);
+            rt_cd_start(lsn, n, dst);
             return 0;
         }
         rt_unimpl(0x59500000u | fno, "CDVD N-cmd fno %x (reply 0)\n", fno);

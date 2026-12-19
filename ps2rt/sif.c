@@ -160,13 +160,17 @@ void hle_00285db8(EECtx *ctx)
         rt_unimpl(0x5f000000u ^ cd, "sceSifCallRpc on unbound client %08x "
                   "from %08x\n", cd, ctx->r[31].w[0]);
     int r = rt_rpc_call(sid, fno, sbuf, ssize, rbuf, rsize, send, recv);
+    uint32_t io = rt_cd_taken();
+    if (io && !endf)
+        rt_cd_finish();
     if (recv && rsize)
         rt_wrmem(recv, rbuf, rsize);
     if (endf) {
         if (rt.ncbs == 64)
             rt_fatal("too many pending RPC end functions\n");
         RtCallback *cb = &rt.cbs[rt.ncbs++];
-        cb->when = rt_cycles + RPC_END_DELAY;
+        cb->when = rt_cycles + (io > RPC_END_DELAY ? io : RPC_END_DELAY);
+        cb->io = io != 0;
         cb->func = endf;
         cb->arg = endp;
         cb->gp = ctx->r[28].w[0];

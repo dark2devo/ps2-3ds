@@ -63,6 +63,9 @@
 #include "vu_state.h"
 #include "vu_hle.h"
 
+extern int ygo_prof_by_mark;
+extern unsigned ygo_prof_at;
+extern volatile int ygo_prof_mark;
 void ygo_prof_start(void);
 
 #define INPUT_SCRIPT "sdmc:/ygocmc_input.txt"
@@ -183,9 +186,9 @@ static void set_fpscr(void);
 static __thread int t_slot;
 /* the core each thread (t_slot) was last seen on: at its start and at
  * each event wait; logged with the event waits */
-static volatile s32 s_th_cpu[4] = { -1, -1, -1, -1 };
-static void *volatile s_ev_at[4];
-static volatile u32 s_ev_n[4];
+static volatile s32 s_th_cpu[5] = { -1, -1, -1, -1, -1 };
+static void *volatile s_ev_at[5];
+static volatile u32 s_ev_n[5];
 
 
 /* core 1 (the system core) for an application thread: its share of the
@@ -413,8 +416,8 @@ static volatile u32 s_ev_quit;  /* after the run: pollers park for good (the
                                  * detached sound thread would otherwise poll
                                  * its event as the process ends: run 22A's
                                  * data abort at exit) */
-static volatile u32 s_sig_n[4];
-static volatile u64 s_sig_t[4], s_sig_max[4];
+static volatile u32 s_sig_n[5];
+static volatile u64 s_sig_t[5], s_sig_max[5];
 
 static void *ev_new(void)
 {
@@ -550,9 +553,44 @@ static int th_start_snd(void (*fn)(void *arg), void *arg)
     return 0;
 }
 
+/* the disc's thread ("cdasync=0" turns it off): on the main thread's core
+ * above its priority, as the log's; it waits for the SD card without the
+ * CPU and copies 256 KB at a time */
+static int s_cd_async = 1;
+static Thread s_io_th;
+static void (*s_io_fn)(void *arg);
+
+static void io_entry(void *unused)
+{
+    (void)unused;
+    t_slot = 4;
+    s_io_fn(NULL);
+}
+
+static int th_start_io(void (*fn)(void *arg), void *arg)
+{
+    s32 prio = 0x30;
+    (void)arg;
+    if (!s_cd_async)
+        return -1;
+    s_io_fn = fn;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    s_io_th = threadCreate(io_entry, NULL, 32 * 1024,
+                           prio > 0x18 ? prio - 1 : prio, 0, false);
+    printf(s_io_th ? "disc thread: core 0\n" : "disc thread: refused\n");
+    return s_io_th ? 0 : -1;
+}
+
+static void th_join_io(void)
+{
+    threadJoin(s_io_th, U64_MAX);
+    threadFree(s_io_th);
+    s_io_th = NULL;
+}
+
 static const Ps2rtThreadOps s_threads = {
     th_start, th_join, ev_new, ev_signal, ev_wait, th_start_gs, th_join_gs,
-    th_start_snd
+    th_start_snd, th_start_io, th_join_io
 };
 
 /* With the GS stage on its own thread, citro3d is used from that thread:
@@ -741,6 +779,7 @@ static void read_input(void)
         static unsigned marks;
         printf("MARK %u at vsync %u (bottom screen tapped)\n", ++marks,
                (unsigned)rt.vsync_count);
+        ygo_prof_mark = 1;
         fflush(stdout);
         fprintf(stderr, "\x1b[14;1H\x1b[2Kmark %u logged", marks);
     }
@@ -1688,6 +1727,12 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_threads = atoi(line + 8) == 2 ? 2 : 1;
             else if (!strncmp(line, "gsthread=", 9))
                 want_gss = atoi(line + 9) != 0;
+            else if (!strncmp(line, "cdasync=", 8))
+                s_cd_async = atoi(line + 8) != 0;
+            else if (!strncmp(line, "profmark=", 9))
+                ygo_prof_by_mark = atoi(line + 9);
+            else if (!strncmp(line, "profat=", 7))
+                ygo_prof_at = (unsigned)atoi(line + 7);
             else if (!strncmp(line, "sndthread=", 10))
                 s_snd_thread = atoi(line + 10) != 0;
             else if (!strncmp(line, "gscore=", 7))

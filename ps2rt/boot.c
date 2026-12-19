@@ -319,6 +319,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.gs_stage_thread = cfg->gs_thread && cfg->gs_thread->start_gs &&
                          cfg->gs_stage_thread;
     rt.frameskip = cfg->frameskip;
+    rt.cd_delay = cfg->cd_delay;
     if (!rt.ram || !rt.spr || !rt.iop_ram) {
         rt_log("out of memory\n");
         return 1;
@@ -333,6 +334,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
         return 1;
     }
     rt_cd_init(cfg->disc_dir);
+    rt_cd_thread_init();
     if (cfg->input_script && rt_pad_load_script(cfg->input_script) < 0)
         rt_log("cannot read input script %s\n", cfg->input_script);
     rt_hw_init();
@@ -346,6 +348,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.threads[1].entry = entry;
     rt_log("boot: entry %08x\n", entry);
     rt_sched_run();
+    rt_cd_thread_exit();
     rt_sound_close();
     rt_rec_close();
     rt_log("stopped: exit code %d, cycle %llu, vsync %u, frame steps %u, "
