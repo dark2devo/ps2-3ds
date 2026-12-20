@@ -252,6 +252,7 @@ typedef struct HwTex {
                           * from (or found again by), 0 if none */
     u8 *copy;            /* nblocks * BLOCK_BYTES, NULL if none */
     u32 nblocks;
+    u32 id;              /* no other texture's, before or after it */
 } HwTex;
 
 #define NHT 192
@@ -262,11 +263,29 @@ static HwTex ht[NHT];
 static u32 ht_sig[NHT], ht_tsig[NHT];
 static inline u32 tex_sig(u32 bp, u32 bw, int psm, int tw, int th)
 {
-    return bp << 18 | bw << 12 | (u32)tw << 8 | (u32)th << 4 | (((u32)psm ^ (u32)psm >> 4) & 7u) << 1 | 1u;
+    return bp << 17 | bw << 12 | (u32)tw << 8 | (u32)th << 4 | (((u32)psm ^ (u32)psm >> 4) & 7u) << 1 | 1u;
 }
 static inline u32 key_sig(u64 k) { return (u32)k ^ (u32)(k >> 32); }
 static u64 ht_tick;
 static u32 ht_bytes;
+
+/* Where textures were found, several places for one if need be: the game
+ * has the same picture in VRAM more than once, and an entry's own bp would
+ * change with each use, compared byte by byte again every time. One look
+ * here also stands for the scan. A place holds while the entry is the one
+ * it was (id) and its blocks have not been written since the stamp. */
+#define NPL 512
+static struct { u32 bp, stamp, id, at; } pl[NPL];
+static u32 ht_id;
+static inline u32 pl_slot(u32 sig, u64 key)
+{
+    return (sig ^ (u32)key ^ (u32)(key >> 32)) * 2654435761u >> 23;
+}
+static void pl_put(u32 slot, u32 bp, const HwTex *e)
+{
+    pl[slot].bp = bp; pl[slot].stamp = e->stamp; pl[slot].id = e->id;
+    pl[slot].at = (u32)(e - ht);
+}
 uint32_t (*gs_hw_tex_bytes)(int w, int h);
 static u32 *scratch;
 static size_t scratch_n;
@@ -301,7 +320,7 @@ static int pal_made;             /* pal holds what pal_hash is of */
 
 static void build_pal(u64 tex0)
 {
-    int psm = GS_BITS(tex0, 20, 6), cpsm = GS_BITS(tex0, 51, 4), csa = GS_BITS(tex0, 56, 5);
+    int psm = GS_BITS(tex0, 20, 6), cpsm = (int)GS_TEX0_CPSM(tex0), csa = GS_BITS(tex0, 56, 5);
     int eight = psm == GS_PSMT8 || psm == GS_PSMT8H, n = eight ? 256 : 16, i;
     int off = eight ? 0 : (cpsm == GS_PSMCT32 ? (csa & 15) : csa) * 16;
     int ta0 = (int)(gs.texa & 255), aem = (int)(gs.texa >> 15) & 1, ta1 = (int)((gs.texa >> 32) & 255);
@@ -324,7 +343,7 @@ static void build_pal(u64 tex0)
 static struct { u64 key, hash; } ph[NPH];
 static void palette(u64 tex0)
 {
-    int psm = GS_BITS(tex0, 20, 6), cpsm = GS_BITS(tex0, 51, 4);
+    int psm = GS_BITS(tex0, 20, 6), cpsm = (int)GS_TEX0_CPSM(tex0);
     u32 i = (u32)gs.clut_key % NPH;
     int known = gs.clut_key && cpsm == GS_PSMCT32 && (psm == GS_PSMT8 || psm == GS_PSMT8H);
     if (known && ph[i].key == gs.clut_key) {
@@ -520,7 +539,7 @@ static void *tex_make(const TexEntry *raw, int psm, int w, int h)
 static void *texture(u64 t0)
 {
     int psm = GS_BITS(t0, 20, 6), tw = GS_BITS(t0, 26, 4), th = GS_BITS(t0, 30, 4);
-    u32 bp = GS_BITS(t0, 0, 14), bw = GS_BITS(t0, 14, 6), n, k, kept;
+    u32 bp = GS_TEX0_TBP(t0), bw = GS_TEX0_TBW(t0), n, k, kept;
     int w, h, i, ta0 = (int)(gs.texa & 255), aem = (int)(gs.texa >> 15) & 1;
     int ta1 = (int)((gs.texa >> 32) & 255), why;
     const TexEntry *raw;
@@ -540,7 +559,7 @@ static void *texture(u64 t0)
     gs_hw_vram_read(GSHW_RD_TEXTURE, bp, bw, psm, 0, 0, w - 1, h - 1);
     newest = gs_rect_newest(bp, bw, psm, 0, w - 1, 0, h - 1);
     if (indexed(psm)) {
-        u64 kt = t0 & ((0x3full << 20) | (0xfull << 51) | (0x1full << 56));
+        u64 kt = t0 & ((0x3full << 20) | (0xbull << 51) | (0x1full << 56));
         if (!pal_ok || kt != pal_key_tex || gs.texa != pal_key_texa || gs.clut_gen != pal_key_gen) {
             palette(t0);
             pal_key_tex = kt; pal_key_texa = gs.texa; pal_key_gen = gs.clut_gen; pal_ok = 1;
@@ -552,7 +571,31 @@ static void *texture(u64 t0)
         key = gs.texa & 0xff000080ffull;
     }
     why = 0;    /* 0 new, 1 stale, 2 palette */
-    const u32 sig = tex_sig(bp, bw, psm, tw, th);
+    const u32 sig = tex_sig(bp, bw, psm, tw, th), slot = pl_slot(sig, key);
+    {
+        HwTex *c = &ht[pl[slot].at];
+        if (pl[slot].id && c->id == pl[slot].id && pl[slot].bp == bp && c->bw == bw &&
+            c->psm == psm && c->tw == tw && c->th == th && c->pal == key) {
+            int fresh = newest <= pl[slot].stamp;
+            if (!fresh) {
+                bnewest = blocks_newest(bp, psm, bw, tw, th);
+                bchecked = 1;
+                fresh = bnewest <= pl[slot].stamp;
+                if (fresh) {
+                    /* (its pages' other textures need no second look) */
+                    pl[slot].stamp = gs_gen++;
+                    st.tex_hit_block++;
+                }
+            }
+            if (fresh) {
+                c->used = ++ht_tick;
+                st.tex_hits++;
+                st.tex_hit_place++;
+                lap(GSHW_TT_LOOKUP, &tt);
+                return c->h;
+            }
+        }
+    }
     for (i = 0; i < NHT; i++) {
         HwTex *c = &ht[i];
         if (ht_sig[i] == sig && c->h && c->bp == bp && c->bw == bw && c->psm == psm && c->tw == tw && c->th == th) {
@@ -565,6 +608,7 @@ static void *texture(u64 t0)
             }
             if (c->pal == key && fresh) {
                 c->used = ++ht_tick;
+                pl_put(slot, bp, c);
                 st.tex_hits++;
                 st.tex_hit_place++;
                 lap(GSHW_TT_LOOKUP, &tt);
@@ -594,6 +638,7 @@ static void *texture(u64 t0)
                 ht_sig[i] = sig;
                 c->stamp = gs_gen++;
                 c->used = ++ht_tick;
+                pl_put(slot, bp, c);
                 st.tex_hits++;
                 st.tex_hit_content++;
                 st.tex_hit_trx++;
@@ -622,6 +667,7 @@ static void *texture(u64 t0)
                 ht_sig[i] = sig;
                 c->stamp = gs_gen++;
                 c->used = ++ht_tick;
+                pl_put(slot, bp, c);
                 st.tex_hits++;
                 st.tex_hit_content++;
                 lap(GSHW_TT_COMPARE, &tt);
@@ -713,6 +759,8 @@ static void *texture(u64 t0)
     e->bp = bp; e->bw = bw; e->psm = psm; e->tw = tw; e->th = th;
     e->stamp = gs_gen++; e->pal = key; e->bytes = kept; e->used = ++ht_tick;
     e->tkey = tkey;
+    e->id = ++ht_id;
+    pl_put(slot, bp, e);
     ht_sig[e - ht] = sig;
     ht_tsig[e - ht] = tkey ? key_sig(tkey) : 0;
     if (nb) {

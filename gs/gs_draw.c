@@ -75,7 +75,7 @@ static inline u32 exp24(const Draw *restrict d, u32 c)
 /* the palette for this primitive, from the CLUT buffer */
 static void build_pal(Draw *d, u64 tex0)
 {
-    int psm = GS_BITS(tex0, 20, 6), cpsm = GS_BITS(tex0, 51, 4), csa = GS_BITS(tex0, 56, 5);
+    int psm = GS_BITS(tex0, 20, 6), cpsm = (int)GS_TEX0_CPSM(tex0), csa = GS_BITS(tex0, 56, 5);
     int eight = psm == GS_PSMT8 || psm == GS_PSMT8H;
     int n = eight ? 256 : 16, i;
     int off = eight ? 0 : (cpsm == GS_PSMCT32 ? (csa & 15) : csa) * 16;
@@ -279,9 +279,9 @@ const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h)
                 const u16 *tab = gs_tab8[v & 63];
                 for (u = 0; u < w; u += 128) {
                     /* a page's row: the same addresses behind one pointer */
-                    u32 a = (base + ((u32)u >> 7) * 8192u) & 0x3fffffu;
+                    u32 a = (base + ((u32)u >> 7) * 8192u) & GS_MASK8;
                     int k, n = w - u < 128 ? w - u : 128;
-                    if (a + 8192u <= 0x400000u) {
+                    if (a + 8192u <= GS_VRAM_SIZE) {
                         const u8 *p = gs_mem.b + a;
                         for (k = 0; k + 4 <= n; k += 4) {
                             u32 q = p[tab[k]], r = p[tab[k + 1]], s = p[tab[k + 2]], t = p[tab[k + 3]];
@@ -292,21 +292,21 @@ const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h)
                             o[u + k] = p[tab[k]];
                     } else
                         for (k = 0; k < n; k++)
-                            o[u + k] = gs_mem.b[(a + tab[k]) & 0x3fffffu];
+                            o[u + k] = gs_mem.b[(a + tab[k]) & GS_MASK8];
                 }
             } else {
                 u32 base = bp * 512u + ((u32)v >> 7) * (bw >> 1) * 16384u;
                 const u16 *tab = gs_tab4[v & 127];
                 for (u = 0; u < w; u += 128) {
-                    u32 a = (base + ((u32)u >> 7) * 16384u) & 0x7fffffu;
+                    u32 a = (base + ((u32)u >> 7) * 16384u) & GS_MASK4;
                     int k, n = w - u < 128 ? w - u : 128;
-                    if (a + 16384u <= 0x800000u) {      /* (a is even) */
+                    if (a + 16384u <= 2u * GS_VRAM_SIZE) {      /* (a is even) */
                         const u8 *p = gs_mem.b + (a >> 1);
                         for (k = 0; k < n; k++)
                             o[u + k] = (u8)(p[tab[k] >> 1] >> ((tab[k] & 1) * 4) & 15);
                     } else
                         for (k = 0; k < n; k++) {
-                            u32 b = (a + tab[k]) & 0x7fffffu;
+                            u32 b = (a + tab[k]) & GS_MASK4;
                             o[u + k] = (u8)(gs_mem.b[b >> 1] >> ((b & 1) * 4) & 15);
                         }
                 }
@@ -707,8 +707,8 @@ static void setup(void)
         tw = GS_BITS(t0, 26, 4); th = GS_BITS(t0, 30, 4);
         if (tw > 10) tw = 10;
         if (th > 10) th = 10;
-        D.lv[0].bp = GS_BITS(t0, 0, 14);
-        D.lv[0].bw = GS_BITS(t0, 14, 6);
+        D.lv[0].bp = GS_TEX0_TBP(t0);
+        D.lv[0].bw = GS_TEX0_TBW(t0);
         D.lv[0].w = 1 << tw;
         D.lv[0].h = 1 << th;
         D.tcc = GS_BITS(t0, 34, 1);
@@ -744,7 +744,7 @@ static void setup(void)
             /* the palette depends on PSM, CPSM, CSA, TEXA and the CLUT */
             static u64 key_tex, key_texa, key_gen;
             static int key_ok;
-            u64 kt = t0 & ((0x3full << 20) | (0xfull << 51) | (0x1full << 56));
+            u64 kt = t0 & ((0x3full << 20) | (0xbull << 51) | (0x1full << 56));
             if (!key_ok || kt != key_tex || gs.texa != key_texa || gs.clut_gen != key_gen) {
                 build_pal(&D, t0);
                 key_tex = kt; key_texa = gs.texa; key_gen = gs.clut_gen; key_ok = 1;

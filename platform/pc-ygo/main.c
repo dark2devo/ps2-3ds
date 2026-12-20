@@ -443,7 +443,7 @@ static void usage(void)
             "              [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR]\n"
             "              [--memcard DIR|none] [--wav FILE] [--profile N]\n"
             "              [--threads 1|2] [--frameskip]\n"
-            "              [--step-fields N[:VSYNC]]\n"
+            "              [--step-fields N[:VSYNC]] [--vram-end BLOCK]\n"
             "              [--vu-native 0|1|check] [--vu-hle 0|1|check]\n"
             "              [--texpack FILE] [--texpack-check] [--tex-capture FILE]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
@@ -482,6 +482,8 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--profile") && v)
             prof_every = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "--frameskip")) cfg.frameskip = 1;
+        else if (!strcmp(a, "--vram-end") && v)
+            cfg.vram_end = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "--step-fields") && v) {    /* N[:from this vsync] */
             char *e;
             step_fields = (uint32_t)strtoul(argv[++i], &e, 0);

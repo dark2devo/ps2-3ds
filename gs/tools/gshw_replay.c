@@ -486,7 +486,7 @@ static void exec_rec(const Rec *r, int *f)
     case GSDUMP_PRIV: gs_write_priv(r->reg, r->v); break;
     case GSDUMP_REG: gs_write_reg((int)r->reg, r->v); break;
     case GSDUMP_GIF: gs_gif_transfer(r->path ? r->path : 3, r->q, r->n); break;
-    case GSDUMP_VRAM: memcpy(gs_vram(), r->q, GS_VRAM_SIZE); break;
+    case GSDUMP_VRAM: memcpy(gs_vram(), r->q, GS_VRAM_PS2); break;
     case GSDUMP_VSYNC:
         gs_hw_present();
         gs_vsync();
@@ -552,13 +552,13 @@ static int read_rec(FILE *fp, Rec *o)
             continue;
         }
         case GSDUMP_VRAM:
-            if (r->len != GS_VRAM_SIZE) continue;
+            if (r->len != GS_VRAM_PS2) continue;
             if (o->cap * sizeof *o->q < GS_VRAM_SIZE) {
                 o->cap = GS_VRAM_SIZE / sizeof *o->q;
                 o->q = (gs_u128 *)realloc(o->q, GS_VRAM_SIZE);
                 if (!o->q) exit(1);
             }
-            memcpy(o->q, buf, GS_VRAM_SIZE);
+            memcpy(o->q, buf, GS_VRAM_PS2);
             return 1;
         case GSDUMP_VSYNC: return 1;
         default: continue;
@@ -767,10 +767,10 @@ int main(int argc, char **argv)
             }
             break;
         case GSDUMP_VRAM:
-            if (r.len != GS_VRAM_SIZE) continue;
+            if (r.len != GS_VRAM_PS2) continue;
             o->q = (gs_u128 *)malloc(GS_VRAM_SIZE);
             if (!o->q) return 1;
-            memcpy(o->q, buf, GS_VRAM_SIZE);
+            memcpy(o->q, buf, GS_VRAM_PS2);
             break;
         case GSDUMP_VSYNC: break;
         default: continue;

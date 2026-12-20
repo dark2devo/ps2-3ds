@@ -14,6 +14,21 @@ typedef int64_t s64;
 /* bit field of a 64-bit register */
 #define GS_BITS(v, lo, n) ((u32)(((v) >> (lo)) & ((1ull << (n)) - 1)))
 
+/* addresses wrap at the memory's end, in words, halfwords, bytes, nibbles */
+#define GS_MASK32 (GS_VRAM_SIZE / 4u - 1u)
+#define GS_MASK16 (GS_VRAM_SIZE / 2u - 1u)
+#define GS_MASK8  (GS_VRAM_SIZE - 1u)
+#define GS_MASK4  (GS_VRAM_SIZE * 2u - 1u)
+
+/* block addresses with their 15th bit (GS_VRAM_SIZE in gs.h), and the
+ * fields that lose a bit to it */
+#define GS_TEX0_TBP(v)  (GS_BITS(v, 0, 14) | GS_BITS(v, 19, 1) << 14)
+#define GS_TEX0_TBW(v)  GS_BITS(v, 14, 5)
+#define GS_TEX0_CBP(v)  (GS_BITS(v, 37, 14) | GS_BITS(v, 53, 1) << 14)
+#define GS_TEX0_CPSM(v) (GS_BITS(v, 51, 4) & 11u)
+#define GS_BLT_SBP(v)   GS_BITS(v, 0, 15)
+#define GS_BLT_DBP(v)   GS_BITS(v, 32, 15)
+
 /* ---- swizzle tables (gs_mem.c) ----
  * Offset of pixel (x, y) inside one 8 KB page, in the PSM's units. */
 extern u16 gs_tab32[32][64];    /* PSMCT32/24, T8H/T4HL/T4HH: word */
@@ -30,12 +45,12 @@ extern union gs_vram_u { u8 b[GS_VRAM_SIZE]; u16 h[GS_VRAM_SIZE / 2];
 
 void gs_tables_init(void);
 
-/* Write generations of the 512 8 KB pages, for the decoded-texture and
+/* Write generations of the 8 KB pages, for the decoded-texture and
  * palette caches of gs_draw.c: a write to a page stores gs_gen in its
  * entry; a cache entry made when gs_gen was G is valid while every page
  * it covers stays <= G. */
-#define GS_PAGES 512
-#define GS_BLOCKS 16384
+#define GS_PAGES  (GS_VRAM_SIZE / 8192u)
+#define GS_BLOCKS (GS_VRAM_SIZE / 256u)
 extern u32 gs_page_gen[GS_PAGES];
 extern u32 gs_gen;
 /* Finer, for gs_hw.c's textures: the transfers and gs_mem_write store
@@ -79,22 +94,22 @@ void gs_lazy_reset(void);               /* forget them (VRAM cleared) */
 static inline u32 gs_a32(u16 (*t)[64], u32 bp, u32 bw, u32 x, u32 y)
 {
     x &= 2047; y &= 2047;
-    return (bp * 64u + ((y >> 5) * bw + (x >> 6)) * 2048u + t[y & 31][x & 63]) & 0xfffffu;
+    return (bp * 64u + ((y >> 5) * bw + (x >> 6)) * 2048u + t[y & 31][x & 63]) & GS_MASK32;
 }
 static inline u32 gs_a16(u16 (*t)[64], u32 bp, u32 bw, u32 x, u32 y)
 {
     x &= 2047; y &= 2047;
-    return (bp * 128u + ((y >> 6) * bw + (x >> 6)) * 4096u + t[y & 63][x & 63]) & 0x1fffffu;
+    return (bp * 128u + ((y >> 6) * bw + (x >> 6)) * 4096u + t[y & 63][x & 63]) & GS_MASK16;
 }
 static inline u32 gs_a8(u32 bp, u32 bw, u32 x, u32 y)
 {
     x &= 2047; y &= 2047;
-    return (bp * 256u + ((y >> 6) * (bw >> 1) + (x >> 7)) * 8192u + gs_tab8[y & 63][x & 127]) & 0x3fffffu;
+    return (bp * 256u + ((y >> 6) * (bw >> 1) + (x >> 7)) * 8192u + gs_tab8[y & 63][x & 127]) & GS_MASK8;
 }
 static inline u32 gs_a4(u32 bp, u32 bw, u32 x, u32 y)
 {
     x &= 2047; y &= 2047;
-    return (bp * 512u + ((y >> 7) * (bw >> 1) + (x >> 7)) * 16384u + gs_tab4[y & 127][x & 127]) & 0x7fffffu;
+    return (bp * 512u + ((y >> 7) * (bw >> 1) + (x >> 7)) * 16384u + gs_tab4[y & 127][x & 127]) & GS_MASK4;
 }
 
 /* ---- state ---- */

@@ -1,1 +1,5 @@
 --extra-text 0045a300:0045bbd0
+# 0025d580, a texture's transfer: 15 bits of its block address into
+# BITBLTBUF, not 14 (hle_draw.c, "More room for textures")
+--patch 0025d7e8:2407c000:24078000
+--patch 0025d804:308b3fff:308b7fff

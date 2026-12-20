@@ -26,6 +26,7 @@ first `PS2 Files/YGO-CMC` above the checkout. `ps2recomp.py ELF -o DIR`
 takes another; `--entries FILE` adds function entries (one hex address a
 line -- the way to feed back addresses the runtime reports through
 `ee_unresolved_call`), `--per-file N` sets the instructions per output file,
+`--patch ADDR:OLD:NEW` translates another instruction at an address (`ps2rt/recomp.args`),
 `--no-comments` drops the per-instruction disassembly comments.
 `compile_check.py` needs `source /etc/profile.d/devkit-env.sh` (or
 `$DEVKITARM`) for the ARM half.

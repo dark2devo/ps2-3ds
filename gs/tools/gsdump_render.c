@@ -84,7 +84,7 @@ int main(int argc, char **argv)
             gs_vsync();
             break;
         case GSDUMP_VRAM:
-            if (r.len == GS_VRAM_SIZE) memcpy(gs_vram(), buf, GS_VRAM_SIZE);
+            if (r.len == GS_VRAM_PS2) memcpy(gs_vram(), buf, GS_VRAM_PS2);
             break;
         default:
             break;

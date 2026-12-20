@@ -1783,6 +1783,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     }
     gfxSetDoubleBuffering(GFX_TOP, true);
     memset(&cfg, 0, sizeof cfg);
+    cfg.vram_end = 0x8000;
     cfg.disc_dir = disc_dir;
     cfg.on_frame = on_frame;
     cfg.pad_read = pad_read;
@@ -1827,6 +1828,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "texpack=check": write by pixels too and compare; "texlearn=KB":
      * memory for transfers learnt while running (default 6144, 0 off);
      * "step=auto|0|N": vsyncs a game frame (step_auto);
+     * "texroom=0": the PS2's 4 MB of GS memory for the textures, not 8
+     * (hle_draw.c, "More room for textures");
      * "pace=0": no limit at 100 % speed; "ahead=N": the game at most N
      * vsyncs ahead of the GS stage (default 4, 0 no limit);
      * "texlazy=0": prepared transfers are copied into VRAM at once; */
@@ -1872,6 +1875,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 s_step_auto = !strncmp(line + 5, "auto", 4);
                 cfg.step_fields = s_step_auto ? 0 : (uint32_t)atoi(line + 5);
             }
+            else if (!strncmp(line, "texroom=0", 9))
+                cfg.vram_end = 0;
             else if (!strncmp(line, "ahead=", 6))
                 s_ahead = (uint32_t)atoi(line + 6);
             else if (!strncmp(line, "vifthread=0", 11))

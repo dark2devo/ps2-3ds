@@ -218,3 +218,72 @@ void hle_001ba820(EECtx *ctx)
     hle_0029ba08(ctx);
     WR(0x003f94d8u, RD(0x003f94d8u) | 4u);
 }
+
+/* ---- More room for textures ----
+ *
+ * The game's textures share what the frame buffers leave of the GS's 4 MB:
+ * 1.3 MB from block 0x2bc0 on. A battle's picture needs ~1.6 MB of them, a
+ * few seconds of it ~2.1 MB, so the search for room (0025f2c0) goes round
+ * that area twice a picture and nearly every texture has gone by the time
+ * it is needed again: ~90 of 115 are sent anew each picture, of which 82 %
+ * the picture before had sent too.
+ *
+ * Here the GS's memory is ours: it has 8 MB (gs.h), and the area may go on
+ * to block rt.vram_end. The allocator finds its textures still there and
+ * sends nothing. Block addresses then have 15 bits; the places the three
+ * register writers below leave no room for the last one, it goes where
+ * gs_internal.h (GS_TEX0_TBP) looks for it. (The transfer's, 0025d580, by
+ * a patch of two constants: recomp.args. The mipmap writers, 0025c5c0 on,
+ * are not changed: no run has called them, and the GPU back end makes its
+ * own.) vram_end 0 or 0x4000: the PS2's memory, all as it was. */
+#define G_CONTEXT   0x0047a9d0u     /* the GS context registers are set for */
+#define G_GSREGS    0x0047c420u     /* -> the copy of the GS's registers */
+#define G_TEXLIST   0x0047d6c0u     /* the first block of the texture area */
+#define G_TEXEND    0x0047d640u     /* its end */
+
+void hle_0025c070(EECtx *ctx)
+{
+    RAM;
+    orig_0025c070(ctx);
+    u32 b = RD(G_TEXLIST), end = RD(G_TEXEND);
+    if (rt.vram_end <= end || rt.vram_end > 0x8000u)
+        return;
+    rt_log("textures: blocks %#x-%#x, not %#x\n", RD(b + 56), rt.vram_end, end);
+    WRH(b + 64, (uint16_t)(rt.vram_end - RD(b + 56)));
+    WR(G_TEXEND, rt.vram_end);
+}
+
+/* byte n of the context's TEX0 */
+static inline u32 tex0_byte(EECtx *ctx, u32 n)
+{
+    RAM;
+    return RD(G_GSREGS) + (RD(G_CONTEXT) ? 56u : 48u) + n;
+}
+
+static inline int high_place(u32 place)
+{
+    return place - 0x4000u < 0x4000u;
+}
+
+void hle_0025c270(EECtx *ctx)
+{
+    RAM;
+    u32 t = ctx->r[4].w[0];
+    orig_0025c270(ctx);
+    /* (+44: a palette, 00240a10 was called for it) */
+    if (t && !RD(t + 44) && high_place(RD(t + 56))) {
+        u32 a = tex0_byte(ctx, 2);
+        WRB(a, RDB(a) | 0x08u);     /* bit 19 */
+    }
+}
+
+void hle_00240a10(EECtx *ctx)
+{
+    RAM;
+    u32 t = RD(ctx->r[4].w[0] + 12);
+    orig_00240a10(ctx);
+    if (t && high_place(RD(t + 56))) {
+        u32 a = tex0_byte(ctx, 6);
+        WRB(a, RDB(a) | 0x20u);     /* bit 53 */
+    }
+}

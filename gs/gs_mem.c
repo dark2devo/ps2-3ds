@@ -303,7 +303,7 @@ static size_t trx_row8(GSTransfer *t, const u8 *d, size_t n)
     const u16 *tab = gs_tab8[y & 63];
     if (run > n) run = (u32)n;
     for (k = 0; k < run; k++, x++) {
-        u32 xx = x & 2047, a = (base + (xx >> 7) * 8192u + tab[xx & 127]) & 0x3fffffu;
+        u32 xx = x & 2047, a = (base + (xx >> 7) * 8192u + tab[xx & 127]) & GS_MASK8;
         gs_mem.b[a] = d[k];
         if ((a >> 8) != last) { last = a >> 8; gs_blk_touch(last); }
     }
@@ -420,7 +420,7 @@ static void trx_cols8(GSTransfer *t, const u8 *d)
     u32 base = t->bp * 256u + (y >> 6) * (t->bw >> 1) * 8192u;
     const u16 *tab = gs_tab8[y & 63];
     for (x = 0; x < w; x += 16) {
-        u32 xx = t->x0 + x, a = (base + (xx >> 7) * 8192u + (tab[xx & 127] & ~63u)) & 0x3fffffu;
+        u32 xx = t->x0 + x, a = (base + (xx >> 7) * 8192u + (tab[xx & 127] & ~63u)) & GS_MASK8;
         col8_put(&gs_mem.b[a], d + x, w, odd);
         gs_blk_touch(a >> 8);
     }
@@ -433,7 +433,7 @@ static void trx_cols4(GSTransfer *t, const u8 *d)
     u32 base = t->bp * 512u + (y >> 7) * (t->bw >> 1) * 16384u;
     const u16 *tab = gs_tab4[y & 127];
     for (x = 0; x < w; x += 32) {
-        u32 xx = t->x0 + x, a = (base + (xx >> 7) * 16384u + (tab[xx & 127] & ~127u)) & 0x7fffffu;
+        u32 xx = t->x0 + x, a = (base + (xx >> 7) * 16384u + (tab[xx & 127] & ~127u)) & GS_MASK4;
         col4_put(&gs_mem.b[a >> 1], d + x / 2, rb, odd);
         gs_blk_touch(a >> 9);
     }
@@ -447,7 +447,7 @@ static size_t trx_row4(GSTransfer *t, const u8 *d, size_t j, size_t n)
     const u16 *tab = gs_tab4[y & 127];
     if (run > n) run = (u32)n;
     for (k = 0; k < run; k++, x++, j++) {
-        u32 xx = x & 2047, a = (base + (xx >> 7) * 16384u + tab[xx & 127]) & 0x7fffffu;
+        u32 xx = x & 2047, a = (base + (xx >> 7) * 16384u + tab[xx & 127]) & GS_MASK4;
         u32 v = (u32)(d[j >> 1] >> ((j & 1) * 4)) & 15;
         u8 *p = &gs_mem.b[a >> 1];
         int sh = (int)(a & 1) * 4;
@@ -498,7 +498,7 @@ GS_INLINE size_t trx_row32x(GSTransfer *t, int psm, const u8 *d, u32 nib, size_t
     const u16 *tab = (psm & 0x30) == 0x30 ? gs_tabz32[y & 31] : gs_tab32[y & 31];
     if (run > n) run = (u32)n;
     while (k < run) {
-        u32 xx = (x + k) & 2047, a = (base + (xx >> 6) * 2048u + tab[xx & 63]) & 0xfffffu;
+        u32 xx = (x + k) & 2047, a = (base + (xx >> 6) * 2048u + tab[xx & 63]) & GS_MASK32;
         if ((a >> 6) != last) { last = a >> 6; gs_blk_touch(last); }
         if (!(xx & 7) && k + 8 <= run) {
             for (j = 0; j < 8; j++)
@@ -533,7 +533,7 @@ static size_t trx_row16(GSTransfer *t, const u8 *d, size_t n)
                    : t->psm == GS_PSMZ16 ? gs_tabz16[y & 63] : gs_tabz16s[y & 63];
     if (run > n) run = (u32)n;
     while (k < run) {
-        u32 xx = (x + k) & 2047, a = (base + (xx >> 6) * 4096u + tab[xx & 63]) & 0x1fffffu;
+        u32 xx = (x + k) & 2047, a = (base + (xx >> 6) * 4096u + tab[xx & 63]) & GS_MASK16;
         if ((a >> 7) != last) { last = a >> 7; gs_blk_touch(last); }
         if (!(xx & 15) && k + 16 <= run) {
             u32 *p = &gs_mem.w[a >> 1];
@@ -576,8 +576,8 @@ static void local_to_local(void)
 {
     u64 b = gs.bitbltbuf, p = gs.trxpos;
     int spsm = GS_BITS(b, 24, 6), dpsm = GS_BITS(b, 56, 6);
-    u32 sbp = GS_BITS(b, 0, 14), sbw = GS_BITS(b, 16, 6);
-    u32 dbp = GS_BITS(b, 32, 14), dbw = GS_BITS(b, 48, 6);
+    u32 sbp = GS_BLT_SBP(b), sbw = GS_BITS(b, 16, 6);
+    u32 dbp = GS_BLT_DBP(b), dbw = GS_BITS(b, 48, 6);
     int sx = GS_BITS(p, 0, 11), sy = GS_BITS(p, 16, 11);
     int dx = GS_BITS(p, 32, 11), dy = GS_BITS(p, 48, 11), dir = GS_BITS(p, 59, 2);
     int w = GS_BITS(gs.trxreg, 0, 12), h = GS_BITS(gs.trxreg, 32, 12);
@@ -600,7 +600,7 @@ static void local_to_host(void)
 {
     u64 b = gs.bitbltbuf, p = gs.trxpos;
     int spsm = GS_BITS(b, 24, 6);
-    u32 sbp = GS_BITS(b, 0, 14), sbw = GS_BITS(b, 16, 6);
+    u32 sbp = GS_BLT_SBP(b), sbw = GS_BITS(b, 16, 6);
     int sx = GS_BITS(p, 0, 11), sy = GS_BITS(p, 16, 11);
     int w = GS_BITS(gs.trxreg, 0, 12), h = GS_BITS(gs.trxreg, 32, 12);
     int bits = trx_bits(spsm), x, y;
@@ -796,7 +796,7 @@ void gs_trx_start(void)
     switch (t->dir) {
     case 0:
         t->psm = GS_BITS(b, 56, 6);
-        t->bp = GS_BITS(b, 32, 14);
+        t->bp = GS_BLT_DBP(b);
         t->bw = GS_BITS(b, 48, 6);
         t->x0 = GS_BITS(p, 32, 11);
         t->y0 = GS_BITS(p, 48, 11);
@@ -811,20 +811,20 @@ void gs_trx_start(void)
         break;
     case 1:
         if (gs_hw_on)
-            gs_hw_vram_read(GSHW_RD_LOCAL_HOST, GS_BITS(b, 0, 14), GS_BITS(b, 16, 6),
+            gs_hw_vram_read(GSHW_RD_LOCAL_HOST, GS_BLT_SBP(b), GS_BITS(b, 16, 6),
                             GS_BITS(b, 24, 6), GS_BITS(p, 0, 11), GS_BITS(p, 16, 11),
                             GS_BITS(p, 0, 11) + GS_BITS(gs.trxreg, 0, 12) - 1,
                             GS_BITS(p, 16, 11) + GS_BITS(gs.trxreg, 32, 12) - 1);
         local_to_host(); t->dir = 3; break;
     case 2:
         if (gs_hw_on)
-            gs_hw_vram_read(GSHW_RD_LOCAL_LOCAL, GS_BITS(b, 0, 14), GS_BITS(b, 16, 6),
+            gs_hw_vram_read(GSHW_RD_LOCAL_LOCAL, GS_BLT_SBP(b), GS_BITS(b, 16, 6),
                             GS_BITS(b, 24, 6), GS_BITS(p, 0, 11), GS_BITS(p, 16, 11),
                             GS_BITS(p, 0, 11) + GS_BITS(gs.trxreg, 0, 12) - 1,
                             GS_BITS(p, 16, 11) + GS_BITS(gs.trxreg, 32, 12) - 1);
         local_to_local();
         if (gs_hw_on)
-            gs_hw_vram_write(GSHW_WR_LOCAL_LOCAL, GS_BITS(b, 32, 14), GS_BITS(b, 48, 6),
+            gs_hw_vram_write(GSHW_WR_LOCAL_LOCAL, GS_BLT_DBP(b), GS_BITS(b, 48, 6),
                              GS_BITS(b, 56, 6), GS_BITS(p, 32, 11), GS_BITS(p, 48, 11),
                              GS_BITS(p, 32, 11) + GS_BITS(gs.trxreg, 0, 12) - 1,
                              GS_BITS(p, 48, 11) + GS_BITS(gs.trxreg, 32, 12) - 1);
@@ -1047,8 +1047,8 @@ static int clut_load32(u32 cbp, int eight, int off)
 void gs_clut_load(u64 tex0)
 {
     int psm = GS_BITS(tex0, 20, 6);
-    u32 cbp = GS_BITS(tex0, 37, 14);
-    int cpsm = GS_BITS(tex0, 51, 4), csm = GS_BITS(tex0, 55, 1);
+    u32 cbp = GS_TEX0_CBP(tex0);
+    int cpsm = (int)GS_TEX0_CPSM(tex0), csm = GS_BITS(tex0, 55, 1);
     int csa = GS_BITS(tex0, 56, 5), cld = GS_BITS(tex0, 61, 3);
     int eight, n, i, off, changed = 0;
     int rx0, rx1, ry0, ry1;

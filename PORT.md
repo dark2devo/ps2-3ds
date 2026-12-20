@@ -53,6 +53,9 @@ console, [AZ] in Azahar only. Details: `docs/ygo/perf.md`, `3ds.md`, `gs.md`,
    loading screens, which load per frame.
 4. **Do it once**: 95 % of the vertex data was the same each frame. Keep the
    parsed copy, queue a pointer, check samples.
+   Give caches of the original machine more room than it had: with 8 MB of
+   "GS memory", not 4, textures stay instead of being sent again each frame
+   (battle 46 -> 55 vsync/s [AZ]).
 5. **Replace hot chains in C**: whole vertex programs, the scene walk, parsers.
    Loops, call chains and repeated work gain; straight-line recompiled code
    gains nothing.

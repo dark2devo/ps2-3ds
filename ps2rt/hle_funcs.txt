@@ -66,3 +66,6 @@
 001d9f90  # a matrix copied (hle_vu0.c)
 0023f780  # skinning, several bones a vertex (hle_skin.c)
 0023fc10  # skinning, one bone a vertex (hle_skin.c)
+0025c070  # the GS memory's texture area set up: more of it (hle_draw.c)
+0025c270  # a texture's place into TEX0: its 15th bit (hle_draw.c)
+00240a10  # and its palette's (hle_draw.c)

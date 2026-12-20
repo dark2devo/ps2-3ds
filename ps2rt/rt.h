@@ -167,6 +167,7 @@ typedef struct Rt {
     uint32_t frame_steps;           /* calls of the game's frame step */
     uint32_t flips;                 /* DISPFB changes */
     uint32_t step_fields;           /* Ps2rtConfig.step_fields; may change */
+    uint32_t vram_end;              /* Ps2rtConfig.vram_end */
     uint32_t step_vsync;            /* the vsync of the last frame step */
     uint32_t steps_held;            /* frame steps that waited for it */
     int      frameskip;             /* Ps2rtConfig.frameskip */

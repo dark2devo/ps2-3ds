@@ -2788,3 +2788,44 @@ route. Attack scenes are not on it, so not checked.
 
 Checked on the PC: with it off, 3279 pictures as before; on, 3218 steps
 instead of 4821 in 9800 vsyncs, no errors. Not yet measured on the console.
+
+### More room for textures (2026-12-20)
+
+The game's textures share what the frame buffers leave of the GS's 4 MB: 1.3 MB
+from block 0x2bc0. A battle picture needs ~1.6 MB of them, so the allocator
+(0025f2c0) goes round the area about twice a picture: ~90 of ~116 binds send
+their texture again, 82 % of which the picture before had sent too. Every send
+costs all three threads: the search and the DMA, the hash, the transfer and the
+lookup by contents.
+
+The GS's memory here is ours, so it has 8 MB (`GS_VRAM_SIZE`) and the area goes
+on to block 0x8000 (`rt.vram_end`; hle_draw.c). The 15th bit of a block address
+goes into register bits the PS2 leaves unused (`gs.md`, "Local memory"). On by
+default on the 3DS, `texroom=0` turns it off; off on the PC, `--vram-end 0x8000`
+turns it on. The 4 MB more are .bss out of memory nothing else used.
+
+With every texture staying where it is, a picture the game has in two places was
+compared byte by byte at each change from one to the other (12 175 compares in
+the route, 346 MB). The lookup (gs_hw.c, `pl`) now remembers several places for
+one texture: 7 compares.
+
+| vsync/s (Azahar, battle route, `step=0 pace=0`) | 4 MB | 8 MB | + places |
+|---|---|---|---|
+| Select Area | 48.2 | 56.3 | 56.5 |
+| Area 1 | 49.8 | 62.4 | 64.2 |
+| duel arena | 63.1 | 80.6 | 82.1 |
+| dialogue | 56.8 | 72.3 | 75.7 |
+| zoom | 33.5 | 39.5 | 41.7 |
+| battle | 46.3 | 51.7 | 55.4 |
+
+Transfers in the route: 3 979 -> 11 MB. With `step=auto pace=1 prof=1` the zoom
+goes from 52.2 to 58.7; the others were at full speed already, and the battle
+still holds at 20 pictures a second. (One run each.)
+
+Checked: PC with it off, 3279 pictures as before. With it on the game gets
+through its loads a few vsyncs apart from before, so most pictures after
+vsync 2813 have no exact twin; those compared by eye, and Azahar's screenshots,
+show the same scenes with the right textures. The lookup change alone: two
+9800-field GS dumps replayed (6 and 24 MB budgets), same hash of everything the
+back end gets. Not yet measured on the console; attack scenes are not on the
+route.

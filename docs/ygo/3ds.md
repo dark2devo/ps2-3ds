@@ -31,7 +31,7 @@ the archive exists; without it the app is the old title-screen viewer.
 | compiler | devkitARM GCC 16.1, `-march=armv6k -mtune=mpcore -mfloat-abi=hard`, ARM mode |
 | flags | EE code `-O2` (recomp_010.c: 323 KB of .text at -O2, 320 KB at -O1, 283 KB at -Os -- -O2 costs nothing in size); VU code `-O2` (3.9 MB vs 1.5 MB at -Os; it is per-vertex work and the memory mode has room); `gs/` `-O3` (5 % faster than -O2 on the PC); runtime `-O2` |
 | clean build | 3 min 10 s with 16 jobs (generation, 74 EE files, 145 VU files, runtime) |
-| size | libygo.a .text 23.0 MB; ELF .text 24.3 MB, .data 7.6 KB, .bss 5.5 MB (4 MB of it the GS VRAM); .3dsx 24.3 MB; CIA 11.6 MB (makerom compresses the code) |
+| size | libygo.a .text 23.0 MB; ELF .text 24.3 MB, .data 7.6 KB, .bss 10.8 MB (8 MB of it the GS VRAM); .3dsx 24.3 MB; CIA 11.6 MB (makerom compresses the code) |
 
 The code fits: the CIA's exheader asks for the 178 MB mode
 (`SystemModeExt: 178MB`, `meta/app.rsf`), which loads the whole 29 MB image
@@ -149,6 +149,9 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   behind, a game frame takes three vsyncs instead of two, so the game keeps
   its speed at 20 pictures a second; `step=0` turns it off (`perf.md`,
   "Three fields a frame").
+* **More room for textures** (on by default): the GS's memory is 8 MB and the
+  game's textures stay in it; `texroom=0` gives them the PS2's 4 MB (`perf.md`,
+  "More room for textures").
 * **Frame skip** (off by default): `frameskip=1` in the config file
   draws and shows every second game frame; the game itself runs
   unchanged (`perf.md`, "Frame skip").
@@ -244,7 +247,7 @@ Measured at boot (`ygo_game_report_memory`, Azahar, New 3DS, CIA):
 
 ps2rt then takes 32 MB of EE RAM, 2 MB of IOP RAM, the scratchpad, two VU
 states, 4 MB + n x 512 KB of coroutine stacks, the SPU2 (2 MB) and the
-display buffer; the GS's 4 MB of VRAM is in .bss; the decoded-texture cache
+display buffer; the GS's 8 MB of VRAM is in .bss; the decoded-texture cache
 is capped at 8 MB, the GPU texture cache's page copies (`gs_hw.c`) at
 8 MB. About 45 MB of the heap stays free at the title. The normal heap is
 capped by its 96 MB of address space, so the linear heap (GPU textures:

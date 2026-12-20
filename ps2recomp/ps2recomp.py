@@ -445,6 +445,9 @@ def main(argv=None):
     ap.add_argument("--extra-text", action="append", default=[],
                     metavar="LO:HI", help="code outside .text (hex range, "
                     "repeatable), e.g. static constructors among the data")
+    ap.add_argument("--patch", action="append", default=[],
+                    metavar="ADDR:OLD:NEW", help="translate NEW in place of "
+                    "the instruction OLD at ADDR (hex, repeatable)")
     ap.add_argument("--text-hi", type=lambda s: int(s, 0),
                     help="end of .text (default: found by tracing)")
     a = ap.parse_args(argv)
@@ -452,6 +455,8 @@ def main(argv=None):
     timings = []
     t0 = time.time()
     prog = Program(elf)
+    for r in a.patch:
+        prog.patch(*(int(x, 16) for x in r.split(":")))
     extra = list(read_entries(a.entries)) if a.entries else []
     hle = set(read_entries(a.hle)) if a.hle else set()
     words = set(read_entries(a.hle, "words")) if a.hle else set()

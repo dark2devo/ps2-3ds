@@ -33,7 +33,12 @@ extern "C" {
 /* One GIF quadword, little endian: lo = bits 0..63, hi = bits 64..127. */
 typedef struct gs_u128 { uint64_t lo, hi; } gs_u128;
 
-#define GS_VRAM_SIZE (4u * 1024u * 1024u)
+/* Twice the GS's 4 MB: a game whose texture area is let grow past them
+ * (ps2rt/hle_draw.c, "More room for textures") gives block addresses of 15
+ * bits. The 15th is where no game has one: TEX0 bit 19 (TBW above 31) for
+ * TBP, bit 53 (no CPSM has it) for CBP, BITBLTBUF bits 14 and 46. */
+#define GS_VRAM_SIZE (8u * 1024u * 1024u)
+#define GS_VRAM_PS2  (4u * 1024u * 1024u)    /* a dump's snapshot */
 
 /* The readback picture size (a full NTSC interlaced frame). */
 #define GS_OUT_W 640

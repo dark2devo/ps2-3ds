@@ -320,6 +320,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
                          cfg->gs_stage_thread;
     rt.frameskip = cfg->frameskip;
     rt.step_fields = cfg->step_fields;
+    rt.vram_end = cfg->vram_end;
     rt.cd_delay = cfg->cd_delay;
     if (!rt.ram || !rt.spr || !rt.iop_ram) {
         rt_log("out of memory\n");

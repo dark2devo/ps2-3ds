@@ -69,6 +69,13 @@ Unknown types are skipped by `len`.
 
 ## Local memory
 
+The PS2 has 4 MB; here it is 8 (`GS_VRAM_SIZE`), the upper half for the game's
+textures (`perf.md`, "More room for textures"). Block addresses have 15 bits,
+the last in bits the PS2 leaves unused: TEX0 bit 19 for TBP (TBW's top bit, 32
+and more) and bit 53 for CBP, BITBLTBUF bits 14 and 46. A stream that leaves
+them 0 works as before, but for addresses past 4 MB, which no longer wrap to 0.
+Dumps hold the first 4 MB (`GS_VRAM_PS2`).
+
 4 MB = 512 pages of 8 KB; a page is 32 blocks of 256 bytes; a block is 4
 columns of 64 bytes. The layouts are written from the GS manual's
 description (the same arrangement GSdx/PCSX2 encode; this is an independent

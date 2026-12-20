@@ -91,7 +91,8 @@ FMT = {
     0x13: (128, 64, 16, 16, BT32, COL8, 256, 2),
     0x14: (128, 128, 32, 16, BT16, COL4, 512, 2),
 }
-SIZE = {64: 1 << 20, 128: 1 << 21, 256: 1 << 22, 512: 1 << 23}
+# (GS_VRAM_SIZE, gs.h: 8 MB, twice the GS's)
+SIZE = {64: 1 << 21, 128: 1 << 22, 256: 1 << 23, 512: 1 << 24}
 
 
 def addr(psm, bp, bw, x, y):
@@ -104,9 +105,12 @@ def addr(psm, bp, bw, x, y):
 def main():
     tool = sys.argv[1] if len(sys.argv) > 1 else "gs/build/gs_addr_dump"
     bad = 0
-    # every PSM: an unaligned BP, two buffer widths, a 2x2-page region
+    # every PSM: an unaligned BP, two buffer widths, a 2x2-page region; over
+    # the GS's own 4 MB and round the end
+    layouts = 0
     for psm, f in sorted(FMT.items()):
-        for bp, bw in ((0, f[7]), (0x25, 4), (0x3fe0, 2 * f[7])):
+        for bp, bw in ((0, f[7]), (0x25, 4), (0x3fe0, 2 * f[7]), (0x7fe0, 2 * f[7])):
+            layouts += 1
             w, h = 2 * f[0], 2 * f[1]
             out = subprocess.run([tool, hex(psm), hex(bp), str(bw), str(w), str(h)],
                                  capture_output=True, text=True, check=True).stdout.split()
@@ -121,8 +125,8 @@ def main():
                                   % (psm, bp, bw, x, y, got, want))
                         n += 1
             bad += n
-    print("swizzle_ref: %s (%d PSMs x 3 layouts)" % ("ok" if not bad else "%d mismatches" % bad,
-                                                     len(FMT)))
+    print("swizzle_ref: %s (%d PSMs, %d layouts)" %
+          ("ok" if not bad else "%d mismatches" % bad, len(FMT), layouts))
     return 1 if bad else 0
 
 

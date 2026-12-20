@@ -90,6 +90,10 @@ typedef struct Ps2rtConfig {
      * third less work (docs/ygo/perf.md, "Three fields a frame"). Also
      * rt.step_fields, changed as the game runs */
     uint32_t    step_fields;
+    /* where the game's texture area in the GS's memory ends, in blocks of
+     * 256 bytes (hle_draw.c, "More room for textures"): up to 0x8000;
+     * 0: 0x4000, as on the PS2 */
+    uint32_t    vram_end;
     /* a test of late disc data: without a disc thread, sceCdRead's data
      * arrives this many EE cycles a sector after the call (0: at once) */
     uint32_t    cd_delay;

@@ -46,6 +46,13 @@ class Program(object):
             if f[1] == 0x70000006 and f[5] >= 24:
                 self.gp = struct.unpack_from("<I", data, f[4] + 20)[0]
 
+    def patch(self, addr, old, new):
+        """another instruction at addr, which must hold `old`"""
+        i = (addr - self.base) >> 2
+        if not self.contains(addr) or self.words[i] != old:
+            raise ValueError("patch at %08x: not %08x there" % (addr, old))
+        self.words = self.words[:i] + (new,) + self.words[i + 1:]
+
     def contains(self, addr):
         return self.base <= addr < self.end
 
