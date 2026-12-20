@@ -149,6 +149,15 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   behind, a game frame takes three vsyncs instead of two, so the game keeps
   its speed at 20 pictures a second; `step=0` turns it off (`perf.md`,
   "Three fields a frame").
+* **The bottom screen** (on by default, `bottom3ds.c`): in a battle a map of
+  the board (terrain, the higher the lighter, blocked squares dark; the
+  player's pieces blue, the opponent's red, the Symbols diamonds, the cursor a
+  yellow frame), from the game's memory (`board.md`); the logo otherwise. The
+  highlighted piece's panel is taken out of the top picture (`hle_view.c`,
+  "The info panel") and drawn over the map. The art comes from the card's
+  D_SYS.BIN. `bottom=0`: the text console, the panel on top. Azahar, `prof=0`:
+  no difference without a panel (battle 83.9 and 83.7 vsync/s), 84.4 -> 83.9
+  with one. Screenshots write it too, `..b.ppm`.
 * **The whole top screen** (on by default): the 3D scenes 400 x 240 with 1.25
   times as wide a view, menus and text 4:3 in the middle; `wide=0` is the 4:3
   picture (`perf.md`, "The whole top screen").

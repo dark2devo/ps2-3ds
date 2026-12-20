@@ -98,6 +98,9 @@ typedef struct Ps2rtConfig {
      * view"): 1.25 for a 5:3 screen; 0: as the game has it. The picture
      * then shows 3D squeezed by that much; the platform widens it */
     float       wide;
+    /* the highlighted piece's panel drawn beside the picture (hle_view.c,
+     * "The info panel"), for a platform that shows it elsewhere */
+    int         panel_out;
     /* a test of late disc data: without a disc thread, sceCdRead's data
      * arrives this many EE cycles a sector after the call (0: at once) */
     uint32_t    cd_delay;
@@ -130,6 +133,8 @@ void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len);
  * running EE thread's pc/ra/sp, the 8 most entered functions with a
  * caller each, and with stack != 0 return addresses on the thread's
  * stack. Free when not sampling. */
+/* from now on as with probe "all" */
+void ps2rt_probe_all(void);
 void ps2rt_sample_begin(void);
 void ps2rt_sample_end(const char *what, unsigned ms_since_vsync, int stack);
 

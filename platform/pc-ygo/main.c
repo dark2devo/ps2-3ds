@@ -28,13 +28,18 @@
  * the 3DS; --gs-thread 0 keeps it in the main thread's waits (the 3DS's
  * "gsthread=0").
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <fenv.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include "ps2rt.h"
 #include "rt.h"
 #include "sound_out.h"
@@ -122,6 +127,9 @@ static int fs_shown(uint32_t vsync)
 /* --step-fields: at least N vsyncs a game frame, from a vsync on */
 static uint32_t step_fields, step_fields_from;
 
+static uint32_t ex_vsync;       /* --explore, below */
+static void explore(uint32_t vsync);
+
 /* each vsync: the displayed picture as a PNG when it changed; with
  * --frameskip, looked at only where the 3DS would show a picture */
 static void on_frame(uint32_t vsync, void *user)
@@ -132,6 +140,8 @@ static void on_frame(uint32_t vsync, void *user)
     int w = 0, h = 0;
     if (step_fields && vsync >= step_fields_from)
         rt.step_fields = step_fields;
+    if (ex_vsync)
+        explore(vsync);
     if (rt.frameskip && !fs_shown(vsync))
         return;
     if (!dir)
@@ -148,6 +158,128 @@ static void on_frame(uint32_t vsync, void *user)
     char path[1024];
     snprintf(path, sizeof path, "%s/frame_%05u.png", dir, vsync);
     png_write_rgba(path, rgba, w, h);
+}
+
+/* ---- --explore VSYNC:DIR: the game steered by hand, with states ----
+ * At the vsync the process stops and reads commands from the FIFO
+ * DIR/start: "NAME N [calls] [BUTTONS:VSYNCS ...]" forks a copy that plays the
+ * buttons (hex, as in an input script) for that long each, runs to N
+ * vsyncs, writes DIR/NAME.png and DIR/NAME.ram (the EE's 32 MB), and waits
+ * in turn at the FIFO DIR/NAME; with "calls" every function entry on the
+ * way goes to DIR/NAME.calls, and it ends there. The one forked from stays as it was. "quit"
+ * ends a process. One command at a time to a state (a second in the pipe
+ * is lost). All of them share two processors at the lowest priority; one
+ * that runs EX_RUN_S + a second a vsync, or waits EX_IDLE_S, is killed by
+ * its alarm, so none is left behind. With --threads 1 only (a fork copies one thread). tools/ygo_explore.py sends the commands. */
+#define EX_RUN_S 60
+#define EX_IDLE_S 1800
+static char ex_dir[512], ex_name[64] = "start";
+static struct { uint32_t until; uint16_t buttons; } ex_play[256];
+static int ex_n, ex_calls;
+
+static void ex_pad(uint16_t *buttons, uint8_t sticks[4], void *user)
+{
+    (void)user;
+    (void)sticks;
+    for (int i = 0; i < ex_n; i++)
+        if (rt.vsync_count < ex_play[i].until) {
+            *buttons = ex_play[i].buttons;
+            return;
+        }
+}
+
+/* after a fork: the open files again, at their places, as descriptions of
+ * this process's own (a shared one's place moves under the other's feet) */
+static void ex_reopen(void)
+{
+    for (int fd = 3; fd < 256; fd++) {
+        char p[64];
+        struct stat st;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode))
+            continue;
+        snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+        int fl = fcntl(fd, F_GETFL), n = open(p, fl & O_ACCMODE);
+        if (n < 0)
+            continue;
+        lseek(n, lseek(fd, 0, SEEK_CUR), SEEK_SET);
+        dup2(n, fd);
+        close(n);
+    }
+}
+
+static void ex_save(void)
+{
+    static uint8_t rgba[GS_OUT_W * GS_OUT_H * 4];
+    char path[700], tmp[700];
+    int w = 0, h = 0;
+    ps2rt_gs_sync();
+    snprintf(path, sizeof path, "%s/%s.png", ex_dir, ex_name);
+    if (gs_readback_display(rgba, &w, &h))
+        png_write_rgba(path, rgba, w, h);
+    snprintf(path, sizeof path, "%s/%s.ram", ex_dir, ex_name);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (f) {
+        fwrite(rt.ram, 1, EE_RAM_SIZE, f);
+        fclose(f);
+        rename(tmp, path);              /* there: all of it is */
+    }
+}
+
+static void explore(uint32_t vsync)
+{
+    if (vsync < ex_vsync)
+        return;
+    ex_save();
+    if (ex_calls) {
+        fflush(NULL);
+        _exit(0);
+    }
+    alarm(EX_IDLE_S);
+    char fifo[700], line[4096];
+    snprintf(fifo, sizeof fifo, "%s/%s", ex_dir, ex_name);
+    if (mkfifo(fifo, 0600) && errno != EEXIST)
+        _exit(1);
+    signal(SIGCHLD, SIG_IGN);
+    for (;;) {
+        FILE *f = fopen(fifo, "r");
+        if (!f)
+            _exit(1);
+        const int got = fgets(line, sizeof line, f) != NULL;
+        fclose(f);
+        if (!got)
+            continue;
+        alarm(EX_IDLE_S);
+        char name[64];
+        unsigned n, b, k;
+        int at;
+        if (!strncmp(line, "quit", 4))
+            _exit(0);
+        if (sscanf(line, "%63s %u%n", name, &n, &at) != 2)
+            continue;
+        fflush(NULL);
+        if (fork())
+            continue;
+        alarm(EX_RUN_S + n);            /* (a fork has none) */
+        ex_reopen();
+        snprintf(ex_name, sizeof ex_name, "%s", name);
+        ex_vsync = vsync + n;
+        ex_n = 0;
+        uint32_t v = vsync;
+        ex_calls = !strncmp(line + at, " calls", 6);
+        if (ex_calls) {
+            at += 6;
+            snprintf(fifo, sizeof fifo, "%s/%s.calls", ex_dir, ex_name);
+            if (!freopen(fifo, "w", stdout) || dup2(fileno(stdout), 2) < 0)
+                _exit(1);
+            ps2rt_probe_all();
+        }
+        for (const char *s = line + at; ex_n < 256 && sscanf(s, " %x:%u%n", &b, &k, &at) == 2; s += at) {
+            ex_play[ex_n].buttons = (uint16_t)b;
+            ex_play[ex_n++].until = v += k;
+        }
+        return;
+    }
 }
 
 /* --wav: append each field's frames, keep the RIFF sizes current */
@@ -443,7 +575,7 @@ static void usage(void)
             "              [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR]\n"
             "              [--memcard DIR|none] [--wav FILE] [--profile N]\n"
             "              [--threads 1|2] [--frameskip]\n"
-            "              [--step-fields N[:VSYNC]] [--vram-end BLOCK] [--wide RATIO]\n"
+            "              [--step-fields N[:VSYNC]] [--vram-end BLOCK] [--wide RATIO] [--panel-out] [--explore VSYNC:DIR]\n"
             "              [--vu-native 0|1|check] [--vu-hle 0|1|check]\n"
             "              [--texpack FILE] [--texpack-check] [--tex-capture FILE]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
@@ -482,8 +614,11 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--profile") && v)
             prof_every = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "--frameskip")) cfg.frameskip = 1;
+        else if (!strcmp(a, "--explore") && v && sscanf(v, "%u:%511s", &ex_vsync, ex_dir) == 2)
+            i++, cfg.pad_read = ex_pad;
         else if (!strcmp(a, "--vram-end") && v)
             cfg.vram_end = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (!strcmp(a, "--panel-out")) cfg.panel_out = 1;
         else if (!strcmp(a, "--wide") && v) cfg.wide = (float)atof(argv[++i]);
         else if (!strcmp(a, "--step-fields") && v) {    /* N[:from this vsync] */
             char *e;
@@ -545,7 +680,7 @@ int main(int argc, char **argv)
         mkdir(cfg.dump_dir, 0777);
         cfg.on_frame_user = (void *)cfg.dump_dir;
     }
-    if (cfg.dump_dir || cfg.frameskip || step_fields)
+    if (cfg.dump_dir || cfg.frameskip || step_fields || ex_vsync)
         cfg.on_frame = on_frame;
     if (prof_every) {
         cfg.clock = clock_ns;
@@ -573,6 +708,17 @@ int main(int argc, char **argv)
     if (tex_capture && gs_texpack_capture(tex_capture) < 0) {
         perror(tex_capture);
         return 1;
+    }
+    if (ex_vsync) {
+        cpu_set_t two;
+        CPU_ZERO(&two);
+        CPU_SET(0, &two);
+        CPU_SET(1, &two);
+        if (sched_setaffinity(0, sizeof two, &two) || setpriority(PRIO_PROCESS, 0, 19)) {
+            perror("--explore");
+            return 1;
+        }
+        alarm(900);                     /* to the first stop */
     }
     fesetround(FE_TOWARDZERO);
     int rc = ps2rt_run(&cfg);

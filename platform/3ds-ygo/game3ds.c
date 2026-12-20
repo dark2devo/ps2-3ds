@@ -60,6 +60,7 @@
 #include "ygo_game.h"
 #include "gs_hw.h"
 #include "gs_pica.h"
+#include "bottom3ds.h"
 #include "ygo_pmu.h"
 #include "vu_state.h"
 #include "vu_hle.h"
@@ -1711,8 +1712,10 @@ static void on_frame(uint32_t vsync, void *user)
         s_last_steps = rt.frame_steps;
         s_last_present_vsync = vsync;
         /* "frameskip=1": every second picture, its VU1 work skipped */
-        if (ps2rt_frame_shown())
+        if (ps2rt_frame_shown()) {
+            bottom_frame();
             present();
+        }
     }
     uint64_t now = svcGetSystemTick();
     if (now - s_prev.tick >= TICKS_PER_SEC) {
@@ -1741,8 +1744,10 @@ static void at_exit(void)
     s_running = 0;
     s_wd_apt = 1;                       /* waiting for START is no stall */
     ygo_log_sync();
+    bottom_console();
     fprintf(stderr, "\x1b[16;1H\x1b[31mThe game stopped (fatal error).\n"
             "See sdmc:/ygocmc_log.txt.\nPress START to exit.\x1b[0m");
+    gfxFlushBuffers();
     while (aptMainLoop()) {
         hidScanInput();
         if (hidKeysDown() & KEY_START)
@@ -1833,9 +1838,12 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * (hle_draw.c, "More room for textures");
      * "wide=0": the 4:3 picture, not the whole top screen (gs_pica.c,
      * "The whole top screen");
+     * "bottom=0": the text console on the bottom screen, the info panel on
+     * the top one (bottom3ds.c);
      * "pace=0": no limit at 100 % speed; "ahead=N": the game at most N
      * vsyncs ahead of the GS stage (default 4, 0 no limit);
      * "texlazy=0": prepared transfers are copied into VRAM at once; */
+    int want_bottom = 1;
     int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
     int want_texpack = 1, texlearn_kb = 6144, want_texlazy = 1;
     int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1, hle_test = 0, hle_band = 1, want_coretest = 0;
@@ -1878,6 +1886,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 s_step_auto = !strncmp(line + 5, "auto", 4);
                 cfg.step_fields = s_step_auto ? 0 : (uint32_t)atoi(line + 5);
             }
+            else if (!strncmp(line, "bottom=0", 8))
+                want_bottom = 0;
             else if (!strncmp(line, "wide=0", 6))
                 cfg.wide = 0.0f;
             else if (!strncmp(line, "texroom=0", 9))
@@ -2009,7 +2019,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         printf("config: hleband %d (VU HLE batches drawn within %d times the target)\n", hle_band, hle_band);
     if (hle_test)
         printf("config: hletest %d (VU HLE test: 1 no HLE draws, 2 no texgen, 3 no clipping, 4 batches leaving the target as packets, 5 minimal shader, 6 position-only vertices, 7 two infinite lights as local ones)\n", hle_test);
+    gs_pica_set_bottom(want_bottom);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
+    cfg.panel_out = s_hw && gs_pica_has_bottom() && bottom_init(disc_dir, s_bottom);
+    printf("bottom screen: %s\n", cfg.panel_out ? "map, logo, info panel" : "console");
     if (!s_hw)
         cfg.wide = 0.0f;
     gs_pica_set_wide(cfg.wide > 0.0f);
@@ -2116,6 +2129,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                        (unsigned long long)h->approx[i]);
         gs_pica_exit();
     }
+    bottom_console();
     ygo_game_report_memory("after the run");
     core1_exit();
     printf("ps2rt stopped: exit code %d\n", rc);

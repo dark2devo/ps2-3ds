@@ -52,6 +52,18 @@ void gs_pica_stats_reset_max(void);
 void gs_pica_set_mip(int on);
 void gs_pica_set_pool(int on);      /* kept models drawn from the GPU's copy */
 void gs_pica_set_wide(int on);      /* the whole top screen, before any target */
+/* the bottom screen (bottom3ds.c): before gs_pica_init; what it shows, on
+ * the GS thread: picture k (0, 1; 320x240 RGB565) and shapes over it, x
+ * and y their middle, rx and ry their half sizes, rgba as the GS's (0x80
+ * alpha = opaque) */
+#define GSPICA_SHAPES 72
+enum { GSPICA_DISC, GSPICA_DIAMOND, GSPICA_FRAME, GSPICA_RECT };
+typedef struct GSPicaShape { int kind; float x, y, rx, ry; uint32_t rgba; } GSPicaShape;
+typedef struct GSPicaBottom { int image, n; GSPicaShape s[GSPICA_SHAPES]; } GSPicaBottom;
+void gs_pica_set_bottom(int on);
+int  gs_pica_has_bottom(void);      /* after gs_pica_init: there was room */
+void gs_pica_bottom_image(int k, const uint16_t *px);
+void gs_pica_bottom_set(const GSPicaBottom *b);
 void gs_pica_set_kick(int draws);   /* a piece of the frame to the GPU every N draws */
 /* hardware tests of the VU HLE path: 1 its draws left out, 2 texgen off,
  * 3 no clipping to the target, 4 batches leaving the target as packets */

@@ -197,6 +197,12 @@ void rt_func_entry(EECtx *ctx, uint32_t addr)
            rt.in_irq ? " (irq)" : "", rt.vsync_count);
 }
 
+void ps2rt_probe_all(void)
+{
+    probe_from = 0;
+    rt_probe = probe_on = probe_all = 1;
+}
+
 static void parse_probes(const char *s)
 {
     if (!s)
@@ -322,6 +328,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.step_fields = cfg->step_fields;
     rt.vram_end = cfg->vram_end;
     rt.wide = cfg->wide;
+    rt.panel_out = cfg->panel_out;
     rt.cd_delay = cfg->cd_delay;
     if (!rt.ram || !rt.spr || !rt.iop_ram) {
         rt_log("out of memory\n");

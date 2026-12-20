@@ -83,6 +83,8 @@ typedef struct PDepth { void *buf; } PDepth;
 typedef struct PTarget {
     int bars, shown;            /* a 4:3 backdrop in it (wide_2d); presented */
     int over, sky;              /* 3D batches drawn over that; it was widened */
+    struct BotList *bot;        /* the panel's draws ("The bottom screen") */
+    int bot_shown;
     u32 fbp;                           /* the GS key (diagnostics) */
     C3D_Tex tex;
     C3D_RenderTarget *rt;
@@ -765,12 +767,47 @@ static unsigned s_pvc_next;
 static u32 s_pv_serial;
 static float s_kx, s_ky, s_bx, s_by, s_iu, s_iv;
 
+/* ---- The bottom screen ----
+ * The highlighted piece's panel arrives as 2D draws beside the picture
+ * (hle_view.c: from BOT_X on, the main box, and BOT_ADV further the
+ * Advantage boxes, each from its own corner). They are kept with the target
+ * they were meant for, and drawn on the bottom screen when that is
+ * presented, over what gs_pica_bottom_set gave. Drawn only when something
+ * changed or a panel is up. */
+#define BOT_X   1024.0f
+#define BOT_ADV 400.0f
+#define BOT_E   96
+#define BOT_V   1536
+typedef struct BotList {
+    int ne, nv;
+    struct { GSHwState s; int first, n; } e[BOT_E];
+    PV v[BOT_V];
+} BotList;
+static int s_bot;                       /* gs_pica_set_bottom, and room for it */
+static C3D_RenderTarget *s_bot_rt;
+static PTarget s_bot_t;                 /* it, as a draw's target */
+static C3D_Tex s_bot_tex[2];
+static GSPicaBottom s_bot_now;
+static int s_bot_dirty, s_bot_up;       /* to draw again; a panel is shown */
+static BotList *s_bot_l[4];
+
+/* the first draw of a new picture in t */
+static inline void bot_fresh(PTarget *t)
+{
+    if (t->bot_shown) {
+        t->bot_shown = 0;
+        if (t->bot)
+            t->bot->ne = t->bot->nv = 0;
+    }
+}
+
 /* a frame, room, the state applied and its vertex mapping */
 static void prep(const GSHwState *s, int nv, int ni)
 {
     gs_cat_where = "prep";
     frame_begin();
     hle_off();
+    bot_fresh(s->target);
     need(nv, ni);
     if (!s_cur_ok || s->serial != s_cur.serial) {
         if (!s_cur_ok || memcmp(s, &s_cur, offsetof(GSHwState, serial))) {
@@ -923,8 +960,75 @@ static void wide_2d(PV *v, int n)
         v[i].x = v[i].x * WIDE_2D + c;
 }
 
+/* the draw just written (n vertices at v; ix: ni indices from base, or
+ * NULL) is the panel's: kept, not drawn; 0: it is not */
+static int bot_take(const PV *v, int n, const u16 *ix, int ni, int base)
+{
+    const float lim = s_bx + 1000.0f * s_kx;
+    for (int i = 0; i < n; i++)
+        if (v[i].w != 1.0f || !(v[i].x >= lim))
+            return 0;
+    PTarget *t = s_cur.target;
+    if (!n)
+        return 0;
+    if (!t->bot) {
+        int k = 0;
+        while (k < 4 && s_bot_l[k])
+            k++;
+        if (k == 4 || !(t->bot = calloc(1, sizeof *t->bot)))
+            return 1;
+        s_bot_l[k] = t->bot;
+    }
+    BotList *l = t->bot;
+    const int m = ix ? ni : n;
+    if (l->nv + m > BOT_V)
+        return 1;
+    GSHwState s = s_cur;
+    s.target = &s_bot_t;
+    s.depth = NULL;
+    s.sc_x0 = s.sc_y0 = 0;
+    s.sc_x1 = s.sc_y1 = 2047;
+    s.serial = 0;
+    if (!l->ne || memcmp(&l->e[l->ne - 1].s, &s, sizeof s)) {
+        if (l->ne == BOT_E)
+            return 1;
+        l->e[l->ne].s = s;
+        l->e[l->ne].first = l->nv;
+        l->e[l->ne++].n = 0;
+    }
+    l->e[l->ne - 1].n += m;
+    /* 312 x 192 of the box, and the two 184 x 40 ones (48 lines apart, and
+     * often in one draw) side by side under it; 448 lines are 480 square
+     * pixels high */
+    int low = 0;
+    for (int i = 0; i < m; i++) {
+        PV *o = &l->v[l->nv++];
+        if (i % 3 == 0) {               /* which of the two the triangle is of */
+            low = 1;
+            for (int k = i; k < i + 3 && k < m; k++)
+                low &= (v[ix ? ix[k] - base : k].y - s_by) / s_ky > 44.0f;
+        }
+        *o = v[ix ? ix[i] - base : i];
+        float x = (o->x - s_bx) / s_kx - BOT_X, y = (o->y - s_by) / s_ky;
+        if (x > BOT_ADV - 8.0f) {
+            x = (low ? 164.0f : 4.0f) + (x - BOT_ADV) * 0.83f;
+            y = 194.0f + (low ? y - 48.0f : y) * 0.89f;
+        } else {
+            x = 18.0f + x * 0.91f;
+            y = 3.0f + y * 0.975f;
+        }
+        o->x = 1.0f - y / 120.0f;       /* the screen is turned */
+        o->y = 1.0f - x / 160.0f;
+        o->z = -0.5f;
+        o->w = 1.0f;
+    }
+    return 1;
+}
+
 static void be_batch_done(int nv, int ni)
 {
+    if (s_bot && bot_take(s_vbase + s_used, nv, s_idx + s_iused, ni, s_used))
+        return;
     if (s_wide)
         wide_2d(s_vbase + s_used, nv);
     s_used += nv;
@@ -963,6 +1067,8 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
             s_pvc_next++;
         }
     }
+    if (s_bot && bot_take(s_vbase + s_used, n, NULL, 0, 0))
+        return;
     if (s_wide)
         wide_2d(s_vbase + s_used, n);
     s_used += n;
@@ -1473,6 +1579,16 @@ static int be_hle(const VuHleBatch *b)
     const GSHwState *s = h.s;
     if (!hle_params(b, s, &h))
         goto no;
+    if (s_bot && s_hup.flat && nv) {
+        /* the bottom screen's panel: as packets (bot_take) */
+        const PTarget *t = s->target;
+        const float kx = 2.0f * t->sx / s_rt_w, bx = (0.5f * t->sx) * (2.0f / s_rt_w) - 1.0f;
+        const uint32_t *p = b->vx[0].p;
+        if (s_hu[0][0] * fbits(p[0]) + s_hu[0][1] * fbits(p[1]) + s_hu[0][2] * fbits(p[2]) +
+                s_hu[0][3] >= bx + (s_wide ? 864.0f : 1000.0f) * kx)
+            goto no;
+    }
+    bot_fresh(s->target);
     if (s_wide && !s_hup.flat)
         ((PTarget *)s->target)->over++;
     /* triangles leaving the target: clipped (hle_clip_tri), room for
@@ -1719,6 +1835,10 @@ static void *be_tex_create_pal(const uint8_t *ix, const uint32_t *pal, int n, in
 static void be_tex_free(void *p)
 {
     PTex *x = p;
+    for (int k = 0; k < 4 && s_bot_l[k]; k++)
+        for (int i = 0; i < s_bot_l[k]->ne; i++)
+            if (s_bot_l[k]->e[i].s.tex == p)
+                s_bot_l[k]->e[i].n = 0;
     if (s_nfree == MAX_TEX_FREE) {
         /* rare: wait for the GPU so the list can be emptied */
         frame_end();
@@ -1889,6 +2009,170 @@ static void *be_target_tex(void *p, int w, int h)
     return &c->x;
 }
 
+/* ---- the bottom screen drawn ---- */
+
+static void bot_tri(const GSHwState *s, const PV *v, int n)
+{
+    s_cur_ok = 0;
+    prep(s, n, n);
+    memcpy(s_vbase + s_used, v, (size_t)n * sizeof *v);
+    for (int i = 0; i < n; i++)
+        s_idx[s_iused + i] = (u16)(s_used + i);
+    s_used += n;
+    s_iused += n;
+    flush();
+}
+
+static PV bot_pv(float x, float y, uint32_t rgba)
+{
+    PV o;
+    memset(&o, 0, sizeof o);
+    o.x = 1.0f - y / 120.0f;
+    o.y = 1.0f - x / 160.0f;
+    o.z = -0.5f;
+    o.w = 1.0f;
+    o.r = (u8)rgba; o.g = (u8)(rgba >> 8); o.b = (u8)(rgba >> 16); o.a = (u8)(rgba >> 24);
+    o.f = 255;
+    return o;
+}
+
+static int bot_quad(PV *o, float x0, float y0, float x1, float y1, uint32_t c)
+{
+    o[0] = o[3] = bot_pv(x0, y0, c);
+    o[1] = bot_pv(x1, y0, c);
+    o[2] = o[4] = bot_pv(x1, y1, c);
+    o[5] = bot_pv(x0, y1, c);
+    return 6;
+}
+
+static int bot_shape(PV *o, const GSPicaShape *s)
+{
+    static const float cs[9][2] = { { 1, 0 }, { .7071f, .7071f }, { 0, 1 }, { -.7071f, .7071f },
+        { -1, 0 }, { -.7071f, -.7071f }, { 0, -1 }, { .7071f, -.7071f }, { 1, 0 } };
+    const float x0 = s->x - s->rx, x1 = s->x + s->rx, y0 = s->y - s->ry, y1 = s->y + s->ry;
+    int n = 0;
+    switch (s->kind) {
+    case GSPICA_DISC:
+    case GSPICA_DIAMOND:
+        for (int i = 0, d = s->kind == GSPICA_DISC ? 1 : 2; i < 8; i += d) {
+            o[n++] = bot_pv(s->x, s->y, s->rgba);
+            o[n++] = bot_pv(s->x + cs[i][0] * s->rx, s->y + cs[i][1] * s->ry, s->rgba);
+            o[n++] = bot_pv(s->x + cs[i + d][0] * s->rx, s->y + cs[i + d][1] * s->ry, s->rgba);
+        }
+        return n;
+    case GSPICA_FRAME:
+        n += bot_quad(o + n, x0, y0, x1, y0 + 2.0f, s->rgba);
+        n += bot_quad(o + n, x0, y1 - 2.0f, x1, y1, s->rgba);
+        n += bot_quad(o + n, x0, y0, x0 + 2.0f, y1, s->rgba);
+        return n + bot_quad(o + n, x1 - 2.0f, y0, x1, y1, s->rgba);
+    }
+    return bot_quad(o, x0, y0, x1, y1, s->rgba);
+}
+
+static void bot_draw(PTarget *from)
+{
+    static PV v[(GSPICA_SHAPES + 1) * 24];
+    const BotList *l = from ? from->bot : NULL;
+    const int up = l && l->ne;
+    if (from)
+        from->bot_shown = 1;
+    if (!up && !s_bot_up && !s_bot_dirty)
+        return;
+    s_bot_up = up;
+    s_bot_dirty = 0;
+    const u32 serial = s_pv_serial;
+    /* the picture */
+    frame_begin();
+    need(6, 6);
+    flush();
+    bind_target(&s_bot_t, NULL);
+    s_cur_ok = s_app_ok = 0;
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    replace_combiner(1);
+    C3D_TexBind(0, &s_bot_tex[s_bot_now.image & 1]);
+    PV *o = s_vbase + s_used;
+    bot_quad(o, 0.0f, 0.0f, 320.0f, 240.0f, 0xffffffffu);
+    o[1].s = o[2].s = o[4].s = 320.0f / 512.0f;
+    o[2].t = o[4].t = o[5].t = 240.0f / 256.0f;
+    draw_arrays(6);
+    /* the shapes, in order, one draw; under a panel the map is dimmed */
+    GSHwState s;
+    memset(&s, 0, sizeof s);
+    s.target = &s_bot_t;
+    s.color_mask = 15;
+    s.ztest = s.atest = GSHW_ALWAYS;
+    s.blend = 1;
+    s.bop = GSHW_BOP_ADD;
+    s.bsrc = GSHW_BF_SRC_ALPHA;
+    s.bdst = GSHW_BF_INV_SRC_ALPHA;
+    s.sc_x1 = s.sc_y1 = 2047;
+    int n = 0;
+    for (int i = 0; i < s_bot_now.n; i++)
+        n += bot_shape(v + n, &s_bot_now.s[i]);
+    if (up)
+        n += bot_quad(v + n, 0.0f, 0.0f, 320.0f, 240.0f, 0x60000000u);
+    if (n)
+        bot_tri(&s, v, n);
+    for (int i = 0; up && i < l->ne; i++)
+        if (l->e[i].n)
+            bot_tri(&l->e[i].s, l->v + l->e[i].first, l->e[i].n);
+    s_cur_ok = s_app_ok = 0;
+    s_pv_serial = serial - 1u;          /* prep's mapping is this target's */
+}
+
+void gs_pica_set_bottom(int on) { s_bot = on; }
+int  gs_pica_has_bottom(void) { return s_bot; }
+
+void gs_pica_bottom_image(int k, const uint16_t *px)
+{
+    if (!s_bot)
+        return;
+    /* the GPU may still be reading the old one */
+    frame_begin();
+    frame_end();
+    frame_begin();
+    u16 *d = s_bot_tex[k & 1].data;
+    for (int y = 0; y < 240; y++)
+        for (int x = 0; x < 320; x++)
+            d[tile_off(x, y, 512, 256)] = px[y * 320 + x];
+    C3D_TexFlush(&s_bot_tex[k & 1]);
+    s_bot_dirty = 1;
+}
+
+void gs_pica_bottom_set(const GSPicaBottom *b)
+{
+    s_bot_now = *b;
+    s_bot_dirty = 1;
+}
+
+static void bot_init(void)
+{
+    if (!s_bot)
+        return;
+    s_bot = 0;
+    s_bot_rt = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8, -1);
+    if (!s_bot_rt || !C3D_TexInit(&s_bot_tex[0], 512, 256, GPU_RGB565) ||
+        !C3D_TexInit(&s_bot_tex[1], 512, 256, GPU_RGB565)) {
+        printf("gspica: no memory for the bottom screen\n");
+        return;
+    }
+    for (int k = 0; k < 2; k++) {
+        memset(s_bot_tex[k].data, 0, s_bot_tex[k].size);
+        C3D_TexFlush(&s_bot_tex[k]);
+        C3D_TexSetFilter(&s_bot_tex[k], GPU_NEAREST, GPU_NEAREST);
+    }
+    /* the console's format and its one buffer stay */
+    C3D_RenderTargetSetOutput(s_bot_rt, GFX_BOTTOM, GFX_LEFT,
+        (DISPLAY_TRANSFER_FLAGS & ~GX_TRANSFER_OUT_FORMAT(7)) |
+        GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565));
+    s_bot_t.rt = s_bot_rt;
+    s_bot_t.sx = s_bot_t.sy = 1.0f;
+    s_bot = s_bot_dirty = 1;
+}
+
 /* the picture area on the top screen: 4:3, pillarboxed, or all of it */
 #define PIC_X (s_wide ? 0.0f : 40.0f)
 #define PIC_W (s_wide ? 400.0f : 320.0f)
@@ -1897,6 +2181,8 @@ static void *be_target_tex(void *p, int w, int h)
 static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
 {
     frame_begin();
+    if (s_bot)
+        bot_draw(n ? c[0].target : NULL);
     need(6 * 2, 6 * 2);
     flush();
     /* The targets' draws go to the GPU as a command list of their own,
@@ -2009,6 +2295,25 @@ static void write_shot(void)
     }
     fclose(f);
     printf("shot: %s\n", s_shot_path);
+    size_t l = strlen(s_shot_path);
+    if (!s_bot || l < 4 || l + 2 > sizeof s_shot_path)
+        return;
+    memcpy(s_shot_path + l - 4, "b.ppm", 6);
+    f = fopen(s_shot_path, "wb");
+    if (!f)
+        return;
+    fb = s_bot_rt->frameBuf.colorBuf;
+    fprintf(f, "P6\n320 240\n255\n");
+    for (int sy = 0; sy < 240; sy++) {
+        for (int sx = 0; sx < 320; sx++) {
+            u32 v = fb[tile_off(239 - sy, 319 - sx, 240, 320)];
+            row[sx * 3] = (u8)(v >> 24);
+            row[sx * 3 + 1] = (u8)(v >> 16);
+            row[sx * 3 + 2] = (u8)(v >> 8);
+        }
+        fwrite(row, 1, 320 * 3, f);
+    }
+    fclose(f);
 }
 
 void gs_pica_shot(const char *path)
@@ -2106,6 +2411,7 @@ int gs_pica_init(int res_full, int texmax)
         return 0;
     }
     C3D_RenderTargetSetOutput(s_top, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+    bot_init();
     s_dvlb = DVLB_ParseFile((u32 *)gs_pica_shbin, gs_pica_shbin_size);
     shaderProgramInit(&s_prog);
     shaderProgramSetVsh(&s_prog, &s_dvlb->DVLE[0]);

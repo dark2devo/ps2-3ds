@@ -184,3 +184,9 @@ directory and writes the six files.
   and is happy); a card full of other games' saves, card removal and
   sceMcGetEntSpace's exact value are untested (see "Memory card").
 * CDVD: N-command fno 0xe (status poll in sceCdRead's wrapper) answers 0.
+
+**Steering the game by hand.** `ygo_pc --explore VSYNC:DIR` stops at the vsync
+and forks a copy for each command of `tools/ygo_explore.py`, which plays some
+buttons and leaves a picture and the EE's memory; comparing those finds what
+the game keeps where (`board.md` was made so). The copies share two processors
+at the lowest priority and end by themselves.

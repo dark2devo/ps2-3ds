@@ -69,4 +69,5 @@
 0025c070  # the GS memory's texture area set up: more of it (hle_draw.c)
 0025c270  # a texture's place into TEX0: its 15th bit (hle_draw.c)
 00240a10  # and its palette's (hle_draw.c)
+0031c6e0  # a 2D sprite's corners: the info panel taken out (hle_view.c)
 002b3060  # a camera view's projection: wider (hle_view.c)

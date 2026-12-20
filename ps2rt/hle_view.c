@@ -259,3 +259,41 @@ void hle_002b3060(EECtx *ctx)
     memcpy(rt.ram + v + V_FOV, &fov, 4);
     memcpy(rt.ram + v + V_ASPECT, &asp, 4);
 }
+
+/* ---- The info panel ----
+ *
+ * 0031c6e0 makes a 2D sprite's four corners (+76, x y z w each) when the
+ * sprite or its window changed. The windows of the highlighted piece's
+ * panel are known by their kinds (docs/ygo/board.md); with rt.panel_out their
+ * sprites go beside the picture, the main box to x 1024 and the Advantage
+ * boxes to 1424, each from its window's corner, so the sliding in is gone.
+ * The 3DS draws what it finds there on the bottom screen (gs_pica.c). */
+#define S_WINDOW  52u
+#define S_CORNERS 76u
+#define OUT_X     1024.0f
+
+void hle_0031c6e0(EECtx *ctx)
+{
+    uint32_t o = ctx->r[4].w[0];
+    orig_0031c6e0(ctx);
+    if (!rt.panel_out || !ram_ok(o, 256u))
+        return;
+    uint32_t n = rd(o + S_WINDOW);
+    if (!ram_ok(n, 4u))
+        return;
+    /* the top byte counts the windows as they open */
+    uint32_t id = rd(n - 4u) & 0xffffffu;
+    const int adv = id == 1u;
+    if ((!adv && id != 3u && id != 4u) || !rd(0x005033a0u))
+        return;                         /* (no board: not in a battle) */
+    float c[4][4], w[2];
+    memcpy(c, rt.ram + o + S_CORNERS, sizeof c);
+    memcpy(w, rt.ram + n - 64u, sizeof w);
+    if (!(c[0][0] < OUT_X - 24.0f))
+        return;                         /* not made anew: there already */
+    for (int i = 0; i < 4; i++) {
+        c[i][0] += OUT_X + (adv ? 400.0f : 0.0f) - w[0];
+        c[i][1] -= w[1];
+    }
+    memcpy(rt.ram + o + S_CORNERS, c, sizeof c);
+}
