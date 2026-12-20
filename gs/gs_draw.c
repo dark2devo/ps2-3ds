@@ -277,14 +277,38 @@ const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h)
             if (psm == GS_PSMT8) {
                 u32 base = bp * 256u + ((u32)v >> 6) * (bw >> 1) * 8192u;
                 const u16 *tab = gs_tab8[v & 63];
-                for (u = 0; u < w; u++)
-                    o[u] = gs_mem.b[(base + ((u32)u >> 7) * 8192u + tab[u & 127]) & 0x3fffffu];
+                for (u = 0; u < w; u += 128) {
+                    /* a page's row: the same addresses behind one pointer */
+                    u32 a = (base + ((u32)u >> 7) * 8192u) & 0x3fffffu;
+                    int k, n = w - u < 128 ? w - u : 128;
+                    if (a + 8192u <= 0x400000u) {
+                        const u8 *p = gs_mem.b + a;
+                        for (k = 0; k + 4 <= n; k += 4) {
+                            u32 q = p[tab[k]], r = p[tab[k + 1]], s = p[tab[k + 2]], t = p[tab[k + 3]];
+                            q |= r << 8 | s << 16 | t << 24;
+                            memcpy(o + u + k, &q, 4);
+                        }
+                        for (; k < n; k++)
+                            o[u + k] = p[tab[k]];
+                    } else
+                        for (k = 0; k < n; k++)
+                            o[u + k] = gs_mem.b[(a + tab[k]) & 0x3fffffu];
+                }
             } else {
                 u32 base = bp * 512u + ((u32)v >> 7) * (bw >> 1) * 16384u;
                 const u16 *tab = gs_tab4[v & 127];
-                for (u = 0; u < w; u++) {
-                    u32 a = (base + ((u32)u >> 7) * 16384u + tab[u & 127]) & 0x7fffffu;
-                    o[u] = (u8)(gs_mem.b[a >> 1] >> ((a & 1) * 4) & 15);
+                for (u = 0; u < w; u += 128) {
+                    u32 a = (base + ((u32)u >> 7) * 16384u) & 0x7fffffu;
+                    int k, n = w - u < 128 ? w - u : 128;
+                    if (a + 16384u <= 0x800000u) {      /* (a is even) */
+                        const u8 *p = gs_mem.b + (a >> 1);
+                        for (k = 0; k < n; k++)
+                            o[u + k] = (u8)(p[tab[k] >> 1] >> ((tab[k] & 1) * 4) & 15);
+                    } else
+                        for (k = 0; k < n; k++) {
+                            u32 b = (a + tab[k]) & 0x7fffffu;
+                            o[u + k] = (u8)(gs_mem.b[b >> 1] >> ((b & 1) * 4) & 15);
+                        }
                 }
             }
         }

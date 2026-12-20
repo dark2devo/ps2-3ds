@@ -26,6 +26,11 @@ void gs_pica_tex_size(int w, int h, int cap, int *pw, int *ph);
  * Returns 0 when out of memory (dst untouched). */
 int gs_pica_tex_fill(const uint32_t *rgba, int w, int h, int cap, uint32_t *dst);
 
+/* gs_pica_tex_fill of the picture pal[ix[]] (a T8 or T4 texture's indices
+ * and its n = 256 or 16 colours): the same words, without the picture. */
+int gs_pica_tex_fill_pal(const uint8_t *ix, const uint32_t *pal, int n, int w, int h, int cap,
+                         uint32_t *dst);
+
 /* The next mipmap level of a tiled w x h RGBA8 picture (both multiples of
  * 16): each texel the mean of its four, rounded, per byte. */
 void gs_pica_mip_fill(const uint32_t *src, int w, int h, uint32_t *dst);

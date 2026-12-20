@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "gs_hw_pica.h"
 #include "gs.h"
@@ -196,6 +197,334 @@ static int tex_fill_(const uint32_t *rgba, int w, int h, int cap, uint32_t *d)
     return 1;
 }
 
+/* ---- from palette indices ---- */
+
+/* edge_rgb of the texel at (x, y), whose colour is clear */
+static u32 edge_ix(const uint8_t *ix, const uint32_t *pal, int w, int h, int x, int y)
+{
+    const uint8_t *c = ix + (size_t)y * w + x;
+    u32 rb = 0, g = 0, n = 0;
+    int i, j;
+    if (x > 0 && y > 0 && x + 1 < w && y + 1 < h) {
+        u32 q[8];
+        q[0] = pal[c[-w - 1]]; q[1] = pal[c[-w]]; q[2] = pal[c[-w + 1]]; q[3] = pal[c[-1]];
+        q[4] = pal[c[1]]; q[5] = pal[c[w - 1]]; q[6] = pal[c[w]]; q[7] = pal[c[w + 1]];
+        if (!((q[0] | q[1] | q[2] | q[3] | q[4] | q[5] | q[6] | q[7]) >> 24))
+            return pal[*c];
+        for (i = 0; i < 8; i++)
+            if (q[i] >> 24) {
+                rb += q[i] & 0x00ff00ffu;
+                g += q[i] >> 8 & 255;
+                n++;
+            }
+        return qdiv(rb & 0xffffu, n) | qdiv(g, n) << 8 | qdiv(rb >> 16, n) << 16;
+    }
+    for (j = y > 0 ? -1 : 0; j <= (y + 1 < h ? 1 : 0); j++)
+        for (i = x > 0 ? -1 : 0; i <= (x + 1 < w ? 1 : 0); i++) {
+            int k = c[j * w + i];
+            if (!(pal[k] >> 24))
+                continue;
+            rb += pal[k] & 0x00ff00ffu;
+            g += pal[k] >> 8 & 255;
+            n++;
+        }
+    if (!n)
+        return pal[*c];
+    return qdiv(rb & 0xffffu, n) | qdiv(g, n) << 8 | qdiv(rb >> 16, n) << 16;
+}
+
+/* whether the tile whose bottom left texel is (x, y) is clear, and the
+ * texels around it: each is then its own colour */
+static int tile_clear(const uint8_t *ix, const uint8_t *clr, int w, int h, int x, int y)
+{
+    int x0 = x ? x - 1 : 0, x1 = x + 8 < w ? x + 9 : w, i;
+    int y0 = y > 7 ? y - 8 : 0, y1 = y + 1 < h ? y + 1 : y;
+    for (; y0 <= y1; y0++) {
+        const uint8_t *r = ix + (size_t)y0 * w;
+        for (i = x0; i < x1; i++)
+            if (!clr[r[i]])
+                return 0;
+    }
+    return 1;
+}
+
+/* a colour split in two words of 16-bit fields, to add up four of them */
+typedef struct Split { u32 lo, hi; } Split;
+
+/* the mean of n colours as tex_fill_'s halving has it */
+static inline u32 mean(const u32 *c, int n, int sh)
+{
+    u32 wr = 0, wg = 0, wb = 0, al = 0;
+    int i;
+    for (i = 1; i < n && !((c[i] ^ c[0]) >> 24); i++)
+        ;
+    if (i == n) {
+        u32 m = 0x00ff00ffu, lo = 0, hi = 0;
+        for (i = 0; i < n; i++) {
+            lo += c[i] & m;
+            hi += c[i] >> 8 & m;
+        }
+        return (lo >> sh & m) | (hi >> sh & m) << 8;
+    }
+    for (i = 0; i < n; i++) {
+        u32 p = c[i] >> 24;
+        al += p;
+        wr += (c[i] & 255) * p;
+        wg += (c[i] >> 8 & 255) * p;
+        wb += (c[i] >> 16 & 255) * p;
+    }
+    return qdiv(wr, al) | qdiv(wg, al) << 8 | qdiv(wb, al) << 16 | (al >> sh) << 24;
+}
+
+/* the mean of the bx x by texels at a, as the PICA has it; onea: every
+ * colour of the palette has the same alpha */
+static inline u32 halved(const uint8_t *a, const u32 *pp, const Split *sp, const uint32_t *pal,
+                         int onea, int w, int bx, int by)
+{
+    const uint8_t *b = by > 1 ? a + w : a;
+    int p = a[0], q = a[bx - 1], r = b[0], s = b[bx - 1], k = 0;
+    u32 c[4];
+    if (p == q && p == r && p == s)
+        return pp[p];
+    if (onea) {
+        /* two colours counted twice are their mean too */
+        const u32 m = 0x00ff00ffu;
+        return ((sp[p].lo + sp[q].lo + sp[r].lo + sp[s].lo) >> 2 & m) |
+               ((sp[p].hi + sp[q].hi + sp[r].hi + sp[s].hi) >> 2 & m) << 8;
+    }
+    c[k++] = pal[p];
+    if (bx > 1) c[k++] = pal[q];
+    if (by > 1) {
+        c[k++] = pal[r];
+        if (bx > 1) c[k++] = pal[s];
+    }
+    return to_pica(mean(c, k, k >> 1));
+}
+
+/* a tile's words go in 2x2 squares: their x and row (up from the bottom) */
+static const uint8_t sqx[16] = { 0, 2, 0, 2, 4, 6, 4, 6, 0, 2, 0, 2, 4, 6, 4, 6 };
+static const uint8_t sqy[16] = { 0, 0, 2, 2, 0, 0, 2, 2, 4, 4, 6, 6, 4, 4, 6, 6 };
+
+/* edge_rgb with the texels as the PICA has them (alpha lowest); v is the
+ * one at (x, y), clear */
+static u32 edge_pp(const u32 *p, int w, int h, int x, int y, u32 v)
+{
+    const u32 *c = p + (size_t)y * w + x;
+    u32 rb = 0, g = 0, n = 0, q[8];
+    int i, j;
+    if (x > 0 && y > 0 && x + 1 < w && y + 1 < h) {
+        q[0] = c[-w - 1]; q[1] = c[-w]; q[2] = c[-w + 1]; q[3] = c[-1];
+        q[4] = c[1]; q[5] = c[w - 1]; q[6] = c[w]; q[7] = c[w + 1];
+    } else {
+        memset(q, 0, sizeof q);
+        for (j = -1; j <= 1; j++)
+            for (i = -1; i <= 1; i++)
+                if ((i || j) && x + i >= 0 && x + i < w && y + j >= 0 && y + j < h)
+                    q[n++] = c[j * w + i];
+        n = 0;
+    }
+    if (!((q[0] | q[1] | q[2] | q[3] | q[4] | q[5] | q[6] | q[7]) & 255u))
+        return v;
+    for (i = 0; i < 8; i++)
+        if (q[i] & 255u) {
+            rb += q[i] >> 8 & 0x00ff00ffu;
+            g += q[i] >> 16 & 255u;
+            n++;
+        }
+    return qdiv(rb >> 16, n) << 24 | qdiv(g, n) << 16 | qdiv(rb & 0xffffu, n) << 8;
+}
+
+/* a picture to be halved whose colours are either clear or of one alpha A
+ * (at least 4): the text and the cards' pictures, most of the texels the
+ * game has made. pic: dw x dh words of room */
+#define HC_MAX 512
+static void fill_half_clear(const uint8_t *ix, const uint32_t *pal, const u32 *pp, int n,
+                            int w, int bx, int by, int dw, int dh, u32 A, u32 *pic, uint32_t *d)
+{
+    static Split sp[256];               /* 0 for the clear ones; hi: 1 << 28 besides */
+    static uint8_t op[(HC_MAX / 8 + 2) * (HC_MAX / 8 + 2)], cl[sizeof op];   /* by tiles, a border */
+    const u32 m = 0x00ff00ffu;
+    const int tw = (dw >> 3) + 2;
+    int x, y, i;
+    for (i = 0; i < n; i++) {
+        int c = !(pal[i] >> 24);
+        sp[i].lo = c ? 0 : pp[i] & m;
+        sp[i].hi = c ? 0 : (pp[i] >> 8 & m) | 1u << 28;
+    }
+    memset(op, 0, (size_t)tw * ((dh >> 3) + 2));
+    memset(cl, 0, (size_t)tw * ((dh >> 3) + 2));
+    for (y = 0; y < dh; y++) {
+        const uint8_t *a = ix + (size_t)(y * by) * w, *b = by > 1 ? a + w : a;
+        u32 *o = pic + (size_t)y * dw;
+        int t = ((y >> 3) + 1) * tw + 1;
+        for (x = 0; x < dw; x += 8, t++) {
+            u32 any = 0, none = 0;
+            for (i = 0; i < 8; ) {
+                int p, q, r, s;
+                u32 lo, hi, k, v;
+                if (bx == 2 && !(i & 1)) {
+                    /* two texels of one index */
+                    u32 e, f;
+                    memcpy(&e, a, 4);
+                    memcpy(&f, b, 4);
+                    if (e == f && e == (e >> 8 | e << 24)) {
+                        v = pp[e & 255u];
+                        o[0] = o[1] = v;
+                        any |= v;
+                        none |= (v & 255u) - 1;
+                        o += 2; a += 4; b += 4; i += 2;
+                        continue;
+                    }
+                }
+                p = a[0]; q = a[bx - 1]; r = b[0]; s = b[bx - 1];
+                lo = sp[p].lo + sp[q].lo + sp[r].lo + sp[s].lo;
+                hi = sp[p].hi + sp[q].hi + sp[r].hi + sp[s].hi;
+                k = hi >> 28;
+                hi &= 0x0fffffffu;
+                if (k == 4) {
+                    v = (lo >> 2 & m) | (hi >> 2 & m) << 8;
+                } else if (k) {
+                    /* their mean, and k of 4 alphas A */
+                    u32 R = hi >> 16, B = hi & 0xffffu, G = lo >> 16;
+                    if (k == 2) { R >>= 1; G >>= 1; B >>= 1; }
+                    else if (k == 3) { R = qdiv(R, 3); G = qdiv(G, 3); B = qdiv(B, 3); }
+                    v = R << 24 | G << 16 | B << 8 | (k * A) >> 2;
+                } else if (p == q && p == r && p == s) {
+                    v = pp[p];
+                } else {
+                    v = (((pp[p] & m) + (pp[q] & m) + (pp[r] & m) + (pp[s] & m)) >> 2 & m) |
+                        (((pp[p] >> 8 & m) + (pp[q] >> 8 & m) + (pp[r] >> 8 & m) + (pp[s] >> 8 & m)) >> 2 & m) << 8;
+                }
+                *o++ = v;
+                any |= v;
+                none |= (v & 255u) - 1;
+                a += bx; b += bx; i++;
+            }
+            op[t] |= (any & 255u) != 0;
+            cl[t] |= (uint8_t)(none >> 31);
+        }
+    }
+    for (y = dh - 1; y >= 0; y -= 8)
+        for (x = 0; x < dw; x += 8, d += 64) {
+            const uint8_t *t = op + ((y >> 3) + 1) * tw + (x >> 3) + 1;
+            int edges = cl[t - op] && (t[-tw - 1] | t[-tw] | t[-tw + 1] | t[-1] | t[0] | t[1] |
+                                       t[tw - 1] | t[tw] | t[tw + 1]);
+            uint32_t *o = d;
+            for (i = 0; i < 16; i++, o += 4) {
+                const u32 *a = pic + (size_t)(y - sqy[i]) * dw + x + sqx[i], *b = a - dw;
+                u32 p = a[0], q = a[1], r = b[0], s = b[1];
+                if (edges) {
+                    int X = x + sqx[i], Y = y - sqy[i];
+                    if (!(p & 255u)) p = edge_pp(pic, dw, dh, X, Y, p);
+                    if (!(q & 255u)) q = edge_pp(pic, dw, dh, X + 1, Y, q);
+                    if (!(r & 255u)) r = edge_pp(pic, dw, dh, X, Y - 1, r);
+                    if (!(s & 255u)) s = edge_pp(pic, dw, dh, X + 1, Y - 1, s);
+                }
+                o[0] = p; o[1] = q; o[2] = r; o[3] = s;
+            }
+        }
+}
+
+static int fill_pal_(const uint8_t *ix, const uint32_t *pal, int n, int w, int h, int cap,
+                     uint32_t *d)
+{
+    static u32 pp[256];                 /* the colours as the PICA has them */
+    static Split sp[256];
+    static uint8_t clr[256];
+    int bx, by, dw, dh, x, y, i, clear = 0, onea = 1, two = 1;
+    u32 A = 0;
+    if (!morton_ok) morton_init();
+    box(w, h, cap, &bx, &by);
+    dw = w / bx; dh = h / by;
+    for (i = 0; i < n; i++) {
+        pp[i] = to_pica(pal[i]);
+        clr[i] = !(pal[i] >> 24);
+        clear |= clr[i];
+        onea &= !((pal[i] ^ pal[0]) >> 24);
+        if (pal[i] >> 24) {
+            if (!A) A = pal[i] >> 24;
+            two &= A == pal[i] >> 24;
+        }
+    }
+    if (dw < 8 || dh < 8 || ((dw | dh) & 7) || (clear && (bx > 1 || by > 1))) {
+        /* by way of the picture, halved already */
+        static uint32_t *pic;
+        static size_t pic_n;
+        size_t k, m = (size_t)dw * dh;
+        if (pic_n < m) {
+            free(pic);
+            pic = (uint32_t *)malloc(m * 4);
+            pic_n = pic ? m : 0;
+            if (!pic)
+                return 0;
+        }
+        if ((bx > 1 || by > 1) && two && A >= 4 && dw >= 8 && dh >= 8 && !((dw | dh) & 7) &&
+                dw <= HC_MAX && dh <= HC_MAX) {
+            fill_half_clear(ix, pal, pp, n, w, bx, by, dw, dh, A, pic, d);
+            return 1;
+        }
+        if (bx == 1 && by == 1)
+            for (k = 0; k < m; k++)
+                pic[k] = pal[ix[k]];
+        else
+            for (y = 0; y < dh; y++) {
+                const uint8_t *q = ix + (size_t)(y * by) * w;
+                uint32_t *o = pic + (size_t)y * dw;
+                for (x = 0; x < dw; x++, q += bx) {
+                    u32 c[4];
+                    int a = q[0], m1 = q[bx - 1], m2 = by > 1 ? q[w] : a, m3 = by > 1 ? q[w + bx - 1] : m1;
+                    if (a == m1 && a == m2 && a == m3) {
+                        o[x] = pal[a];      /* (the mean of equal colours) */
+                        continue;
+                    }
+                    c[0] = pal[a];
+                    i = 1;
+                    if (bx > 1) c[i++] = pal[m1];
+                    if (by > 1) {
+                        c[i++] = pal[m2];
+                        if (bx > 1) c[i++] = pal[m3];
+                    }
+                    o[x] = mean(c, i, i >> 1);
+                }
+            }
+        return tex_fill_(pic, dw, dh, 0, d);
+    }
+    if (bx > 1 || by > 1)
+        for (i = 0; i < n; i++) {
+            sp[i].lo = pp[i] & 0x00ff00ffu;
+            sp[i].hi = pp[i] >> 8 & 0x00ff00ffu;
+        }
+    for (y = dh - 1; y >= 0; y -= 8)
+        for (x = 0; x < dw; x += 8, d += 64) {
+            uint32_t *o = d;
+            if (bx == 1 && by == 1) {
+                int edges = clear && !tile_clear(ix, clr, w, h, x, y);
+                for (i = 0; i < 16; i++, o += 4) {
+                    const uint8_t *a = ix + (size_t)(y - sqy[i]) * w + x + sqx[i], *b = a - w;
+                    int p = a[0], q = a[1], r = b[0], s = b[1];
+                    o[0] = pp[p]; o[1] = pp[q]; o[2] = pp[r]; o[3] = pp[s];
+                    if (edges && (clr[p] | clr[q] | clr[r] | clr[s])) {
+                        int X = x + sqx[i], Y = y - sqy[i];
+                        if (clr[p]) o[0] = to_pica(edge_ix(ix, pal, w, h, X, Y));
+                        if (clr[q]) o[1] = to_pica(edge_ix(ix, pal, w, h, X + 1, Y));
+                        if (clr[r]) o[2] = to_pica(edge_ix(ix, pal, w, h, X, Y - 1));
+                        if (clr[s]) o[3] = to_pica(edge_ix(ix, pal, w, h, X + 1, Y - 1));
+                    }
+                }
+                continue;
+            }
+            for (i = 0; i < 16; i++, o += 4) {
+                const uint8_t *a = ix + (size_t)((y - sqy[i]) * by) * w + (size_t)(x + sqx[i]) * bx;
+                const uint8_t *b = a - (size_t)by * w;
+                o[0] = halved(a, pp, sp, pal, onea, w, bx, by);
+                o[1] = halved(a + bx, pp, sp, pal, onea, w, bx, by);
+                o[2] = halved(b, pp, sp, pal, onea, w, bx, by);
+                o[3] = halved(b + bx, pp, sp, pal, onea, w, bx, by);
+            }
+        }
+    return 1;
+}
+
 /* In the tiled order a texel's four below it are four words in a row, and
  * the four 8x8 tiles under one tile give its quarters in turn. */
 void gs_pica_mip_fill(const uint32_t *src, int w, int h, uint32_t *dst)
@@ -358,6 +687,15 @@ int gs_pica_tex_fill(const uint32_t *rgba, int w, int h, int cap, uint32_t *d)
 {
     int pc = gs_cat_enter(GS_CAT_TEX);
     int r = tex_fill_(rgba, w, h, cap, d);
+    gs_cat_leave(pc);
+    return r;
+}
+
+int gs_pica_tex_fill_pal(const uint8_t *ix, const uint32_t *pal, int n, int w, int h, int cap,
+                         uint32_t *d)
+{
+    int pc = gs_cat_enter(GS_CAT_TEX);
+    int r = fill_pal_(ix, pal, n, w, h, cap, d);
     gs_cat_leave(pc);
     return r;
 }

@@ -2697,7 +2697,7 @@ Both ended with exit code 0, B in the middle of an attack.
   mixed a vsync, so below 100 % the DSP ran dry every few fields.
 * **Monster selection starts with a picture of 400-500 ms**: 10 MB of
   textures in two seconds. A megabyte made costs 41 ms on the console (read
-  10, convert 5, fill and mipmaps 25-27). Still open.
+  10, convert 5, fill and mipmaps 25-27).
 
 Changes:
 
@@ -2723,3 +2723,26 @@ Changes:
 Checked: the PC's battle route, 3279 pictures as before; Azahar, 11
 screenshots as the old build's, battle 46.1 vsync/s as before (it has no such
 chain). Not yet measured on the console.
+
+### Textures straight from the palette's indices (2026-12-20)
+
+A T8 or T4 texture was read out, written as RGBA8 in full size, halved when
+over 256, and tiled. Now the back end takes the indices and the palette
+(`tex_create_pal`, gs_pica_tex_fill_pal). By kind (Azahar, the battle route),
+75 % of the fill's time went to pictures that are halved and have one alpha
+besides clear texels, 106 instructions a texel made; 85 % of their
+neighbouring texels are equal, so they are read two texels (a word) at a
+time, and the edges' colours are looked for only in tiles that have some.
+gs_tc_get reads a page's row behind one pointer.
+
+| ms a MB made (Azahar) | read | convert | fill, mipmaps | all |
+|---|---|---|---|---|
+| before | 18.5 | 10.5 | 64.8 | 95 |
+| now | 10.2 | 0 | 47.9 | 59 |
+
+Seconds with a picture of over 100 ms on that route: 40 -> 32; the mean speed
+is the same. Checked: gs_hw_tests compares 1200 random textures with the old
+way, 0 differ; 600 random reads against raw_texel, 0 differ; the PC's 3279
+pictures and Azahar's 11 screenshots as before. The mipmaps are a third of
+what is left. Not yet measured on the console, where the memory saved should
+count for more.

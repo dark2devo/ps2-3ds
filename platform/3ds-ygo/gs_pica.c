@@ -1539,8 +1539,10 @@ static void mip_fill(C3D_Tex *t)
  * at 320x240 the 3D scenes' textures are minified a lot (Select Area on
  * the PC replay: ~19 texels a pixel over the textured area), and
  * without mipmaps every pixel's texels come from a different part of the
- * texture in FCRAM (run 10: the GPU took 43-65 ms a frame there). */
-static void *tex_create(const uint32_t *rgba, int w, int h, int cap, int mip)
+ * texture in FCRAM (run 10: the GPU took 43-65 ms a frame there).
+ * With ix the picture is pal[ix[]], of n colours. */
+static void *tex_create(const uint32_t *rgba, const uint8_t *ix, const uint32_t *pal, int n,
+                        int w, int h, int cap, int mip)
 {
     int pw, ph;
     gs_pica_tex_size(w, h, cap, &pw, &ph);
@@ -1567,7 +1569,8 @@ static void *tex_create(const uint32_t *rgba, int w, int h, int cap, int mip)
         if (logged++ < 4)
             printf("gspica: %dx%d texture stored as %dx%d (texmax %d)\n", w, h, pw, ph, cap);
     }
-    if (!gs_pica_tex_fill(rgba, w, h, cap, x->tex.data)) {
+    if (!(ix ? gs_pica_tex_fill_pal(ix, pal, n, w, h, cap, x->tex.data)
+             : gs_pica_tex_fill(rgba, w, h, cap, x->tex.data))) {
         C3D_TexDelete(&x->tex);
         free(x);
         return NULL;
@@ -1602,7 +1605,12 @@ static uint32_t be_tex_bytes(int w, int h)
 
 static void *be_tex_create(const uint32_t *rgba, int w, int h)
 {
-    return tex_create(rgba, w, h, s_texmax, 1);
+    return tex_create(rgba, NULL, NULL, 0, w, h, s_texmax, 1);
+}
+
+static void *be_tex_create_pal(const uint8_t *ix, const uint32_t *pal, int n, int w, int h)
+{
+    return tex_create(NULL, ix, pal, n, w, h, s_texmax, 1);
 }
 
 static void be_tex_free(void *p)
@@ -1680,7 +1688,7 @@ static void be_upload(void *p, int x, int y, int w, int h, const uint32_t *rgba)
         return;
     for (int j = 0; j < h; j++)
         memcpy(buf + (size_t)j * pw, rgba + (size_t)j * w, (size_t)w * 4);
-    PTex *x2 = tex_create(buf, pw, ph, 0, 0);   /* exact: target contents */
+    PTex *x2 = tex_create(buf, NULL, NULL, 0, pw, ph, 0, 0);   /* exact: target contents */
     free(buf);
     if (!x2)
         return;
@@ -1902,6 +1910,8 @@ static void pf_draw(const GSHwState *st, const GSHwVertex *v, int n)
 { PROF_BEGIN(1, GS_CAT_VERTEX); be_draw(st, v, n); PROF_END(1); }
 static void *pf_tex_create(const uint32_t *rgba, int w, int h)
 { PROF_BEGIN(2, GS_CAT_TEX); void *r = be_tex_create(rgba, w, h); PROF_END(2); return r; }
+static void *pf_tex_create_pal(const uint8_t *ix, const uint32_t *pal, int n, int w, int h)
+{ PROF_BEGIN(2, GS_CAT_TEX); void *r = be_tex_create_pal(ix, pal, n, w, h); PROF_END(2); return r; }
 static void pf_tex_free(void *t)
 { PROF_BEGIN(2, GS_CAT_TEX); be_tex_free(t); PROF_END(2); }
 static int pf_download(void *t, int x, int y, int w, int h, uint32_t *rgba)
@@ -1922,7 +1932,7 @@ static void *pf_target_tex(void *t, int w, int h)
 static const GSHwBackend s_be = {
     pf_target_create, pf_depth_create, pf_draw, pf_tex_create, pf_tex_free,
     pf_download, pf_upload, pf_present, pf_batch, pf_batch_done,
-    pf_target_tex,
+    pf_target_tex, pf_tex_create_pal,
 };
 
 void gs_pica_set_prof(int on)

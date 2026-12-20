@@ -176,6 +176,8 @@ typedef struct GSHwBackend {
      * size (GS alpha, as tex_create's), copied by the GPU; the back end's
      * own, valid until the next call. NULL: the target is downloaded. */
     void *(*target_tex)(void *target, int w, int h);
+    /* Optional: tex_create of the picture pal[ix[]] (n colours, 256 or 16) */
+    void *(*tex_create_pal)(const uint8_t *ix, const uint32_t *pal, int n, int w, int h);
 } GSHwBackend;
 
 /* Strips a back end transforms itself (its own vertex shader: a VU1

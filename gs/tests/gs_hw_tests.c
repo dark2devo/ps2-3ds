@@ -417,6 +417,44 @@ int main(void)
             CHECK(!memcmp(a, b, sizeof a), "tex_fill %dx%d capped, pass %d", w, h, pass);
         }
     }
+    /* gs_pica_tex_fill_pal: the words gs_pica_tex_fill makes of the picture */
+    {
+        static uint8_t ix[512 * 512];
+        static uint32_t in[512 * 512], x1[512 * 512], x2[512 * 512], pal[256];
+        unsigned r = 11;
+        int pass;
+        for (pass = 0; pass < 1200; pass++) {
+            int lw, lh, w, h, pw, ph, n, cap, i, how, flat;
+#define R() (r = r * 1103515245u + 12345u, r >> 8)
+            lw = (int)(R() % 8); lh = (int)(R() % 8);
+            if (pass < 8) lw = lh = 8;
+            w = 2 << lw; h = 2 << lh;
+            n = R() & 1 ? 256 : 16;
+            cap = pass & 1 ? 0 : 8 << (R() % 5);
+            how = (int)(R() % 5);
+            flat = (int)(R() % 3);      /* runs of one index */
+            for (i = 0; i < n; i++) {
+                pal[i] = R() * 2654435761u;
+                if (how == 0) pal[i] = (pal[i] & 0xffffffu) | 0x80000000u;
+                if (how == 1 && (R() & 3) == 0) pal[i] &= 0xffffffu;
+                if (how == 2) pal[i] &= 0x03ffffffu;
+                if (how == 3) pal[i] = (pal[i] & 0xffffffu) | ((R() & 1) ? 0x80000000u : 0);
+                if (how == 4) pal[i] |= 0x01000000u;
+            }
+            for (i = 0; i < w * h; i++) {
+                ix[i] = i && flat && R() % 4 ? ix[i - 1] : (uint8_t)(R() % (unsigned)n);
+                if (flat == 2 && i >= w && R() % 4) ix[i] = ix[i - w];
+                in[i] = pal[ix[i]];
+            }
+            gs_pica_tex_size(w, h, cap, &pw, &ph);
+            memset(x1, 0x55, sizeof x1);
+            memset(x2, 0x55, sizeof x2);
+            gs_pica_tex_fill(in, w, h, cap, x1);
+            gs_pica_tex_fill_pal(ix, pal, n, w, h, cap, x2);
+            CHECK(!memcmp(x1, x2, sizeof x1), "tex_fill_pal %dx%d of %d, cap %d, pass %d", w, h, n, cap, pass);
+#undef R
+        }
+    }
     printf("gs_hw: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

@@ -508,6 +508,15 @@ static void *target_texture(u32 bp, u32 bw, int psm, int w, int h)
 }
 
 /* the back-end texture for TEX0 (level 0), NULL when not decodable */
+/* the back end's texture from raw's indices and pal, or (raw NULL) from
+ * scratch */
+static void *tex_make(const TexEntry *raw, int psm, int w, int h)
+{
+    if (raw)
+        return be->tex_create_pal((const u8 *)raw->data, pal, psm == GS_PSMT8 ? 256 : 16, w, h);
+    return be->tex_create(scratch, w, h);
+}
+
 static void *texture(u64 t0)
 {
     int psm = GS_BITS(t0, 20, 6), tw = GS_BITS(t0, 26, 4), th = GS_BITS(t0, 30, 4);
@@ -515,6 +524,7 @@ static void *texture(u64 t0)
     int w, h, i, ta0 = (int)(gs.texa & 255), aem = (int)(gs.texa >> 15) & 1;
     int ta1 = (int)((gs.texa >> 32) & 255), why;
     const TexEntry *raw;
+    int pald;                   /* from the indices (tex_create_pal) */
     HwTex *e = NULL, *victim;
     u64 key, chash = 0, tkey = 0, tt = tclk ? tclk() : 0;
     u32 newest, nb = 0, bnewest = 0;
@@ -637,7 +647,8 @@ static void *texture(u64 t0)
     n = (u32)w * (u32)h;
     st.tex_texels += n;
     kept = gs_hw_tex_bytes ? gs_hw_tex_bytes(w, h) : n * 4;
-    if (scratch_n < n) {
+    pald = (psm == GS_PSMT8 || psm == GS_PSMT4) && be->tex_create_pal;
+    if (!pald && scratch_n < n) {
         free(scratch);
         do
             scratch = (u32 *)malloc((size_t)n * 4);
@@ -645,7 +656,9 @@ static void *texture(u64 t0)
         scratch_n = scratch ? n : 0;
         if (!scratch) return NULL;
     }
-    if (psm == GS_PSMT8 || psm == GS_PSMT4) {
+    if (pald) {
+        ;                       /* the back end takes the indices */
+    } else if (psm == GS_PSMT8 || psm == GS_PSMT4) {
         const u8 *q = (const u8 *)raw->data;
         for (k = 0; k < n; k++) scratch[k] = pal[q[k]];
     } else for (k = 0; k < n; k++) {
@@ -685,7 +698,7 @@ static void *texture(u64 t0)
     }
     if (!e) { lap(GSHW_TT_CREATE, &tt); return NULL; }
     batch_close();
-    e->h = be->tex_create(scratch, w, h);
+    e->h = tex_make(pald ? raw : NULL, psm, w, h);
     /* out of the back end's memory: the least recently used go first */
     for (i = 0; !e->h && i < 16; i++) {
         HwTex *v = NULL;
@@ -693,7 +706,7 @@ static void *texture(u64 t0)
             if (ht[j].h && &ht[j] != e && (!v || ht[j].used < v->used)) v = &ht[j];
         if (!v) break;
         tex_drop(v);
-        e->h = be->tex_create(scratch, w, h);
+        e->h = tex_make(pald ? raw : NULL, psm, w, h);
     }
     lap(GSHW_TT_CREATE, &tt);
     if (!e->h) return NULL;
