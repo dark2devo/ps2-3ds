@@ -144,6 +144,10 @@ void rt_hw_events(void)
 void rt_hw_vblank_start(void)
 {
     rt.vsync_count++;
+    for (int i = 1; i < rt.thread_top; i++)
+        if (rt.threads[i].status == TS_WAIT &&
+            rt.threads[i].wait_type == TW_FIELD)
+            rt_make_ready(&rt.threads[i]);
     rt_fs_vblank();
     rt_sound_vblank();
     rt_frame_end();

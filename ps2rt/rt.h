@@ -56,7 +56,8 @@ void rt_fatal(const char *fmt, ...);
 /* ---- threads ------------------------------------------------------------ */
 enum { TS_FREE = 0, TS_RUN = 1, TS_READY = 2, TS_WAIT = 4, TS_SUSPEND = 8,
        TS_WAITSUSPEND = 12, TS_DORMANT = 16 };
-enum { TW_NONE = 0, TW_SLEEP = 1, TW_SEMA = 2 };
+enum { TW_NONE = 0, TW_SLEEP = 1, TW_SEMA = 2,
+       TW_FIELD = 3 };      /* not the game's: until the next vblank (sif.c) */
 
 typedef struct RtThread {
     int      status;
@@ -165,6 +166,9 @@ typedef struct Rt {
     EECtx   *poll_ctx;              /* the context of the last poll */
     uint32_t frame_steps;           /* calls of the game's frame step */
     uint32_t flips;                 /* DISPFB changes */
+    uint32_t step_fields;           /* Ps2rtConfig.step_fields; may change */
+    uint32_t step_vsync;            /* the vsync of the last frame step */
+    uint32_t steps_held;            /* frame steps that waited for it */
     int      frameskip;             /* Ps2rtConfig.frameskip */
     int      vu_skip;               /* frameskip: VU1 drawing skipped now */
     uint32_t vu_skipped;            /* VU1 programs skipped so far */

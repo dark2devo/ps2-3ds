@@ -145,6 +145,10 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   next frame's begin waits only for the last piece. The `gpu time`
   line's draw time is the GPU's busy time per frame (from citro3d's GX
   queue).
+* **Three fields a frame** (`step=auto`, default): when the console falls
+  behind, a game frame takes three vsyncs instead of two, so the game keeps
+  its speed at 20 pictures a second; `step=0` turns it off (`perf.md`,
+  "Three fields a frame").
 * **Frame skip** (off by default): `frameskip=1` in the config file
   draws and shows every second game frame; the game itself runs
   unchanged (`perf.md`, "Frame skip").

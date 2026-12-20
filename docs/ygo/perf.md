@@ -2746,3 +2746,45 @@ way, 0 differ; 600 random reads against raw_texel, 0 differ; the PC's 3279
 pictures and Azahar's 11 screenshots as before. The mipmaps are a third of
 what is left. Not yet measured on the console, where the memory saved should
 count for more.
+
+### Three fields a frame (2026-12-20)
+
+Where the main thread's time goes in a battle (run 36B, profiles 10-12): 73 %
+under 002a9e20, the scene's draw call (28 % the scene walk, 31 % the render
+list), 19 % the frame step. A count on the PC: of what the render list sends to
+VIF1, ~85 % of the DMA tags and ~96 % of the bytes are the same as the frame
+before. No single function to fix: ~150 objects a frame, each through the same
+material, matrix and texture calls.
+
+The main loop (002b70f0) calls the frame step (002b6c80), the draw call, and
+waits for the flip (0025b2e0; the flip itself is done in the vblank handler,
+0025b670). The step reads the time passed since the last one, up to 50 ms, and
+~50 functions scale by it. So a game frame may take three fields instead of
+two: the game runs at its full speed, with 20 pictures a second and a third
+less work for all threads. `rt.step_fields` holds the next step until that many
+vsyncs have passed (the main thread sleeps, TW_FIELD).
+
+On the 3DS `step=auto` (default, game3ds.c step_auto) goes to three when the
+game is 1.5 fields behind, and back to two when every thread is idle 40 % of
+the time. `step=0` is the game's own two, `step=N` a fixed number; on the PC
+`--step-fields N[:VSYNC]`.
+
+| vsync/s (Azahar, battle route, `pace=1 prof=1`) | step=0 | step=auto |
+|---|---|---|
+| Select Area | 47.7 | 59.4 |
+| Area 1 | 48.3 | 58.2 |
+| duel arena | 53.7 | 59.1 |
+| dialogue | 52.8 | 59.1 |
+| zoom | 33.8 | 52.2 |
+| battle | 46.0 | 59.4 |
+
+Pictures a second go down for it: ~20 instead of ~24 in the battle.
+
+Not everything goes by the time. Loading screens load so much a game frame
+(held at three all the way, the fly-over began ~250 vsyncs late, then ran at
+the right speed); the way back to two by idle time is for them. The cards of
+the attack order and the first moves of the battle come 1-2 s later on this
+route. Attack scenes are not on it, so not checked.
+
+Checked on the PC: with it off, 3279 pictures as before; on, 3218 steps
+instead of 4821 in 9800 vsyncs, no errors. Not yet measured on the console.

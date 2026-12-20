@@ -84,6 +84,12 @@ typedef struct Ps2rtConfig {
      * platform does not show (ps2rt_frame_shown); the EE sees nothing of
      * it */
     int         frameskip;
+    /* at least this many vsyncs from one game frame to the next (0: the
+     * game's own two). The game moves by the time it measures, up to 50 ms
+     * a frame: with 3 it draws 20 pictures a second at its full speed, a
+     * third less work (docs/ygo/perf.md, "Three fields a frame"). Also
+     * rt.step_fields, changed as the game runs */
+    uint32_t    step_fields;
     /* a test of late disc data: without a disc thread, sceCdRead's data
      * arrives this many EE cycles a sector after the call (0: at once) */
     uint32_t    cd_delay;

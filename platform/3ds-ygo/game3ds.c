@@ -137,6 +137,9 @@ static void pace_tick(void)
     last = t;
 }
 
+/* step_auto: fields with three a frame, and how often it went there */
+static unsigned s_step_fields3, s_step_turns;
+
 static void pace_report(void)
 {
     static unsigned n0[PACE_N];
@@ -1329,6 +1332,9 @@ static void report(const Snap *a, const Snap *b, const char *what, int row)
                 double ws = 0;
                 if (what[0] == 'l') {
                     pace_report();
+                    printf("  three fields a frame so far: %u fields, %u times; now %s\n",
+                           s_step_fields3, s_step_turns,
+                           rt.step_fields >= 3 ? "on" : "off");
                     ygo_pmu_report(sec, (unsigned)(b->vsync - a->vsync));
                 }
                 printf("  vif cache so far: hits %u learnt %u changed %u stale %u flushes %u\n",
@@ -1570,6 +1576,68 @@ static int s_pace_on = 1;
 /* "ahead=N": the EE at most N vsyncs ahead of the GS stage (0: no limit) */
 static uint32_t s_ahead = 4;
 
+/*
+ * "step=auto" (default): two fields a game frame, as the game has it, while
+ * the console keeps up, three where it does not. The game moves by the time
+ * it measures, so with three it runs at its full speed with 20 pictures a
+ * second and a third less work a second, instead of slowing down
+ * (docs/ygo/perf.md, "Three fields a frame"). "step=0": always the game's
+ * two; "step=N": always at least N.
+ *
+ * To three: STEP_LATE fields behind. Back to two: when each thread was idle
+ * STEP_IDLE of the time, so that its work fits into two fields again (half
+ * as much again a second), for a number of windows of STEP_WIN fields in a
+ * row. A return that fails within STEP_GOOD fields doubles that number (to
+ * STEP_TRIES_MAX), one that lasts sets it back to one. With the VU and the
+ * GS thread idle STEP_QUIET of the time one window is enough: that is a
+ * loading screen, which loads so much a game frame, and which is late for
+ * the disc and not for its work.
+ */
+#define STEP_LATE    1.5f
+#define STEP_IDLE    0.40f
+#define STEP_QUIET   0.60f
+#define STEP_WIN     30u
+#define STEP_GOOD    600u
+#define STEP_TRIES_MAX 16u
+static int s_step_auto = 1;
+static uint64_t s_pace_slept;               /* ticks pace_wait slept */
+
+static void step_auto(float late)
+{
+    static uint32_t tries = 1, good, n;     /* n: fields in this state/window */
+    static uint64_t t0, main0, vu0, gs0;
+    uint64_t now = svcGetSystemTick(), vu = rt.prof_gs_idle, gs = rt.prof_gss_idle;
+    n++;
+    if (rt.step_fields < 3) {
+        if (n == STEP_GOOD)
+            tries = 1;
+        if (late <= STEP_LATE)
+            return;
+        if (n < STEP_GOOD && s_step_turns)
+            tries = tries * 2 > STEP_TRIES_MAX ? STEP_TRIES_MAX : tries * 2;
+        rt.step_fields = 3;
+        s_step_turns++;
+        good = 0;
+    } else {
+        s_step_fields3++;
+        if (n < STEP_WIN)
+            return;
+        float wall = (float)(now - t0);
+        float m = (float)(s_pace_slept - main0) / wall;
+        float v = rt.gs_thread ? (float)(vu - vu0) / wall : 1.0f;
+        float g = rt.gs_stage_thread ? (float)(gs - gs0) / wall : 1.0f;
+        good = late < 0.5f && m >= STEP_IDLE && v >= STEP_IDLE && g >= STEP_IDLE ?
+               good + 1 : 0;
+        if (good >= tries || (good && rt.gs_stage_thread && v >= STEP_QUIET && g >= STEP_QUIET))
+            rt.step_fields = 0;
+    }
+    n = 0;
+    t0 = now;
+    main0 = s_pace_slept;
+    vu0 = vu;
+    gs0 = gs;
+}
+
 static void pace_wait(void)
 {
     static uint64_t next;
@@ -1582,12 +1650,16 @@ static void pace_wait(void)
             step += field / 100;
     }
     next += step;
+    if (s_step_auto)
+        step_auto((float)(int64_t)(now - next) / (float)field);
     if (now >= next + PACE_DEBT * field) {
         next = now - PACE_DEBT * field;
         return;
     }
-    if (now < next)
+    if (now < next) {
         svcSleepThread((s64)((next - now) * 1000000000ull / SYSCLOCK_ARM11));
+        s_pace_slept += svcGetSystemTick() - now;
+    }
 }
 
 static void on_frame(uint32_t vsync, void *user)
@@ -1754,6 +1826,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * prepared textures (gs/gs_texpack.c; else TEXPACK_FILE if there),
      * "texpack=check": write by pixels too and compare; "texlearn=KB":
      * memory for transfers learnt while running (default 6144, 0 off);
+     * "step=auto|0|N": vsyncs a game frame (step_auto);
      * "pace=0": no limit at 100 % speed; "ahead=N": the game at most N
      * vsyncs ahead of the GS stage (default 4, 0 no limit);
      * "texlazy=0": prepared transfers are copied into VRAM at once; */
@@ -1795,6 +1868,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 cfg.draw_hidden = 1;
             else if (!strncmp(line, "pace=", 5))
                 s_pace_on = atoi(line + 5) != 0;
+            else if (!strncmp(line, "step=", 5)) {
+                s_step_auto = !strncmp(line + 5, "auto", 4);
+                cfg.step_fields = s_step_auto ? 0 : (uint32_t)atoi(line + 5);
+            }
             else if (!strncmp(line, "ahead=", 6))
                 s_ahead = (uint32_t)atoi(line + 6);
             else if (!strncmp(line, "vifthread=0", 11))

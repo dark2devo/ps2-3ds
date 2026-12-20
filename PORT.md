@@ -48,6 +48,9 @@ console, [AZ] in Azahar only. Details: `docs/ygo/perf.md`, `3ds.md`, `gs.md`,
    each wake-up is a kernel call.
 3. **Do not do it at all**: a camera view fully covered by others was drawn
    (zoom 26 -> 38 vsync/s [AZ]). Count what is drawn before tuning it.
+   If the game moves by measured time, let a frame take one vsync more when
+   behind: full speed, fewer pictures (battle 46 -> 59 vsync/s [AZ]). Not on
+   loading screens, which load per frame.
 4. **Do it once**: 95 % of the vertex data was the same each frame. Keep the
    parsed copy, queue a pointer, check samples.
 5. **Replace hot chains in C**: whole vertex programs, the scene walk, parsers.

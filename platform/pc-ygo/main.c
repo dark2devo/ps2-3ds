@@ -119,6 +119,9 @@ static int fs_shown(uint32_t vsync)
     return 0;
 }
 
+/* --step-fields: at least N vsyncs a game frame, from a vsync on */
+static uint32_t step_fields, step_fields_from;
+
 /* each vsync: the displayed picture as a PNG when it changed; with
  * --frameskip, looked at only where the 3DS would show a picture */
 static void on_frame(uint32_t vsync, void *user)
@@ -127,6 +130,8 @@ static void on_frame(uint32_t vsync, void *user)
     static uint64_t last_hash;
     const char *dir = (const char *)user;
     int w = 0, h = 0;
+    if (step_fields && vsync >= step_fields_from)
+        rt.step_fields = step_fields;
     if (rt.frameskip && !fs_shown(vsync))
         return;
     if (!dir)
@@ -438,6 +443,7 @@ static void usage(void)
             "              [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR]\n"
             "              [--memcard DIR|none] [--wav FILE] [--profile N]\n"
             "              [--threads 1|2] [--frameskip]\n"
+            "              [--step-fields N[:VSYNC]]\n"
             "              [--vu-native 0|1|check] [--vu-hle 0|1|check]\n"
             "              [--texpack FILE] [--texpack-check] [--tex-capture FILE]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
@@ -476,6 +482,12 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--profile") && v)
             prof_every = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(a, "--frameskip")) cfg.frameskip = 1;
+        else if (!strcmp(a, "--step-fields") && v) {    /* N[:from this vsync] */
+            char *e;
+            step_fields = (uint32_t)strtoul(argv[++i], &e, 0);
+            if (*e == ':')
+                step_fields_from = (uint32_t)strtoul(e + 1, NULL, 0);
+        }
         else if (!strcmp(a, "--vu-native") && v) {
             const char *m = argv[++i];
             vu_native_mode = !strcmp(m, "check") ? 2 : atoi(m) ? 1 : 0;
@@ -530,7 +542,7 @@ int main(int argc, char **argv)
         mkdir(cfg.dump_dir, 0777);
         cfg.on_frame_user = (void *)cfg.dump_dir;
     }
-    if (cfg.dump_dir || cfg.frameskip)
+    if (cfg.dump_dir || cfg.frameskip || step_fields)
         cfg.on_frame = on_frame;
     if (prof_every) {
         cfg.clock = clock_ns;

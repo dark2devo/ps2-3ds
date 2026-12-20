@@ -222,6 +222,17 @@ void hle_002b6c80(EECtx *ctx)
         rt.quit = 1;
         rt_reschedule();
     }
+    /* step_fields: the main thread sleeps, so the game's others run; before
+     * the game reads its clock, which then has the wait in it */
+    if (rt.step_fields && !rt.in_irq) {
+        uint32_t held = 0;
+        while (!rt.quit && rt.vsync_count - rt.step_vsync < rt.step_fields) {
+            rt_block(TW_FIELD, 0);
+            held = 1;
+        }
+        rt.steps_held += held;
+    }
+    rt.step_vsync = rt.vsync_count;
     orig_002b6c80(ctx);
 }
 
