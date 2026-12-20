@@ -2809,7 +2809,7 @@ compared byte by byte at each change from one to the other (12 175 compares in
 the route, 346 MB). The lookup (gs_hw.c, `pl`) now remembers several places for
 one texture: 7 compares.
 
-| vsync/s (Azahar, battle route, `step=0 pace=0`) | 4 MB | 8 MB | + places |
+| vsync/s (Azahar, battle route, `step=0 pace=0 prof=1`) | 4 MB | 8 MB | + places |
 |---|---|---|---|
 | Select Area | 48.2 | 56.3 | 56.5 |
 | Area 1 | 49.8 | 62.4 | 64.2 |
@@ -2817,6 +2817,22 @@ one texture: 7 compares.
 | dialogue | 56.8 | 72.3 | 75.7 |
 | zoom | 33.5 | 39.5 | 41.7 |
 | battle | 46.3 | 51.7 | 55.4 |
+
+Those are with the bench's usual `prof=1`, whose clock reads (two a record and a
+part) weigh on the GS thread, the limit here. Without them (`PROF=0`), the same
+CIA:
+
+| vsync/s, `step=0 pace=0 prof=0` | `texroom=0` | default | |
+|---|---|---|---|
+| Area 1 | 83.6 | 105.4 | +26 % |
+| duel arena | 104.4 | 122.3 | +17 % |
+| dialogue | 95.0 | 112.1 | +18 % |
+| zoom | 58.7 | 65.6 | +12 % |
+| battle | 76.6 | 82.0 | +7 % |
+
+(`texroom=0` has the new lookup too.) So in Azahar every 3D scene of the route
+runs above 60 without the three-field step, and speeds are to be compared with
+`PROF=0`; `prof=1` is for the split between the parts only.
 
 Transfers in the route: 3 979 -> 11 MB. With `step=auto pace=1 prof=1` the zoom
 goes from 52.2 to 58.7; the others were at full speed already, and the battle
