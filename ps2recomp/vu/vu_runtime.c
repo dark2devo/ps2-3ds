@@ -75,7 +75,102 @@ static void prof_add(uint32_t libpair, uint32_t pairs, uint64_t ns)
 }
 #endif
 
+#ifdef VU_PROFILE
+/* YGO_VU_CHAINS=1 in the environment: VU1's programs by the modules they go
+ * through (each once, in the order first entered; ! one vu_hle_try took),
+ * their number and cycles, the most cycles first at exit. The chains are
+ * taken or not by the 3DS's settings (game3ds.c), so the pictures are not
+ * right: PICA clips, vu_hle_build does not. */
+#include <stdio.h>
+#include <stdlib.h>
+#define CHN 4096u
+#define CHL 30u
+typedef struct Chain { uint16_t n, l[CHL]; uint32_t runs; uint64_t cyc; } Chain;
+static Chain chains[CHN];
+static int chains_on = -1;
+
+static int chain_cmp(const void *a, const void *b)
+{
+    const Chain *x = (const Chain *)a, *y = (const Chain *)b;
+    return x->cyc < y->cyc ? 1 : x->cyc > y->cyc ? -1 : 0;
+}
+
+static void chains_out(void)
+{
+    uint64_t t = 0;
+    uint32_t k, j, m;
+    for (k = 0; k < CHN; k++)
+        t += chains[k].cyc;
+    qsort(chains, CHN, sizeof chains[0], chain_cmp);
+    for (k = 0; k < 40 && chains[k].runs; k++) {
+        printf("vu chain %5.1f %% %8u runs %6.0f cycles:", 100.0 * (double)chains[k].cyc / (double)t,
+               (unsigned)chains[k].runs, (double)chains[k].cyc / chains[k].runs);
+        for (j = 0; j < chains[k].n; j++) {
+            uint32_t at = (chains[k].l[j] & 0x7fffu) * 8u;
+            for (m = 0; m < vu_nmodules; m++)
+                if (at >= vu_modules[m].entry && at < vu_modules[m].end)
+                    break;
+            printf(" %s%s", m < vu_nmodules ? vu_modules[m].name : "?",
+                   chains[k].l[j] & 0x8000u ? "!" : "");
+            if (m < vu_nmodules && at != vu_modules[m].entry)
+                printf("+%x", (unsigned)(at - vu_modules[m].entry));
+        }
+        printf("\n");
+    }
+}
+
+static void chain_at(Chain *c, uint32_t lib, int taken)
+{
+    uint16_t v = (uint16_t)(lib / 8u | (taken ? 0x8000u : 0u));
+    for (uint32_t k = 0; k < c->n; k++)
+        if (c->l[k] == v)
+            return;
+    if (c->n < CHL)
+        c->l[c->n++] = v;
+}
+
+static void chain_add(const Chain *c, uint32_t cyc)
+{
+    uint32_t h = c->n, k;
+    for (k = 0; k < c->n; k++)
+        h = h * 16777619u ^ c->l[k];
+    for (k = 0; k < CHN; k++) {
+        Chain *d = &chains[(h + k) % CHN];
+        if (d->runs && (d->n != c->n || memcmp(d->l, c->l, 2u * c->n)))
+            continue;
+        memcpy(d->l, c->l, sizeof c->l);
+        d->n = c->n;
+        d->runs++;
+        d->cyc += cyc;
+        return;
+    }
+}
+
+static int vu_exec_(VUState *vu, uint32_t pc, Chain *c);
 int vu_exec(VUState *vu, uint32_t pc)
+{
+    Chain c;
+    uint32_t c0 = vu->cycle;
+    int r;
+    if (chains_on < 0) {
+        chains_on = getenv("YGO_VU_CHAINS") != NULL;
+        if (chains_on)
+            atexit(chains_out);
+    }
+    if (!chains_on || vu->data_mask != 0x3fffu)
+        return vu_exec_(vu, pc, NULL);
+    vu_hle_mode = 1;
+    vu_hle_clipcheck = vu_hle_flat = vu_hle_exact = 0;
+    c.n = 0;
+    r = vu_exec_(vu, pc, &c);
+    chain_add(&c, vu->cycle - c0);
+    return r;
+}
+
+static int vu_exec_(VUState *vu, uint32_t pc, Chain *c)
+#else
+int vu_exec(VUState *vu, uint32_t pc)
+#endif
 {
     for (;;) {
         uint32_t u, off, bi, base, k, n;
@@ -111,9 +206,17 @@ int vu_exec(VUState *vu, uint32_t pc)
         }
         /* a render chain taken over (vu_hle.c): on at its end */
         if (vu_hle_mode && off == b->lo && vu_hle_try(vu, off)) {
+#ifdef VU_PROFILE
+            if (c)
+                chain_at(c, off, 1);
+#endif
             pc = vu->tpc;
             continue;
         }
+#ifdef VU_PROFILE
+        if (c)
+            chain_at(c, off, 0);
+#endif
 #ifdef VU_PROFILE
         if (vu_prof.clock) {
             uint32_t c0 = vu->cycle;

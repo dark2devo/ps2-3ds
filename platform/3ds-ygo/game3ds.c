@@ -16,9 +16,9 @@
  * Sound: ps2rt's SPU2 mixer hands over each field's 800/801 stereo frames
  * at 48 kHz (sound_out.h); they are copied into a ring of ndsp wave
  * buffers, one per field, queued at most SND_BUFS fields ahead (a field is
- * dropped when the ring is full). Without the DSP firmware
- * (sdmc:/3ds/dspfirm.cdc) the game runs silent. At a few percent of real
- * speed the result is short bursts, not music.
+ * dropped when the ring is full). Below full speed the sound is made
+ * longer at the same pitch (snd_stretch.h). Without the DSP firmware
+ * (sdmc:/3ds/dspfirm.cdc) the game runs silent.
  *
  * Memory card: slot 1 is the directory sdmc:/ygocmc_save/mc0 (ps2rt/
  * memcard.c through rt_fs, created when missing; an empty card makes the
@@ -56,6 +56,7 @@
 #include "ps2rt.h"
 #include "rt.h"
 #include "sound_out.h"
+#include "snd_stretch.h"
 #include "ygo_game.h"
 #include "gs_hw.h"
 #include "gs_pica.h"
@@ -636,31 +637,61 @@ static Snap s_prev, s_first;
 
 /* ---- sound ------------------------------------------------------------ */
 
-#define SND_BUFS   4
-#define SND_FRAMES 801                  /* the most frames of one field */
+#define SND_BUFS   8
+#define SND_FRAMES SS_OUT               /* the most frames of a buffer */
 
 static ndspWaveBuf s_wave[SND_BUFS];
 static int16_t *s_pcm;                  /* linear memory, SND_BUFS fields */
 static int s_snd_on, s_snd_next;
 static uint64_t s_t_sink;
 static unsigned s_snd_drops;
+/* "sndstretch=0" turns the stretching off (snd_stretch.h) */
+static int s_snd_stretch = 1;
+static SndStretch s_ss;
+static volatile uint32_t s_snd_dry, s_snd_added;    /* fields that found the DSP without sound */
+
+/* the frames the DSP still has to play */
+static uint32_t snd_queued(void)
+{
+    uint32_t q = 0, pos = 0;
+    for (int i = 0; i < SND_BUFS; i++) {
+        int st = s_wave[i].status;
+        if (st == NDSP_WBUF_PLAYING)
+            pos = ndspChnGetSamplePos(0);
+        if (st == NDSP_WBUF_QUEUED || st == NDSP_WBUF_PLAYING)
+            q += s_wave[i].nsamples;
+    }
+    return q > pos ? q - pos : 0;
+}
 
 static void snd_sink(const int16_t *lr, uint32_t frames, void *user)
 {
     (void)user;
     uint64_t t0 = svcGetSystemTick();
+    static uint64_t last;
+    static float pace = 1.0f;           /* real time a field over a field's, a mean */
     while (frames) {
-        uint32_t n = frames > SND_FRAMES ? SND_FRAMES : frames;
+        uint32_t n = frames > SS_IN ? SS_IN : frames;
+        uint32_t queued = snd_queued();
         ndspWaveBuf *w = &s_wave[s_snd_next];
+        float r = (float)(t0 - last) * (float)SND_OUT_RATE / ((float)SYSCLOCK_ARM11 * (float)n);
+        pace += 0.08f * ((r < 3.0f ? r : 3.0f) - pace);
+        last = t0;
+        s_snd_dry += queued == 0;
         if (w->status == NDSP_WBUF_QUEUED || w->status == NDSP_WBUF_PLAYING) {
             s_snd_drops++;
             break;
         }
         int16_t *dst = s_pcm + (size_t)s_snd_next * SND_FRAMES * 2;
-        memcpy(dst, lr, n * 4);
-        DSP_FlushDataCache(dst, n * 4);
+        uint32_t m = n;
+        if (s_snd_stretch)
+            m = snd_stretch(&s_ss, lr, n, snd_owed(n, pace, queued), dst);
+        else
+            memcpy(dst, lr, n * 4);
+        s_snd_added += m - n;
+        DSP_FlushDataCache(dst, m * 4);
         w->data_pcm16 = dst;
-        w->nsamples = n;
+        w->nsamples = m;
         ndspChnWaveBufAdd(0, w);
         s_snd_next = (s_snd_next + 1) % SND_BUFS;
         lr += 2 * n;
@@ -694,8 +725,8 @@ static void snd_init(void)
         s_wave[i].status = NDSP_WBUF_DONE;
     snd_out_set_sink(snd_sink, NULL);
     s_snd_on = 1;
-    printf("sound: ndsp, %d Hz stereo, %d fields queued at most\n",
-           SND_OUT_RATE, SND_BUFS);
+    printf("sound: ndsp, %d Hz stereo, %d buffers, stretched when the game is slow: %d\n",
+           SND_OUT_RATE, SND_BUFS, s_snd_stretch);
 }
 
 static void snd_exit(void)
@@ -1222,6 +1253,23 @@ static void report_gpu(const Snap *a, const Snap *b, const char *what,
                (unsigned long long)(b->pica.hle_culled - a->pica.hle_culled),
                (unsigned long long)(b->pica.hle_tclip - a->pica.hle_tclip),
                (unsigned long long)(b->pica.hle_tdrop - a->pica.hle_tdrop));
+    static uint32_t dry, added;
+    if (s_snd_dry != dry || s_snd_added != added) {
+        printf("  sound: fields that found the DSP without sound %lu, frames added %lu, since the last such line\n",
+               (unsigned long)(s_snd_dry - dry), (unsigned long)(s_snd_added - added));
+        dry = s_snd_dry;
+        added = s_snd_added;
+    }
+    static uint32_t locals;
+    if (vu_hle_stats.local != locals) {
+        printf("  batches with local lights: %lu since the last such line\n",
+               (unsigned long)(vu_hle_stats.local - locals));
+        locals = vu_hle_stats.local;
+    }
+    if (b->hw.tex_short != a->hw.tex_short || b->hw.tex_none != a->hw.tex_none)
+        printf("  out of memory for textures %s: %lu things let go, %lu drawn without theirs\n",
+               what, (unsigned long)(b->hw.tex_short - a->hw.tex_short),
+               (unsigned long)(b->hw.tex_none - a->hw.tex_none));
     if (b->pica.pool_models)
         printf("  model vertices with the GPU so far: %lu models, %lu vertices now, begun anew %lu times\n",
                (unsigned long)b->pica.pool_models, (unsigned long)b->pica.pool_verts,
@@ -1530,11 +1578,7 @@ static void pace_wait(void)
     if (s_snd_on) {
         /* the DSP's clock is not the CPU's: 1 % slower with the queue
          * full, so that no field is dropped */
-        int queued = 0;
-        for (int i = 0; i < SND_BUFS; i++)
-            queued += s_wave[i].status == NDSP_WBUF_QUEUED ||
-                      s_wave[i].status == NDSP_WBUF_PLAYING;
-        if (queued >= SND_BUFS - 1)
+        if (snd_queued() >= 2400)
             step += field / 100;
     }
     next += step;
@@ -1735,6 +1779,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 ygo_prof_at = (unsigned)atoi(line + 7);
             else if (!strncmp(line, "sndthread=", 10))
                 s_snd_thread = atoi(line + 10) != 0;
+            else if (!strncmp(line, "sndstretch=", 11))
+                s_snd_stretch = atoi(line + 11) != 0;
             else if (!strncmp(line, "gscore=", 7))
                 s_gss_want = atoi(line + 7) == 1 ? 1 : 2;
             else if (!strncmp(line, "vucore=", 7))
@@ -1875,7 +1921,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     if (hle_band != 1)
         printf("config: hleband %d (VU HLE batches drawn within %d times the target)\n", hle_band, hle_band);
     if (hle_test)
-        printf("config: hletest %d (VU HLE test: 1 no HLE draws, 2 no texgen, 3 no clipping, 4 batches leaving the target as packets, 5 minimal shader, 6 position-only vertices)\n", hle_test);
+        printf("config: hletest %d (VU HLE test: 1 no HLE draws, 2 no texgen, 3 no clipping, 4 batches leaving the target as packets, 5 minimal shader, 6 position-only vertices, 7 two infinite lights as local ones)\n", hle_test);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
     /* the VU1 chains the GPU draws itself (it clips: no clip check) */
     if (s_hw && want_hle) {

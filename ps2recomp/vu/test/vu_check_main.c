@@ -15,6 +15,7 @@
 #include <string.h>
 #include "vu_state.h"
 #include "vu_float.h"
+#include "vu_hle.h"
 
 static FILE *g_out;
 static uint32_t g_nkicks;
@@ -186,8 +187,20 @@ int main(int argc, char **argv)
      * both and compare, differences to stderr): the reference is the
      * recompiled code */
     vu_native_mode = getenv("VU_NATIVE") ? atoi(getenv("VU_NATIVE")) : 0;
+    /* VU_HLE=2: the chains vu_hle.c takes over against the microcode's
+     * packets (differences to stderr, the counts at the end); 3: taken */
+    vu_hle_mode = getenv("VU_HLE") ? atoi(getenv("VU_HLE")) : 0;
+    if (vu_hle_mode == 3) {     /* on, as the 3DS has it: for timing */
+        vu_hle_mode = 1;
+        vu_hle_clipcheck = vu_hle_flat = vu_hle_exact = 0;
+    }
     r = strcmp(argv[1], "float") == 0 ? run_float(in, out)
                                       : run_cases(in, out);
+    if (vu_hle_mode) {
+        printf("vu_hle: %u taken, %u checked, %u differ, %u declined (%u to be clipped)\n",
+               (unsigned)vu_hle_stats.runs, (unsigned)vu_hle_stats.checked, (unsigned)vu_hle_stats.mismatched,
+               (unsigned)vu_hle_stats.declined, (unsigned)vu_hle_stats.clipped);
+    }
     fclose(in);
     fclose(out);
     return r;

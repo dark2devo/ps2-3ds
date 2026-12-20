@@ -51,7 +51,9 @@ int vu_hle_pending;
 #define LIB_CONVERT   0x0c370u
 #define LIB_LIGHT     0x05de0u
 #define LIB_LIGHT4    0x05990u      /* LIGHT_INFINITE_4 */
+#define LIB_LIGHTL    0x08b00u      /* LIGHT_LOCAL_N_INFINITE_4_NOSPEC_SHARED */
 #define LIB_TRANS     0x007e0u      /* TRANS_MVP_SCALE */
+#define LIB_SETTRANS  0x00a20u      /* TRANS_SETCONVERT_MVP_SCALE */
 #define LIB_CONVTRANS 0x00c30u      /* TRANS_CONVERT_MVP_SCALE */
 #define LIB_MV        0x01010u
 #define LIB_MVN       0x00e60u
@@ -144,6 +146,47 @@ static void texgen(const VuHleBatch *b, const uint32_t *e, const uint32_t *n,
         st[l] = vu_xmadd(vu_xadd(0u, HALF), vu_xmul(m[l], HALF), P);
 }
 
+/* the material's colours times 255 (alpha 128), as LIGHT_LOCAL_N has them */
+static uint32_t mate255(const VuHlePar *p, uint32_t i, uint32_t l)
+{
+    return vu_xmul(p->mate[i][l], l < 3 ? F255 : 0x43000000u);
+}
+
+/* what LIGHT_LOCAL_N fills the colours with */
+static void local_base(VuHlePar *p)
+{
+    uint32_t l;
+    for (l = 0; l < 3; l++)
+        p->amb[l] = vu_xmadd(vu_xmul(mate255(p, 0, l), ONE), mate255(p, 1, l), p->mate[3][l]);
+    p->amb[3] = 0u;             /* the alpha is lcol[0].w */
+}
+
+/* its local lights on the colour C of a vertex (vu_native.c, the exact
+ * path of nat_light_local_n) */
+static void local_lights(const VuHlePar *p, const VuHleVtx *v, uint32_t C[3])
+{
+    uint32_t i, l, st;
+    for (i = 0; i < p->nloc; i++) {
+        const uint32_t (*L)[4] = p->loc[i];
+        uint32_t d[3], x[3], len, sq, at, q, a, dot, qa;
+        for (l = 0; l < 3; l++)
+            d[l] = vu_xsub(L[1][l], v->p[l]);
+        len = vu_efu(VU_EFU_ELENG, d, 2);
+        sq = vu_xmul(len, len);
+        at = vu_xmadd(vu_xmadd(vu_xmul(L[0][0], ONE), len, L[0][1]), sq, L[0][2]);
+        q = vu_xdiv(ONE, len, &st);
+        for (l = 0; l < 3; l++)
+            x[l] = vu_xmul(vu_xmul(d[l], q), v->n[l]);
+        a = vu_xmadd(vu_xmul(ONE, x[0]), ONE, x[1]);
+        dot = vu_fmax(vu_xmadd(a, ONE, x[2]), 0u);
+        qa = vu_xdiv(ONE, at, &st);
+        for (l = 0; l < 3; l++) {
+            a = vu_xmadd(vu_xmul(vu_xmul(mate255(p, 2, l), L[3][l]), dot), mate255(p, 1, l), L[2][l]);
+            C[l] = vu_xmadd(vu_xmul(a, qa), C[l], ONE);
+        }
+    }
+}
+
 static void chain_vertex(const VuHleBatch *b, const VuHleVtx *v, HV *o)
 {
     uint32_t C[4], D[4], M[4], La, L, q, st, F, l, e[4], ne[3];
@@ -159,6 +202,17 @@ static void chain_vertex(const VuHleBatch *b, const VuHleVtx *v, HV *o)
                             b->par->ldir[2][l], v->n[2]);
             M[l] = vu_fmax(D[l], 0u);
         }
+        if (k & VU_HLE_LOCAL) {
+            uint32_t cv[3];
+            memcpy(cv, b->par->amb, sizeof cv);
+            local_lights(b->par, v, cv);
+            for (l = 0; l < 3; l++) {
+                La = vu_xmadd(vu_xmadd(vu_xmadd(vu_xmul(b->par->lcol[0][l], M[0]), b->par->lcol[1][l], M[1]),
+                                       b->par->lcol[2][l], M[2]),
+                              b->par->lcol[3][l], M[3]);
+                o->c[l] = vu_fmin(vu_xmadd(La, cv[l], ONE), F255);
+            }
+        } else
         for (l = 0; l < 3; l++) {
             La = vu_xmadd(vu_xmadd(vu_xmadd(vu_xmul(b->par->lcol[0][l], M[0]), b->par->lcol[1][l], M[1]),
                                    b->par->lcol[2][l], M[2]),
@@ -364,6 +418,13 @@ void vu_hle_par_reset(void)
     par_kind = ~0u;
 }
 
+/* LIGHT_LOCAL_N's local lights (its loop runs at least once) */
+static uint32_t local_n(const uint32_t *m, uint32_t vi7)
+{
+    uint32_t n = (uint16_t)m[QWI(vi7)];
+    return (int16_t)n >= 1 ? n : 1u;
+}
+
 static void cap_params(VuHlePar *b, const uint32_t *m, unsigned kind, uint16_t vi7)
 {
     uint32_t l;
@@ -376,11 +437,29 @@ static void cap_params(VuHlePar *b, const uint32_t *m, unsigned kind, uint16_t v
     for (l = 0; l < 3; l++)
         cp4(b->nmat[l], m, 8u + l);
     cp4(b->cscale, m, 29);
-    for (l = 0; l < 3; l++)
-        cp4(b->ldir[l], m, vi7 + l);
-    for (l = 0; l < 4; l++)
-        cp4(b->lcol[l], m, vi7 + 6u + l);
-    cp4(b->amb, m, vi7 + 14u);
+    b->nloc = 0;
+    if (kind & VU_HLE_LOCAL) {
+        uint32_t i, q;
+        b->nloc = local_n(m, vi7);
+        q = vi7 + 6u + 5u * b->nloc;
+        for (l = 0; l < 3; l++)
+            cp4(b->mate[l], m, vi7 + 1u + l);
+        cp4(b->mate[3], m, vi7 + 5u);
+        for (i = 0; i < b->nloc; i++)
+            for (l = 0; l < 4; l++)
+                cp4(b->loc[i][l], m, vi7 + 6u + 5u * i + l);
+        for (l = 0; l < 3; l++)
+            cp4(b->ldir[l], m, q + l);
+        for (l = 0; l < 4; l++)
+            cp4(b->lcol[l], m, q + 3u + l);
+        local_base(b);
+    } else {
+        for (l = 0; l < 3; l++)
+            cp4(b->ldir[l], m, vi7 + l);
+        for (l = 0; l < 4; l++)
+            cp4(b->lcol[l], m, vi7 + 6u + l);
+        cp4(b->amb, m, vi7 + 14u);
+    }
     if (kind & VU_HLE_LMAT)
         memset(b->emis, 0, 16);
     else
@@ -402,13 +481,28 @@ static int par_eq(const uint32_t *a, const uint32_t *m, uint32_t qw, uint32_t n)
     return 1;
 }
 
+static int par_local_same(const uint32_t *m, uint16_t vi7)
+{
+    const VuHlePar *p = &par_sent;
+    uint32_t i, q = vi7 + 6u + 5u * p->nloc;
+    if (p->nloc != local_n(m, vi7) || !par_eq(p->mate[0], m, vi7 + 1u, 3) ||
+            !par_eq(p->mate[3], m, vi7 + 5u, 1) || !par_eq(p->ldir[0], m, q, 3) ||
+            !par_eq(p->lcol[0], m, q + 3u, 4))
+        return 0;
+    for (i = 0; i < p->nloc; i++)
+        if (!par_eq(p->loc[i][0], m, vi7 + 6u + 5u * i, 4))
+            return 0;
+    return 1;
+}
+
 static int par_same(const uint32_t *m, unsigned kind, uint16_t vi7)
 {
     const VuHlePar *p = &par_sent;
     return par_kind == kind &&
            par_eq(p->mat[0], m, (kind & VU_HLE_MV) ? 0u : 4u, 4) &&
            par_eq(p->cscale, m, 29, 1) && par_eq(p->vscale, m, 44, 2) &&
-           (!(kind & VU_HLE_LIGHT) ||
+           (!(kind & VU_HLE_LOCAL) || par_local_same(m, vi7)) &&
+           ((kind & (VU_HLE_LIGHT | VU_HLE_LOCAL)) != VU_HLE_LIGHT ||
             (par_eq(p->ldir[0], m, vi7, 3) && par_eq(p->lcol[0], m, vi7 + 6u, 4) &&
              par_eq(p->amb, m, vi7 + 14u, 1) &&
              ((kind & VU_HLE_LMAT) || par_eq(p->emis, m, vi7 + 15u, 1)))) &&
@@ -464,6 +558,17 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     if (kind & VU_HLE_ONE)
         ns = 1;
     if (sn < 1 || sn > 1000 || ns < 1 || ns > VU_HLE_MAXS)
+        return NULL;
+    if (kind & VU_HLE_LOCAL) {
+        /* it fills the colours in by fours before it reads the rest */
+        uint32_t c0 = col0 & 0x3ffu, c1 = c0 + ((uint32_t)(sn + 3) & ~3u);
+        uint32_t p0 = pos0 & 0x3ffu, n0 = nrm0 & 0x3ffu, nl = local_n(m, vi7);
+        if (nl > VU_HLE_MAXL || vi7 + 13u + 5u * nl > 1024u || c1 > 1024u ||
+                (c0 < p0 + (uint32_t)sn && p0 < c1) || (c0 < n0 + (uint32_t)sn && n0 < c1) ||
+                (c0 < vi7 + 13u + 5u * nl && vi7 < c1))
+            return NULL;
+    }
+    if ((kind & VU_HLE_SETC) && (m[QWI(27)] | m[QWI(27) + 1] | m[QWI(27) + 2] | m[QWI(27) + 3]) > 255u)
         return NULL;
     b = vu_hle_buf ? (VuHleBatch *)vu_hle_buf((uint32_t)(sizeof(VuHleBatch) + sizeof(VuHlePar)) + 16u * ns +
                                               (uint32_t)sizeof(VuHleVtx) * (uint32_t)sn + 16u)
@@ -521,7 +626,12 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     if ((pos0 & 0x3ffu) + nv <= 1024u && (nrm0 & 0x3ffu) + nv <= 1024u &&
             (col0 & 0x3ffu) + nv <= 1024u && (stq0 & 0x3ffu) + nv <= 1024u &&
             !(kind & VU_HLE_TEXMAT)) {
-        if (!cap_vtx(vt, m + QWI(pos0), m + QWI(nrm0),
+        if (kind & VU_HLE_SETC) {
+            uint32_t x = m[QWI(27)] | m[QWI(27) + 1] << 8 | m[QWI(27) + 2] << 16 | m[QWI(27) + 3] << 24;
+            cap_vtx(vt, m + QWI(pos0), m + QWI(nrm0), NULL, m + QWI(stq0), nv);
+            for (j = 0; j < nv; j++)
+                memcpy(vt[j].c, &x, 4);
+        } else if (!cap_vtx(vt, m + QWI(pos0), m + QWI(nrm0),
                      (kind & VU_HLE_LMAT) ? NULL : m + QWI(col0), m + QWI(stq0), nv))
             return NULL;
     } else
@@ -531,6 +641,8 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
         static const uint32_t c1[4] = { 1u, 1u, 1u, 1u };
         if (kind & VU_HLE_LMAT)
             c = c1;
+        if (kind & VU_HLE_SETC)
+            c = m + QWI(27);
         if ((c[0] | c[1] | c[2] | c[3]) > 255u)
             return NULL;
         vt[j].p[0] = p[0]; vt[j].p[1] = p[1]; vt[j].p[2] = p[2];
@@ -635,7 +747,8 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
     unsigned kind = 0;
     VuHleBatch *b;
     int clip = 0;
-    if ((lib_off != LIB_CONVERT && lib_off != LIB_CONVTRANS && lib_off != LIB_LIGHT4) || vu->data_mask != 0x3fffu || vu_hle_pending)
+    if ((lib_off != LIB_CONVERT && lib_off != LIB_CONVTRANS && lib_off != LIB_LIGHT4 &&
+         lib_off != LIB_LIGHTL && lib_off != LIB_SETTRANS) || vu->data_mask != 0x3fffu || vu_hle_pending)
         return 0;
     vi1 = vu->vi[1];
     for (j = 0; j < 10; j++) {
@@ -648,7 +761,11 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
     }
     if (lib_off == LIB_LIGHT4)
         kind |= VU_HLE_LIGHT | VU_HLE_LMAT;
-    if (lib_off == LIB_CONVTRANS) {
+    if (lib_off == LIB_LIGHTL)
+        kind |= VU_HLE_LIGHT | VU_HLE_LMAT | VU_HLE_LOCAL;
+    if (lib_off == LIB_SETTRANS)
+        kind |= VU_HLE_SETC;
+    if (lib_off == LIB_CONVTRANS || lib_off == LIB_SETTRANS) {
         /* converted and transformed already: the clip stage or on */
     } else if (L[k] == LIB_TRANS) {
         k++;
@@ -723,6 +840,7 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
         vu_hle_last.z31 = m[QWI(31) + 2];
     }
     vu_hle_stats.kind_runs[kind & 255u]++;
+    vu_hle_stats.local += (kind & VU_HLE_LOCAL) != 0;
     if (vu_hle_mode == 2) {
         /* the chain runs; its kicks are compared with these at the end */
         hlog[0].n = hlog[1].n = 0;
@@ -755,7 +873,7 @@ int vu_hle_model(VUState *vu, const VuHleTmpl *t, uint32_t top, uint32_t n,
     const unsigned kind = t->kind;
     VuHleBatch *b;
     uint32_t *tags, nv = 0, j;
-    if (vu_hle_mode != 1 || vu_hle_pending || (kind & (VU_HLE_ONE | VU_HLE_TEXMAT)) ||
+    if (vu_hle_mode != 1 || vu_hle_pending || (kind & (VU_HLE_ONE | VU_HLE_TEXMAT | VU_HLE_LOCAL | VU_HLE_SETC)) ||
             ((kind & VU_HLE_NRM) && vu_hle_exact) ||
             n < 1 || n > mdl->cnt || ns < 1 || ns > 16u || m[QWI(31) + 2] != t->z31)
         return 0;

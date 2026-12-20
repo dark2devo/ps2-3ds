@@ -76,6 +76,11 @@ void orig_0023cbf0(EECtx *ctx);
 void orig_0023d600(EECtx *ctx);
 void hle_0022d8e0(EECtx *ctx);
 void orig_0022d8e0(EECtx *ctx);
+/* hle_skin.c */
+void hle_0023f780(EECtx *ctx);
+void hle_0023fc10(EECtx *ctx);
+void orig_0023f780(EECtx *ctx);
+void orig_0023fc10(EECtx *ctx);
 /* hooks.c */
 void hle_0028b9a0(EECtx *ctx);
 void hle_0028b9e8(EECtx *ctx);

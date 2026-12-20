@@ -451,6 +451,25 @@ empty tag (qword 73). CULL_BACKFACE leaves a strip's triangle i when (-1)^i
 times its area in x/w, y/w is not negative; the 3DS swaps the odd
 triangles' vertices and sets the PICA's culling.
 
+LIGHT_LOCAL_N_INFINITE_4_NOSPEC_SHARED (`VU_HLE_LOCAL`, with `_LIGHT` and
+`_LMAT`) starts one like LIGHT_INFINITE_4: the attack scene's monsters, 95 %
+of VU1's time there. BLEND_* before it stays a native module. Qword 75.z = p:
+p.x the number of local lights L, p+1..3 the material's emissive, ambient and
+diffuse, p+5 the scene's ambient, five qwords a light from p+6 (attenuation,
+position, ambient, diffuse, unused), then the infinite lights' 3 directions
+and 4 colours. The colour starts from emissive + ambient * scene (times 255),
+each local light adds (diffuse max(d.n, 0) + ambient) / (a0 + a1 |d| +
+a2 |d|^2), and the infinite lights as elsewhere. Declined: over 4 local
+lights (the game has 2), colours that overlap the positions, normals or
+parameters. TRANS_SETCONVERT_MVP_SCALE (0x00a20, `VU_HLE_SETC`) is
+TRANS_CONVERT_MVP_SCALE with qword 27 as every vertex's colour. **Checked**
+2026-12-20 on the 6 000 programs recorded in that scene: 2 600 chains
+compared, 0 differences; the other 2 397 reach the clip stage, which the 3DS
+does itself. `VU_HLE=2 vu_check cases FILE OUT` repeats it, `VU_HLE=3` takes
+the chains as the 3DS does. Programs changed at random (fz.rec) give 10
+differences, from kinds 20 and 32 and the same ones before this change:
+colours over 255, which the game does not have.
+
 Where the batch goes (`gsvu.c`, record `R_HLE` on the VU thread's queue):
 `gs_hw_hle_hook` if a GPU back end draws it itself, else `vu_hle_build`,
 which makes the packets the chain would have kicked with the fast mode's

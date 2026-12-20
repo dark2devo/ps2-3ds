@@ -134,6 +134,8 @@ static TexEntry tc[TC_N];
 static u64 tc_tick;
 static size_t tc_bytes;
 u64 gs_tc_texels;
+u32 gs_tc_short, gs_tc_fails;
+int (*gs_tc_make_room)(void);
 
 static int psm_size(int psm)
 {
@@ -248,8 +250,19 @@ const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h)
         if (!victim) return NULL;
         tc_free(victim);
     }
-    e->data = malloc(bytes);
-    if (!e->data) return NULL;
+    /* out of memory (run 36: the text drawn as grey boxes): what is kept
+     * here goes first, then what the back end keeps besides */
+    while (!(e->data = malloc(bytes))) {
+        victim = NULL;
+        for (i = 0; i < TC_N; i++)
+            if (tc[i].data && (!victim || tc[i].used < victim->used)) victim = &tc[i];
+        if (victim) tc_free(victim);
+        else if (!gs_tc_make_room || !gs_tc_make_room()) {
+            gs_tc_fails++;
+            return NULL;
+        }
+        gs_tc_short++;
+    }
     tc_bytes += bytes;
     e->bp = bp; e->bw = bw; e->psm = psm; e->tw = tw; e->th = th;
     e->size = size;

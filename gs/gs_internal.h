@@ -226,6 +226,10 @@ typedef struct TexEntry {
 const TexEntry *gs_tc_get(int psm, u32 bp, u32 bw, int w, int h);
 /* texels gs_tc_get has read out of the swizzled memory (its misses) */
 extern u64 gs_tc_texels;
+/* malloc failing in gs_tc_get: things let go for room, textures not read
+ * at all; and where more room can be made (0: none left) */
+extern u32 gs_tc_short, gs_tc_fails;
+extern int (*gs_tc_make_room)(void);
 
 /* gs_hw.c: the hardware back end's front end (gs_hw.h) */
 extern int gs_hw_on;

@@ -131,6 +131,7 @@ static int s_hloc;                         /* location of "cm" */
 static int s_hgen = -1;                    /* the bool "texgen" */
 static int s_hle_gen;                      /* what it holds */
 static float s_hle_u[HLE_NU][4];
+static float s_hu[HLE_NU][4];              /* the uniforms of the batch (hle_params) */
 static u64 s_hle_batches, s_hle_verts, s_hle_fallback, s_hle_unif;
 static C3D_BufInfo s_buf[NSEG];       /* one per arena segment */
 static C3D_RenderTarget *s_top;
@@ -933,6 +934,52 @@ static int hle_big(const uint32_t *w, int n)
     return 0;
 }
 
+/* the local lights of VU_HLE_LOCAL in the shader's uniforms: attenuation,
+ * position, diffuse and ambient (the material's in them, 0..255) each */
+static int s_lloc = -1, s_lbool[VU_HLE_MAXL];
+static float s_lu[4 * VU_HLE_MAXL][4];
+static int s_ln;                           /* how many lights s_lu has */
+
+static void hle_locals(const VuHleBatch *b)
+{
+    const VuHlePar *p = b->par;
+    s_ln = (b->kind & VU_HLE_LOCAL) ? (int)p->nloc : 0;
+    for (int i = 0; i < s_ln; i++)
+        for (int l = 0; l < 4; l++) {
+            float f = l < 3 ? 255.0f : 0.0f;
+            s_lu[4 * i][l] = l < 3 ? fbits(p->loc[i][0][l]) : 0.0f;
+            s_lu[4 * i + 1][l] = l < 3 ? fbits(p->loc[i][1][l]) : 0.0f;
+            s_lu[4 * i + 2][l] = l < 3 ? fbits(p->mate[2][l]) * f * fbits(p->loc[i][3][l]) : 0.0f;
+            s_lu[4 * i + 3][l] = l < 3 ? fbits(p->mate[1][l]) * f * fbits(p->loc[i][2][l]) : 0.0f;
+        }
+    if (s_hle_test == 7 && s_lloc >= 0 && (b->kind & VU_HLE_LMAT) && !s_ln) {
+        /* a test of the local lights where there are none: the infinite
+         * lights 0 and 1 as local ones very far away, with half of the
+         * ambient each, one's attenuation constant and the other's by the
+         * distance: the picture must stay the same */
+        const float far = 100000.0f;
+        s_ln = 2;
+        memset(s_lu, 0, sizeof s_lu);
+        s_lu[0][0] = 1.0f;
+        s_lu[4][1] = 1.0f / far;
+        for (int i = 0; i < 2; i++) {
+            float d[3], n = 0.0f;
+            for (int l = 0; l < 3; l++) {
+                d[l] = fbits(p->ldir[l][i]);
+                n += d[l] * d[l];
+            }
+            n = n > 0.0f ? sqrtf(n) : 0.0f;
+            for (int l = 0; l < 3; l++) {
+                s_lu[4 * i + 1][l] = n > 0.0f ? d[l] / n * far : l ? 0.0f : far;
+                s_lu[4 * i + 2][l] = n * fbits(p->lcol[i][l]);
+                s_lu[4 * i + 3][l] = 0.5f * fbits(p->amb[l]);
+                s_hu[7 + i][l] = 0.0f;
+                s_hu[11][l] = 0.0f;
+            }
+        }
+    }
+}
+
 /* the shader's uniforms for batch b drawn with state s, into u */
 static void hle_compute(const VuHleBatch *b, const GSHwState *s, const GSHwHleInfo *h,
                         float u[HLE_NU][4])
@@ -1196,8 +1243,12 @@ static u32 s_hu_serial;                 /* new with every change of s_hu (hle_pa
 static void hle_uniforms(const float u[HLE_NU][4], int gen)
 {
     static u32 serial;      /* s_hu's when it was last put here */
+    static float lput[4 * VU_HLE_MAXL][4];      /* the lights that are there */
+    static int ln = -1;
     if (s_hle_uok && s_hle_gen == gen &&
-        (serial == s_hu_serial || !memcmp(u, s_hle_u, sizeof s_hle_u))) {
+        (serial == s_hu_serial ||
+         (ln == s_ln && !memcmp(u, s_hle_u, sizeof s_hle_u) &&
+          (!s_ln || !memcmp(lput, s_lu, sizeof lput[0] * 4u * (u32)s_ln))))) {
         serial = s_hu_serial;
         return;
     }
@@ -1207,6 +1258,13 @@ static void hle_uniforms(const float u[HLE_NU][4], int gen)
         *C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, s_hloc + i, 1) =
             FVec4_New(u[i][0], u[i][1], u[i][2], u[i][3]);
     C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_hgen, gen && s_hle_test != 2);
+    for (int i = 0; i < 4 * s_ln; i++)
+        *C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, s_lloc + i, 1) =
+            FVec4_New(s_lu[i][0], s_lu[i][1], s_lu[i][2], s_lu[i][3]);
+    for (int i = 0; s_lloc >= 0 && i < (int)VU_HLE_MAXL; i++)
+        C3D_BoolUnifSet(GPU_VERTEX_SHADER, s_lbool[i], i < s_ln);
+    memcpy(lput, s_lu, sizeof lput);
+    ln = s_ln;
     memcpy(s_hle_u, u, sizeof s_hle_u);
     s_hle_gen = gen;
     s_hle_uok = 1;
@@ -1222,6 +1280,8 @@ static int hle_params_big(const VuHleBatch *b)
            hle_big(p->vscale, 4) || hle_big(p->voff, 4) ||
            ((k & VU_HLE_LIGHT) && (hle_big(&p->ldir[0][0], 12) || hle_big(&p->lcol[0][0], 16) ||
                                    hle_big(p->amb, 4) || hle_big(p->emis, 4))) ||
+           ((k & VU_HLE_LOCAL) && (s_lloc < 0 || hle_big(&p->mate[0][0], 16) ||
+                                   hle_big(&p->loc[0][0][0], 16 * (int)p->nloc))) ||
            ((k & VU_HLE_FOG) && hle_big(p->fog, 4)) ||
            ((k & VU_HLE_MV) && hle_big(&p->mp[0][0], 16)) ||
            ((k & VU_HLE_TEXGEN) && (hle_big(&p->nmat[0][0], 12) || hle_big(&p->tgm[0][0], 16))) ||
@@ -1231,7 +1291,6 @@ static int hle_params_big(const VuHleBatch *b)
 /* b's uniforms in s_hu; 0 if the GPU cannot take its parameters. Most
  * batches have the parameters of the one before (VuHlePar's serial): then
  * s_hu holds them already. */
-static float s_hu[HLE_NU][4];
 static struct {
     int ok;
     float ofx, ofy, zscale, sx, sy, w, h;
@@ -1251,6 +1310,7 @@ static int hle_params(const VuHleBatch *b, const GSHwState *s, const GSHwHleInfo
     if (hle_params_big(b))
         return 0;
     hle_compute(b, s, h, s_hu);
+    hle_locals(b);
     s_hu_serial++;
     s_hup.serial = b->par->serial;
     s_hup.kind = b->kind;
@@ -1950,6 +2010,14 @@ int gs_pica_init(int res_full, int texmax)
             AttrInfo_AddLoader(&s_hattr, 3, GPU_FLOAT, 3);           /* S, T, R */
         }
         s_hgen = shaderInstanceGetUniformLocation(s_hprog.vertexShader, "texgen");
+        s_lloc = shaderInstanceGetUniformLocation(s_hprog.vertexShader, "loc");
+        for (int i = 0; i < (int)VU_HLE_MAXL; i++) {
+            char nm[8];
+            snprintf(nm, sizeof nm, "loc%d", i);
+            s_lbool[i] = shaderInstanceGetUniformLocation(s_hprog.vertexShader, nm);
+            if (s_lbool[i] < 0)
+                s_lloc = -1;        /* such batches as packets */
+        }
         /* hle_uniforms writes the vectors in a row from "cm" */
         if (shaderInstanceGetUniformLocation(s_hprog.vertexShader, "tg") != s_hloc + HLE_NU - 3)
             s_hloc = -1;

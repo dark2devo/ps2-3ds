@@ -64,3 +64,5 @@
 0023d600  # a colour between two keys (hle_anim.c)
 0022d8e0  # a keyframe path's matrix, kept (hle_anim.c)
 001d9f90  # a matrix copied (hle_vu0.c)
+0023f780  # skinning, several bones a vertex (hle_skin.c)
+0023fc10  # skinning, one bone a vertex (hle_skin.c)

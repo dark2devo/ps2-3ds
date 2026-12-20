@@ -241,6 +241,8 @@ typedef struct GSHwStats {
     uint64_t tex_hit_trx;      /* of tex_hit_content: by the hash of the
                                 * transfer that wrote it (no compare) */
     uint64_t tex_miss_new, tex_miss_stale, tex_miss_pal;
+    /* out of memory: things let go for a texture; drawn without theirs */
+    uint32_t tex_short, tex_none;
     uint64_t tex_hashes, tex_hash_bytes, tex_compares, tex_compare_bytes, tex_compare_fails;
     uint64_t tex_texels, tex_raw_texels;
     /* with gs_hw_set_clock: clock ticks in the texture path by part */

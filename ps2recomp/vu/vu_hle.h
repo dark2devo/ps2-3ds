@@ -40,7 +40,11 @@ extern "C" {
  *   [FOG_LINEAR]                                   VU_HLE_FOG
  *   VIEWPORT_KICK_END_ARRAY, EXECUTE_ENDSTAGE
  *   or, for one strip, CLIP_TRIANGLESTRIP and VIEWPORT_KICK_END in the places
- *   of the two _ARRAYs                             VU_HLE_ONE */
+ *   of the two _ARRAYs                             VU_HLE_ONE
+ * LIGHT_LOCAL_N_INFINITE_4_NOSPEC_SHARED starts a chain as LIGHT_INFINITE_4
+ * does (VU_HLE_LOCAL; the monsters of the attack scene, after BLEND_* or
+ * with vertices the EE skinned), and TRANS_SETCONVERT_MVP_SCALE one as
+ * TRANS_CONVERT_MVP_SCALE (VU_HLE_SETC) */
 enum {
     VU_HLE_LIGHT  = 1,      /* 4 infinite lights on the colours */
     VU_HLE_MV     = 2,      /* eye = mat * p, clip = mp * eye (else clip = mat * p) */
@@ -53,6 +57,9 @@ enum {
                                lcol[0].w; the vertices' c are 1 */
     VU_HLE_ONE    = 256,    /* one strip of all the vertices, its tag at qword 24;
                                every vertex as an _ARRAY strip's odd ones */
+    VU_HLE_LOCAL  = 512,    /* with LIGHT and LMAT: local lights too, amb what
+                               the colour starts from */
+    VU_HLE_SETC   = 1024,   /* the vertices' c are all qword 27 */
     VU_HLE_CULL   = 128     /* back faces not drawn: a strip's triangle i is
                                where (-1)^i * (its area in x/w, y/w) < 0 */
 };
@@ -61,6 +68,7 @@ enum {
 
 #define VU_HLE_MAXV 1024u
 #define VU_HLE_MAXS 64u
+#define VU_HLE_MAXL 4u         /* local lights; the game has 2 */
 
 /* one vertex as unpacked: position and normal (float bits), the colour
  * (the unpacked integers, 0..255), S, T and the third texture word (float
@@ -88,7 +96,12 @@ typedef struct VuHlePar {
     uint32_t tmat[4][4];     /* qwords 16..19: the texture matrix */
     uint32_t tgm[4][4];      /* qwords 20..23: TEXGEN_SPHERICAL's matrix */
     uint32_t ctag[4];        /* VU_HLE_CULL: qword 25, a triangle's GIF tag */
-    uint32_t serial, pad[3]; /* the receiver's: new with every set of them */
+    uint32_t mate[4][4];     /* VU_HLE_LOCAL: the material's emissive, ambient
+                                and diffuse, the scene's ambient */
+    uint32_t loc[VU_HLE_MAXL][4][4];   /* a light's attenuation, position,
+                                ambient, diffuse */
+    uint32_t serial;         /* the receiver's: new with every set of them */
+    uint32_t nloc, pad[2];   /* local lights */
 } VuHlePar;
 
 /* a model whose vertices are kept (gsvu.c, VtMdl) */
@@ -138,6 +151,7 @@ typedef struct VuHleStats {
     uint32_t runs, verts;            /* taken over */
     uint32_t declined, clipped;      /* declined; of which the clip stage would clip */
     uint32_t flat;                   /* 2D batches left to the microcode */
+    uint32_t local;                  /* taken, with local lights (VU_HLE_LOCAL) */
     uint32_t checked, mismatched;
     uint32_t kind_runs[256];         /* taken (or checked), by kind */
 } VuHleStats;

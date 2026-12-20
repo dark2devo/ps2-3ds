@@ -2677,3 +2677,49 @@ route with the profiler on, `cdasync=0` -> 1: seconds with a picture of 100 ms
 or more 40 -> 34, the whole route 160 -> 145 s, the battle 46.4 -> 47.1
 vsync/s; with `cdasync=0` the 11 screenshots are the old build's. Not yet
 measured on the console.
+
+### Run 36 (console, 35ead9c): the attack scenes are the VU thread
+
+A: the normal build, 1171 s, mean 44.7 vsync/s; B: the profiling build with
+23 marks (21 files: marks 14 and 18 fell inside the recordings of 13 and 17).
+Both ended with exit code 0, B in the middle of an attack.
+
+* **Attacks**: 17-45 vsync/s. The VU thread is 80-91 % busy, the main thread
+  waits for it 25-69 % of the time, the GPU is 10-20 % busy. Of VU1's cycles
+  in the recorded scene 95 % are one chain that vu_hle.c did not take over:
+  LIGHT_LOCAL_N_INFINITE_4_NOSPEC_SHARED with two local lights
+  (`YGO_VU_CHAINS=1` in a VU_PROFILE build lists the chains). The main
+  thread's own work there is the skinning, 0023f780 17 % and 0023fc10 4 %.
+* **Text as grey boxes** (B): malloc failed for the texture's copy in main
+  memory, and the text was drawn without it. The profiling build has ~5 MB
+  less to give.
+* **Music stutter in the area selection**, at 94 % speed: a field of sound is
+  mixed a vsync, so below 100 % the DSP ran dry every few fields.
+* **Monster selection starts with a picture of 400-500 ms**: 10 MB of
+  textures in two seconds. A megabyte made costs 41 ms on the console (read
+  10, convert 5, fill and mipmaps 25-27). Still open.
+
+Changes:
+
+* The chain with local lights goes to the GPU (`VU_HLE_LOCAL`,
+  vu-microcode.md; four lights at most in gs_pica_hle.v.pica). Under qemu-arm
+  with the 3DS's settings the 6000 recorded programs take 0.37 s in place of
+  0.84 s, reading the file included; 4997 of them go to the GPU, 323 did.
+  `hletest=7` draws two infinite lights of the other chains as local ones:
+  the screenshots differ by 3 of 255 at most. Not seen: the real chain on a
+  GPU, as no route gets to an attack.
+* The skinning in hle_skin.c, VFP vectors, bones of weight 0 left out.
+  `PS2RT_HLE_CHECK=skin` compares with the originals; 60 000 random calls and
+  2.6 M vertices, 0 differ.
+* Out of memory for a texture: the least recently used go and it is tried
+  again. The battle route with every third allocation refused draws the
+  same 3279 pictures. "out of memory for textures" in the log counts it.
+* The sound is stretched when the game is slow (snd_stretch.h;
+  `sndstretch=0` turns it off): 10-30 ms repeated where they match, the same
+  pitch. Azahar, the battle route at real pace: fields that found the DSP
+  without sound 1725 -> 46, the same speed and pictures.
+  At full speed the samples pass unchanged.
+
+Checked: the PC's battle route, 3279 pictures as before; Azahar, 11
+screenshots as the old build's, battle 46.1 vsync/s as before (it has no such
+chain). Not yet measured on the console.

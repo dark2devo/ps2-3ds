@@ -4107,7 +4107,7 @@ static void vt_ref(const QHdr *h)
         }
 #endif
         if (learn && vu_hle_stats.runs == runs + 1u && kicks_queued == kicks &&
-            !(vu_hle_last.kind & (VU_HLE_NRM | VU_HLE_TEXMAT)) && tm_same(w)) {
+            !(vu_hle_last.kind & (VU_HLE_NRM | VU_HLE_TEXMAT | VU_HLE_LOCAL | VU_HLE_SETC)) && tm_same(w)) {
             uint32_t i = tm_n < TM_MAX ? tm_n++ : tm_next++ % TM_MAX;
             tm[i].h = vu_hle_last;
             tm[i].call = r->mdl->call;

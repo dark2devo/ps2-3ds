@@ -12,6 +12,9 @@
 ;             L = amb + sum max(D, 0).l * lcol_l, O = min(L*C + emis, 255)
 ;             with O.w = min(C.w, 255), times csc (the colour scale / 255);
 ;             no light: ldir, lcol, emis 0 and amb 1
+;             LIGHT_LOCAL_N (locN: light N there): L += (dif max(d.n/|d|, 0)
+;             + amb) / (att . (1, |d|, |d|^2)), d = pos - p; loc[4N..] =
+;             att, pos, dif, amb
 ;   S, T      texgen: the eye position e = em * (p, 1) and normal
 ;             ne = nm * n, r = (e - 2 ne (ne.e)) / |e|, m = tg * (r, 1),
 ;             S, T = 0.5 + 0.5 m.xy / |m + (0, 0, 1)|;
@@ -31,7 +34,12 @@
 .fvec em[3]
 .fvec nm[3]
 .fvec tg[3]
+.fvec loc[16]
 .bool texgen
+.bool loc0
+.bool loc1
+.bool loc2
+.bool loc3
 .constf hk(0.0, 1.0, 255.0, 0.5)
 .constf hk2(-2.0, 0.0, 0.0, 0.0)
 .out outpos position
@@ -61,6 +69,74 @@
     mad r3, r2.yyyy, lcol[1], r3
     mad r3, r2.zzzz, lcol[2], r3
     mad r3, r2.wwww, lcol[3], r3
+    ifu loc0
+        add r6.xyz, loc[1], -r0
+        dp3 r7.x, r6, r6
+        rsq r7.y, r7.x
+        mul r7.z, r7.x, r7.y
+        mov r8.x, hk.y
+        mov r8.y, r7.z
+        mov r8.z, r7.x
+        dp3 r8.w, loc[0], r8
+        rcp r8.w, r8.w
+        dp3 r9.x, r6, innrm
+        mul r9.x, r7.y, r9.x
+        max r9.x, hk.x, r9.x
+        mov r10.xyz, loc[3]
+        mad r10.xyz, r9.xxxx, loc[2], r10
+        mad r3.xyz, r10, r8.wwww, r3
+    .end
+    ifu loc1
+        add r6.xyz, loc[5], -r0
+        dp3 r7.x, r6, r6
+        rsq r7.y, r7.x
+        mul r7.z, r7.x, r7.y
+        mov r8.x, hk.y
+        mov r8.y, r7.z
+        mov r8.z, r7.x
+        dp3 r8.w, loc[4], r8
+        rcp r8.w, r8.w
+        dp3 r9.x, r6, innrm
+        mul r9.x, r7.y, r9.x
+        max r9.x, hk.x, r9.x
+        mov r10.xyz, loc[7]
+        mad r10.xyz, r9.xxxx, loc[6], r10
+        mad r3.xyz, r10, r8.wwww, r3
+    .end
+    ifu loc2
+        add r6.xyz, loc[9], -r0
+        dp3 r7.x, r6, r6
+        rsq r7.y, r7.x
+        mul r7.z, r7.x, r7.y
+        mov r8.x, hk.y
+        mov r8.y, r7.z
+        mov r8.z, r7.x
+        dp3 r8.w, loc[8], r8
+        rcp r8.w, r8.w
+        dp3 r9.x, r6, innrm
+        mul r9.x, r7.y, r9.x
+        max r9.x, hk.x, r9.x
+        mov r10.xyz, loc[11]
+        mad r10.xyz, r9.xxxx, loc[10], r10
+        mad r3.xyz, r10, r8.wwww, r3
+    .end
+    ifu loc3
+        add r6.xyz, loc[13], -r0
+        dp3 r7.x, r6, r6
+        rsq r7.y, r7.x
+        mul r7.z, r7.x, r7.y
+        mov r8.x, hk.y
+        mov r8.y, r7.z
+        mov r8.z, r7.x
+        dp3 r8.w, loc[12], r8
+        rcp r8.w, r8.w
+        dp3 r9.x, r6, innrm
+        mul r9.x, r7.y, r9.x
+        max r9.x, hk.x, r9.x
+        mov r10.xyz, loc[15]
+        mad r10.xyz, r9.xxxx, loc[14], r10
+        mad r3.xyz, r10, r8.wwww, r3
+    .end
     mad r4, r3, inclr, emis
     mov r4.w, inclr.w
     min r4, hk.zzzz, r4

@@ -29,6 +29,11 @@ console, [AZ] in Azahar only. Details: `docs/ygo/perf.md`, `3ds.md`, `gs.md`,
 - **Profiling costs**: `svcGetSystemTick` is a system call; thousands a frame
   distort the result. Bench with profiling off.
 - **Pace the game** to 59.94 Hz, or menus run at 500 % and the sound stutters.
+- **Sound made per game frame runs dry whenever the game is slow**, at 94 %
+  too. Stretch it at the same pitch (snd_stretch.h): repeat 10-30 ms where it
+  matches, cross-faded.
+- **malloc fails late in a session**: every texture path needs a "free the
+  oldest and try again", or text turns into grey boxes [HW].
 - **Limit how far it runs ahead** of the drawing (4 vsyncs here): deep queues
   mean late buttons, and data overwritten before it is drawn.
 - FPSCR is per thread: set RunFast (and the rounding) in each.

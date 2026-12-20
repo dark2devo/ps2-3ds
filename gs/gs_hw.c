@@ -352,6 +352,18 @@ static void tex_drop(HwTex *e)
     ht_sig[e - ht] = ht_tsig[e - ht] = 0;
 }
 
+/* gs_tc_get out of memory: the least recently used texture with a copy of
+ * its blocks goes (0: none left) */
+static int tex_make_room(void)
+{
+    HwTex *v = NULL;
+    for (int i = 0; i < NHT; i++)
+        if (ht[i].copy && (!v || ht[i].used < v->used)) v = &ht[i];
+    if (!v) return 0;
+    tex_drop(v);
+    return 1;
+}
+
 /* The 256-byte blocks a texture's level 0 reads, in a fixed order. Every
  * swizzle adds BP to an offset that depends on (PSM, BW, x, y) only
  * (gs_internal.h, gs_a32...gs_a4), so a texel at (x, y) is byte
@@ -614,6 +626,7 @@ static void *texture(u64 t0)
     else st.tex_miss_pal++;
     {
         u64 rt0 = gs_tc_texels;
+        gs_tc_make_room = tex_make_room;
         raw = gs_tc_get(psm, bp, bw, w, h);
         st.tex_raw_texels += gs_tc_texels - rt0;
     }
@@ -626,7 +639,9 @@ static void *texture(u64 t0)
     kept = gs_hw_tex_bytes ? gs_hw_tex_bytes(w, h) : n * 4;
     if (scratch_n < n) {
         free(scratch);
-        scratch = (u32 *)malloc((size_t)n * 4);
+        do
+            scratch = (u32 *)malloc((size_t)n * 4);
+        while (!scratch && tex_make_room());
         scratch_n = scratch ? n : 0;
         if (!scratch) return NULL;
     }
@@ -1486,6 +1501,8 @@ int gs_hw_active(void) { return gs_hw_on; }
 const GSHwStats *gs_hw_stats(void)
 {
     approx_count();
+    st.tex_short = gs_tc_short;
+    st.tex_none = gs_tc_fails;
     return &st;
 }
 void gs_hw_set_log(gs_hw_log_fn fn) { logfn = fn; }
