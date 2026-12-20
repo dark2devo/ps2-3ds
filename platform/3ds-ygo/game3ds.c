@@ -1784,6 +1784,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     gfxSetDoubleBuffering(GFX_TOP, true);
     memset(&cfg, 0, sizeof cfg);
     cfg.vram_end = 0x8000;
+    cfg.wide = 1.25f;                   /* 400 pixels to 320 */
     cfg.disc_dir = disc_dir;
     cfg.on_frame = on_frame;
     cfg.pad_read = pad_read;
@@ -1830,6 +1831,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * "step=auto|0|N": vsyncs a game frame (step_auto);
      * "texroom=0": the PS2's 4 MB of GS memory for the textures, not 8
      * (hle_draw.c, "More room for textures");
+     * "wide=0": the 4:3 picture, not the whole top screen (gs_pica.c,
+     * "The whole top screen");
      * "pace=0": no limit at 100 % speed; "ahead=N": the game at most N
      * vsyncs ahead of the GS stage (default 4, 0 no limit);
      * "texlazy=0": prepared transfers are copied into VRAM at once; */
@@ -1875,6 +1878,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 s_step_auto = !strncmp(line + 5, "auto", 4);
                 cfg.step_fields = s_step_auto ? 0 : (uint32_t)atoi(line + 5);
             }
+            else if (!strncmp(line, "wide=0", 6))
+                cfg.wide = 0.0f;
             else if (!strncmp(line, "texroom=0", 9))
                 cfg.vram_end = 0;
             else if (!strncmp(line, "ahead=", 6))
@@ -2005,6 +2010,10 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     if (hle_test)
         printf("config: hletest %d (VU HLE test: 1 no HLE draws, 2 no texgen, 3 no clipping, 4 batches leaving the target as packets, 5 minimal shader, 6 position-only vertices, 7 two infinite lights as local ones)\n", hle_test);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
+    if (!s_hw)
+        cfg.wide = 0.0f;
+    gs_pica_set_wide(cfg.wide > 0.0f);
+    printf("picture: %s\n", cfg.wide > 0.0f ? "the whole top screen" : "4:3");
     /* the VU1 chains the GPU draws itself (it clips: no clip check) */
     if (s_hw && want_hle) {
         vu_hle_mode = 1;

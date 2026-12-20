@@ -149,6 +149,9 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   behind, a game frame takes three vsyncs instead of two, so the game keeps
   its speed at 20 pictures a second; `step=0` turns it off (`perf.md`,
   "Three fields a frame").
+* **The whole top screen** (on by default): the 3D scenes 400 x 240 with 1.25
+  times as wide a view, menus and text 4:3 in the middle; `wide=0` is the 4:3
+  picture (`perf.md`, "The whole top screen").
 * **More room for textures** (on by default): the GS's memory is 8 MB and the
   game's textures stay in it; `texroom=0` gives them the PS2's 4 MB (`perf.md`,
   "More room for textures").

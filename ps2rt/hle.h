@@ -72,6 +72,8 @@ void orig_0025c270(EECtx *ctx);
 void hle_00240a10(EECtx *ctx);
 void orig_00240a10(EECtx *ctx);
 void orig_002515f0(EECtx *ctx);
+void hle_002b3060(EECtx *ctx);
+void orig_002b3060(EECtx *ctx);
 /* hle_anim.c */
 void hle_0023c4b0(EECtx *ctx);
 void hle_0023c820(EECtx *ctx);

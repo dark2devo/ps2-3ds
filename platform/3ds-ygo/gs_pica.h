@@ -51,6 +51,7 @@ void gs_pica_stats_reset_max(void);
  * gs_pica_init) */
 void gs_pica_set_mip(int on);
 void gs_pica_set_pool(int on);      /* kept models drawn from the GPU's copy */
+void gs_pica_set_wide(int on);      /* the whole top screen, before any target */
 void gs_pica_set_kick(int draws);   /* a piece of the frame to the GPU every N draws */
 /* hardware tests of the VU HLE path: 1 its draws left out, 2 texgen off,
  * 3 no clipping to the target, 4 batches leaving the target as packets */

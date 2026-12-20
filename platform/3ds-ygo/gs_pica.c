@@ -55,6 +55,7 @@ extern const u32 gs_pica_shbin_size;
  * 0.5 x 240/448 -- the 320x240 picture area's own pixels; full, 512x512 at
  * 0.8 x 1 */
 static int s_rt_w = 512, s_rt_h = 256, s_res_full;
+static int s_wide;                      /* gs_pica_set_wide */
 static int s_texmax;                   /* textures above this are downsampled */
 static int s_mip = 1;                  /* mipmaps for the game's textures */
 static int s_hle_test;                  /* gs_pica_set_hle_test */
@@ -80,6 +81,8 @@ typedef GSHwOutVertex PV;   /* x, y, z, w; r, g, b, a; f, pad; s, t */
 
 typedef struct PDepth { void *buf; } PDepth;
 typedef struct PTarget {
+    int bars, shown;            /* a 4:3 backdrop in it (wide_2d); presented */
+    int over, sky;              /* 3D batches drawn over that; it was widened */
     u32 fbp;                           /* the GS key (diagnostics) */
     C3D_Tex tex;
     C3D_RenderTarget *rt;
@@ -180,6 +183,7 @@ static u64 s_mip_short;                /* and without, linear memory short */
 static u64 s_mip_draws[2];             /* draws with them: level 0 only, all levels */
 
 void gs_pica_set_pool(int on) { s_pool = on; }
+void gs_pica_set_wide(int on) { s_wide = on; }
 void gs_pica_set_kick(int draws) { s_kick_every = draws < 1 ? 1 : draws; }
 
 /* ---- tiling ---- */
@@ -519,8 +523,9 @@ static void *be_target_create(uint32_t fbp, uint32_t fbw, int psm)
         t->sx = gw > s_rt_w ? (float)s_rt_w / (float)gw : 1.0f;
         t->sy = 1.0f;
     } else {
-        /* the picture area's 320x240 from the GS's 640x448 */
-        t->sx = gw > 320 ? 320.0f / (float)gw : 1.0f;
+        /* the picture area's 320x240 (wide: 400x240) from the GS's 640x448 */
+        float pw = s_wide ? 400.0f : 320.0f;
+        t->sx = (float)gw > pw ? pw / (float)gw : 1.0f;
         t->sy = 240.0f / 448.0f;
     }
     C3D_TexSetFilter(&t->tex, GPU_LINEAR, GPU_LINEAR);
@@ -833,8 +838,95 @@ static void clip_commit(int ni)
     s_iused += ni;
 }
 
+/* ---- The whole top screen ----
+ * With gs_pica_set_wide the GS's 640 pixels go to all 400 of the screen,
+ * and the game's cameras see 1.25 times as wide (Ps2rtConfig.wide). What is
+ * drawn in 2D, w = 1 and one depth (untextured 3D has w = 1 here too), would be stretched, so it is drawn at 0.8 of its width about
+ * the middle: the 4:3 picture as before. Left as they are, to the screen's
+ * sides: untextured areas of the whole width or height (fades, bars, and
+ * the clears, which come in upright strips), whatever sets the depth without
+ * a test (a panel's clear) and a picture of the last frame laid over the
+ * new one. */
+#define WIDE_2D 0.8f
+static int is_copy(const void *tex);
+
+/* A menu's backdrop, opaque tiles that fill the 4:3 picture: beside it the
+ * target holds what was there before (such a screen clears the depth only),
+ * so the present leaves the sides black. The tiles come one after another;
+ * v[0..n) with these bounds is the next.
+ *
+ * A sky is drawn like that too (Select Area), and then the scene over it.
+ * A scene has 250 batches and more, a menu with a model under 100: where
+ * the last picture had BACKDROP_3D over its backdrop, this one's is drawn
+ * to the whole width, and there are no bars. */
+#define BACKDROP_3D 200
+static int s_sky;
+
+static void backdrop(PTarget *t, int n, float lo, float hi, float ylo, float yhi)
+{
+    static PTarget *of;
+    static float area, x0, x1, y0, y1;
+    if (!n || t != of) {
+        of = t;
+        area = 0.0f;
+        x0 = y0 = 1e9f;
+        x1 = y1 = -1e9f;
+        if (!n)
+            return;
+    }
+    const float full = 640.0f * 448.0f * s_kx * s_ky;
+    area += (hi - lo) * (yhi - ylo);
+    x0 = lo < x0 ? lo : x0;
+    x1 = hi > x1 ? hi : x1;
+    y0 = ylo < y0 ? ylo : y0;
+    y1 = yhi > y1 ? yhi : y1;
+    if (area > 0.98f * full && area < 1.02f * full &&
+        x0 <= s_bx + 2.0f * s_kx && x1 >= s_bx + 638.0f * s_kx &&
+        y0 <= s_by + 2.0f * s_ky && y1 >= s_by + 446.0f * s_ky)
+        t->bars = 1, t->over = 0, t->sky = s_sky;
+}
+
+static void wide_2d(PV *v, int n)
+{
+    PTarget *t = s_cur.target;
+    float lo = 1e9f, hi = -1e9f, ylo = 1e9f, yhi = -1e9f;
+    if (t->shown)
+        t->shown = t->bars = t->over = t->sky = 0;      /* a new picture */
+    for (int i = 0; i < n; i++) {
+        if (v[i].w != 1.0f || v[i].z != v[0].z) {
+            backdrop(t, 0, 0, 0, 0, 0);
+            return;
+        }
+        lo = v[i].x < lo ? v[i].x : lo;
+        hi = v[i].x > hi ? v[i].x : hi;
+        ylo = v[i].y < ylo ? v[i].y : ylo;
+        yhi = v[i].y > yhi ? v[i].y : yhi;
+    }
+    int tile = s_cur.tme && (n == 4 || n == 6) && !is_copy(s_cur.tex);
+    if (tile && s_cur.blend) {          /* faded in all the way */
+        tile = s_cur.bop == GSHW_BOP_ADD && s_cur.bsrc == GSHW_BF_SRC_ALPHA &&
+               s_cur.bdst == GSHW_BF_INV_SRC_ALPHA;
+        for (int i = 0; i < n; i++)
+            tile &= v[i].a >= 127;
+    }
+    const int had = t->bars;
+    backdrop(t, tile ? n : 0, lo, hi, ylo, yhi);
+    if (s_sky && tile && !had)
+        return;
+    if (s_cur.tme ? is_copy(s_cur.tex)
+                  : (lo <= s_bx + 2.0f * s_kx && hi >= s_bx + 638.0f * s_kx) ||
+                    (ylo <= s_by + 2.0f * s_ky && yhi >= s_by + 446.0f * s_ky) ||
+                    (s_cur.depth && s_cur.zwrite && s_cur.ztest == GSHW_ALWAYS))
+        return;
+    const float c = (1.0f - WIDE_2D) * (s_bx + 320.0f * s_kx);
+    for (int i = 0; i < n; i++)
+        v[i].x = v[i].x * WIDE_2D + c;
+}
+
 static void be_batch_done(int nv, int ni)
 {
+    if (s_wide)
+        wide_2d(s_vbase + s_used, nv);
     s_used += nv;
     clip_commit(ni);
 }
@@ -871,6 +963,8 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
             s_pvc_next++;
         }
     }
+    if (s_wide)
+        wide_2d(s_vbase + s_used, n);
     s_used += n;
     for (int i = 0; i < n; i++)
         s_idx[s_iused + i] = (u16)(s_used - n + i);
@@ -981,6 +1075,8 @@ static void hle_locals(const VuHleBatch *b)
 }
 
 /* the shader's uniforms for batch b drawn with state s, into u */
+static int s_hle_2d;                        /* hle_compute's batch is 2D */
+
 static void hle_compute(const VuHleBatch *b, const GSHwState *s, const GSHwHleInfo *h,
                         float u[HLE_NU][4])
 {
@@ -1017,6 +1113,10 @@ static void hle_compute(const VuHleBatch *b, const GSHwState *s, const GSHwHleIn
         u[2][j] = -h->zscale * (sz * r2 + oz * r3);
         u[3][j] = r3;
     }
+    s_hle_2d = C[0][3] == 0.0f && C[1][3] == 0.0f && C[2][3] == 0.0f && C[3][3] == 1.0f;
+    if (s_wide && s_hle_2d)
+        for (int j = 0; j < 4; j++)     /* 2D, as wide_2d does it */
+            u[0][j] = u[0][j] * WIDE_2D + (1.0f - WIDE_2D) * (320.0f * kx + bx) * u[3][j];
     for (int l = 0; l < 4; l++) {
         int lit = (k & VU_HLE_LIGHT) != 0;
         for (int i = 0; i < 3; i++)
@@ -1292,7 +1392,7 @@ static int hle_params_big(const VuHleBatch *b)
  * batches have the parameters of the one before (VuHlePar's serial): then
  * s_hu holds them already. */
 static struct {
-    int ok;
+    int ok, flat;                       /* flat: 2D (wide_2d) */
     float ofx, ofy, zscale, sx, sy, w, h;
     int fog, kind;
     uint32_t serial;
@@ -1314,6 +1414,7 @@ static int hle_params(const VuHleBatch *b, const GSHwState *s, const GSHwHleInfo
     s_hu_serial++;
     s_hup.serial = b->par->serial;
     s_hup.kind = b->kind;
+    s_hup.flat = s_hle_2d;
     s_hup.ofx = h->ofx; s_hup.ofy = h->ofy; s_hup.zscale = h->zscale;
     s_hup.sx = t->sx; s_hup.sy = t->sy;
     s_hup.w = s_rt_w; s_hup.h = s_rt_h;
@@ -1372,6 +1473,8 @@ static int be_hle(const VuHleBatch *b)
     const GSHwState *s = h.s;
     if (!hle_params(b, s, &h))
         goto no;
+    if (s_wide && !s_hup.flat)
+        ((PTarget *)s->target)->over++;
     /* triangles leaving the target: clipped (hle_clip_tri), room for
      * the vertices and triangles it may add (8 and 6 a triangle) */
     int nx = 0, dropped = 0, cut = 0;
@@ -1719,6 +1822,14 @@ typedef struct PCopy { PTex x; C3D_RenderTarget *rt; int pw, ph; } PCopy;
 #define MAX_COPY 2
 static PCopy *s_copy[MAX_COPY];
 
+static int is_copy(const void *tex)
+{
+    for (int i = 0; i < MAX_COPY && s_copy[i]; i++)
+        if (tex == (const void *)&s_copy[i]->x)
+            return 1;
+    return 0;
+}
+
 static void *be_target_tex(void *p, int w, int h)
 {
     PTarget *t = p;
@@ -1778,9 +1889,9 @@ static void *be_target_tex(void *p, int w, int h)
     return &c->x;
 }
 
-/* the picture area on the top screen: 4:3, pillarboxed */
-#define PIC_X 40.0f
-#define PIC_W 320.0f
+/* the picture area on the top screen: 4:3, pillarboxed, or all of it */
+#define PIC_X (s_wide ? 0.0f : 40.0f)
+#define PIC_W (s_wide ? 400.0f : 320.0f)
 #define PIC_H 240.0f
 
 static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
@@ -1818,8 +1929,23 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
     replace_combiner(1);
+    if (s_wide && n) {
+        const PTarget *t = c[0].target;
+        const int sky = t->bars && t->over >= BACKDROP_3D;
+        static int said = -1, logged;
+        if (t->bars && !t->sky)         /* (the screen is turned) */
+            C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, 240, 360);
+        if (said != t->bars + sky && logged < 200) {
+            logged++;
+            said = t->bars + sky;
+            printf("gspica: picture %llu: %s (%d batches over it)\n", (unsigned long long)s_frames,
+                   sky ? "a sky, widened" : t->bars ? "a 4:3 backdrop" : "no backdrop", t->over);
+        }
+        s_sky = sky;
+    }
     for (int i = 0; i < n; i++) {
         PTarget *t = c[i].target;
+        t->shown = 1;
         if (c[i].alpha == 255) {
             C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
         } else if (c[i].alpha < 0) {

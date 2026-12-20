@@ -94,6 +94,10 @@ typedef struct Ps2rtConfig {
      * 256 bytes (hle_draw.c, "More room for textures"): up to 0x8000;
      * 0: 0x4000, as on the PS2 */
     uint32_t    vram_end;
+    /* the camera views' width over their 4:3 one (hle_view.c, "A wider
+     * view"): 1.25 for a 5:3 screen; 0: as the game has it. The picture
+     * then shows 3D squeezed by that much; the platform widens it */
+    float       wide;
     /* a test of late disc data: without a disc thread, sceCdRead's data
      * arrives this many EE cycles a sector after the call (0: at once) */
     uint32_t    cd_delay;

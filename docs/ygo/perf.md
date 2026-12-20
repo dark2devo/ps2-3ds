@@ -2845,3 +2845,47 @@ show the same scenes with the right textures. The lookup change alone: two
 9800-field GS dumps replayed (6 and 24 MB budgets), same hash of everything the
 back end gets. Not yet measured on the console; attack scenes are not on the
 route.
+
+### Run 37 (console, 304f04f's code): playable
+
+`threads=2 prof=1`, 15 minutes with attack scenes: 59 vsync/s nearly all the
+way (882 of 892 seconds at 50 or more; run 36's battle: ~45), no garbled
+textures, sound without a fault, heap 23 MB and linear 12 MB free at the end.
+Held at three fields a picture 727 of 892 seconds; in half of those the VU and
+the GS thread were both more than 40 % idle.
+
+What is left is uneven pictures, not speed: in 176 seconds one picture came 75
+ms or more after the last, in 25 of them 160 ms. The lag felt before mark 1
+(vsync ~30000, an attack begins): the main thread waits 38 % of a second for
+room in q1 while the VU thread runs an effect's programs (kicks 3 900 ->
+11 200, HLE batches 9 600 -> 5 600), pictures up to 131 ms apart; then the
+attack scene's textures are made (mipmaps 10-20 ms each on the GS thread).
+
+### The whole top screen (`wide`, on by default)
+
+The cameras see 1.25 times as wide and the picture fills 400 x 240 instead of
+320 x 240: more of the scene at the sides, nothing stretched.
+
+* The game (hle_view.c, 002b3060): a view's projection is made from its field
+  of view (the width's) and aspect; both are changed for that call, so that the
+  x scale alone is 1.25 times smaller. The culling takes the matrix: it follows.
+* The back end (gs_pica.c, `wide_2d`): 640 GS pixels to 400. What is 2D (w = 1,
+  one depth) is drawn at 0.8 of its width about the middle, as it was; but
+  untextured areas of the whole width or height (fades, the clears' strips),
+  clears of the depth and the last picture laid over the new one go to the
+  sides. A menu whose backdrop is opaque tiles filling the 4:3 picture
+  (`backdrop`) clears no colour: black sides. A sky is drawn the same way; with
+  200 3D batches or more over it (a menu's model: under 100) it is widened
+  instead. The log says which (`gspica: picture N: ...`).
+
+| vsync/s, Azahar, `step=0 pace=0 prof=0` | `wide=0` | wide |
+|---|---|---|
+| Area 1 | 105.1 | 94.9 |
+| duel arena | 123.2 | 119.6 |
+| zoom | 65.5 | 62.7 |
+| battle | 81.7 | 78.8 |
+
+5 % more 3D draws. (One run each.) PC with it off: 3279 pictures as before.
+Not checked: labels the game places over a 3D point (it finds the place in the
+640 pixels; as 2D they are then drawn nearer the middle), attack scenes, the
+console.

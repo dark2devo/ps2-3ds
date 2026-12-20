@@ -23,6 +23,7 @@
 #include "rt.h"
 #include "rt_hook.h"
 #include "hle.h"
+#include <math.h>
 #include <string.h>
 
 #define VIEW_MGR  0x004877f0u
@@ -225,4 +226,36 @@ void hle_002a9e20(EECtx *ctx)
             rt.ram[v[i] + V_FLAGS] |= VF_ON;
             rt.views_hidden++;
         }
+}
+
+/* ---- A wider view ----
+ *
+ * A view object's projection (+136) is made here from its field of view
+ * (+336, the width's), near and far (+340, +344) and aspect (+348, which
+ * the game sets once, to 640/448) when its flag 8 says they changed: the x
+ * scale is 1 / tan(fov / 2), the y scale that times the aspect. With
+ * rt.wide the x scale is that much smaller and the y scale as it was: more
+ * to see at the sides, and the culling follows, as it comes from the
+ * matrix. The 640 pixels then hold a wider picture. */
+#define V_FOV      336u
+#define V_ASPECT   348u
+#define VF_CHANGED 8u
+
+void hle_002b3060(EECtx *ctx)
+{
+    uint32_t v = ctx->r[4].w[0];
+    float fov, asp, f, a;
+    if (!(rt.wide > 0.0f) || !ram_ok(v, 400u) || !(rd(v + V_FLAGS) & VF_CHANGED)) {
+        orig_002b3060(ctx);
+        return;
+    }
+    memcpy(&fov, rt.ram + v + V_FOV, 4);
+    memcpy(&asp, rt.ram + v + V_ASPECT, 4);
+    f = 2.0f * atanf(tanf(fov * 0.5f) * rt.wide);
+    a = asp * rt.wide;
+    memcpy(rt.ram + v + V_FOV, &f, 4);
+    memcpy(rt.ram + v + V_ASPECT, &a, 4);
+    orig_002b3060(ctx);
+    memcpy(rt.ram + v + V_FOV, &fov, 4);
+    memcpy(rt.ram + v + V_ASPECT, &asp, 4);
 }
