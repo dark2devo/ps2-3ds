@@ -329,6 +329,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.vram_end = cfg->vram_end;
     rt.wide = cfg->wide;
     rt.panel_out = cfg->panel_out;
+    rt.buttons3ds = cfg->buttons3ds;
     rt.cd_delay = cfg->cd_delay;
     if (!rt.ram || !rt.spr || !rt.iop_ram) {
         rt_log("out of memory\n");

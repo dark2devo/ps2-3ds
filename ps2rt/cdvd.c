@@ -240,6 +240,7 @@ int rt_cd_read(uint32_t lsn, uint32_t sectors, uint8_t *dst)
         /* the end of the file's last sector (or all of it, unread) */
         if (got < len)
             memset(dst + got, 0, len - got);
+        rt_buttons_patch(f->name, f->host, off, dst, len);
         dst += len;
         lsn += k;
         sectors -= k;

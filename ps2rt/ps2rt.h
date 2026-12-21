@@ -104,6 +104,9 @@ typedef struct Ps2rtConfig {
     /* a test of late disc data: without a disc thread, sceCdRead's data
      * arrives this many EE cycles a sector after the call (0: at once) */
     uint32_t    cd_delay;
+    /* the face buttons' pictures redrawn with the 3DS's letters as D_SYS
+     * is read (buttons.c): CROSS A, CIRCLE B, TRIANGLE X, SQUARE Y */
+    int         buttons3ds;
 } Ps2rtConfig;
 
 /* "syscalls,rpc,dma,gs,irq,thread,hw,file,all" -> trace bits */
@@ -127,6 +130,8 @@ int ps2rt_frame_shown(void);
 void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len);
 /* the battle's cursor to a square, if the player may move it now */
 void ps2rt_cursor_jump(int col, int row);
+/* cdvd.c, after a read of len bytes at off of a disc file (buttons.c) */
+void rt_buttons_patch(const char *name, const char *host, uint32_t off, uint8_t *dst, uint32_t len);
 
 /* the stall sampler, for a platform watchdog thread: between begin and
  * end every recompiled function entry counts itself; end logs "stall:"

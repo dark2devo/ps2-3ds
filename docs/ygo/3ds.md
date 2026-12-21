@@ -162,6 +162,12 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   battle's cursor": only where the game itself listens to the stick, and
   only to a square a piece may stand on); a tap while a panel is up puts it
   away until another piece is highlighted.
+* **The 3DS's buttons** (on by default, `buttons.c`): the game's pictures of
+  the face buttons are redrawn with the letter of the 3DS button that does
+  that job, as D_SYS.BIN is read: CROSS A, CIRCLE B, TRIANGLE X, SQUARE Y
+  (the disc's rim and face kept, the letter in the picture's lightest colour).
+  35 pictures: lone icons and three with their words ("= Map", "= Capability",
+  "= Next ... = Close"). `buttons=0`: the PS2's; `--buttons3ds` on the PC.
 * **The whole top screen** (on by default): the 3D scenes 400 x 240 with 1.25
   times as wide a view, menus and text 4:3 in the middle; `wide=0` is the 4:3
   picture (`perf.md`, "The whole top screen").

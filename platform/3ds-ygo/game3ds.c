@@ -1817,6 +1817,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     memset(&cfg, 0, sizeof cfg);
     cfg.vram_end = 0x8000;
     cfg.wide = 1.25f;                   /* 400 pixels to 320 */
+    cfg.buttons3ds = 1;                 /* "buttons=0": the PS2's symbols */
     cfg.disc_dir = disc_dir;
     cfg.on_frame = on_frame;
     cfg.pad_read = pad_read;
@@ -1919,6 +1920,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_bottom = 0;
             else if (!strncmp(line, "wide=0", 6))
                 cfg.wide = 0.0f;
+            else if (!strncmp(line, "buttons=0", 9))
+                cfg.buttons3ds = 0;
             else if (!strncmp(line, "texroom=0", 9))
                 cfg.vram_end = 0;
             else if (!strncmp(line, "ahead=", 6))
