@@ -4,7 +4,18 @@ All little-endian, static addresses (SLUS-20940).
 
 * `0x4fe920`: cursor, s16 column, s16 row. World position = 10 units a square
   (a piece on (11,13) is at x 115, z 135).
-* `0x4fe968`: s16 slot of the highlighted piece, -1 none.
+* `0x4fe968`: s16 slot of the highlighted piece, -1 none (kept on an empty
+  square).
+* The cursor function 002c81e0 (each frame of a battle): f32 x, y, z at
+  `0x4fe940`; a glide from square `0x4fe926` (s16 col, row) to `0x4fe92c`,
+  u8 state `0x4fe96b` (1 gliding, 2 ending); the stick's direction, f32 at
+  `0x493638` and `0x493640`, cleared only where the game reads the stick (the
+  cursor jump's test that the game is listening); the ring effect's handle at
+  `*(0x4fe910)`; the camera's own cursor at `0x4fe9c0`. A square a piece may
+  stand on (0036a670): u16 `0x421610[terrain]` + its first byte indexes bytes
+  at `0x421630 + 4k`, low nibble not 0.
+* The board object's byte +69: 11 normal, 13 input ignored, 5 cutscene or
+  attack scene, 16 a piece moving.
 * `0x4fea10 + 0x240 * slot`: the pieces. Slots 0-15 the player (0 = Symbol),
   16-31 the opponent (16 = Symbol).
   * `+0x20`: f32 x, y (height), z

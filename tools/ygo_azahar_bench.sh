@@ -71,6 +71,7 @@ restore() {
     rmdir "$ASIDE"
 }
 trap restore EXIT
+trap 'exit 143' TERM INT HUP     # (a timeout: bash alone would skip EXIT)
 for f in ygocmc_config.txt ygocmc_input.txt ygocmc_log.txt; do
     [ ! -e "$SD/$f" ] || mv "$SD/$f" "$ASIDE/$f"
 done

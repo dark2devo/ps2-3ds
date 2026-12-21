@@ -965,6 +965,10 @@ static void wide_2d(PV *v, int n)
 static int bot_take(const PV *v, int n, const u16 *ix, int ni, int base)
 {
     const float lim = s_bx + 1000.0f * s_kx;
+    /* only with the map up (a battle): elsewhere the game draws there
+     * itself, off the screen (the button guide after Select Area) */
+    if (s_bot_now.image != 1)
+        return 0;
     for (int i = 0; i < n; i++)
         if (v[i].w != 1.0f || !(v[i].x >= lim))
             return 0;
@@ -1579,7 +1583,7 @@ static int be_hle(const VuHleBatch *b)
     const GSHwState *s = h.s;
     if (!hle_params(b, s, &h))
         goto no;
-    if (s_bot && s_hup.flat && nv) {
+    if (s_bot && s_bot_now.image == 1 && s_hup.flat && nv) {
         /* the bottom screen's panel: as packets (bot_take) */
         const PTarget *t = s->target;
         const float kx = 2.0f * t->sx / s_rt_w, bx = (0.5f * t->sx) * (2.0f / s_rt_w) - 1.0f;
@@ -1670,8 +1674,9 @@ static int be_hle(const VuHleBatch *b)
      * below (sw), and the GPU drops the clockwise ones -- as it sees them
      * after the viewport's scale, which may mirror */
     const int sw = (b->kind & VU_HLE_CULL) != 0;
-    set_cull(!sw ? GPU_CULL_NONE
-             : ((b->par->vscale[0] ^ b->par->vscale[1]) >> 31) ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW);
+    /* (CULL_FRONTFACE, VU_HLE_CULLF: the other face) */
+    const uint32_t mir = (b->par->vscale[0] ^ b->par->vscale[1]) >> 31 ^ ((b->kind & VU_HLE_CULLF) != 0);
+    set_cull(!sw ? GPU_CULL_NONE : mir ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW);
     /* ~27 MB a second in Area 1: qcpy, not newlib's memcpy (0.38 ticks a
      * byte against ~0.85; both word aligned) */
     if (pl < 0)
@@ -2069,11 +2074,14 @@ static int bot_shape(PV *o, const GSPicaShape *s)
     return bot_quad(o, x0, y0, x1, y1, s->rgba);
 }
 
+static volatile int s_bot_panel;
+
 static void bot_draw(PTarget *from)
 {
     static PV v[(GSPICA_SHAPES + 1) * 24];
     const BotList *l = from ? from->bot : NULL;
-    const int up = l && l->ne;
+    const int up = l && l->ne && !s_bot_now.hide;
+    s_bot_panel = l && l->ne;
     if (from)
         from->bot_shown = 1;
     if (!up && !s_bot_up && !s_bot_dirty)
@@ -2125,6 +2133,7 @@ static void bot_draw(PTarget *from)
 
 void gs_pica_set_bottom(int on) { s_bot = on; }
 int  gs_pica_has_bottom(void) { return s_bot; }
+int  gs_pica_bottom_panel(void) { return s_bot_panel; }
 
 void gs_pica_bottom_image(int k, const uint16_t *px)
 {

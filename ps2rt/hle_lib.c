@@ -1,6 +1,6 @@
 /*
  * Small functions of the game's library and of its GS register cache, in C
- * (ps2rt/hle_funcs.txt): memcpy, memset, the 64-bit divisions, and the two
+ * (ps2rt/hle_funcs.txt): memcpy, memmove, memset, strcmp, the 64-bit divisions, and the two
  * functions that write a GIF packet of cached GS registers. Each does per
  * item what the recompiled code does per item with every EE register it
  * passes through (perf.md).
@@ -114,6 +114,98 @@ void hle_0029ba08(EECtx *ctx)
         memcpy(dp, sp, n);
     ctx->r[2].d[0] = (uint64_t)(int64_t)(int32_t)d;
     loops(ctx, copy_loops(n, ((d | s) & 15u) == 0, 32u, 1u));
+}
+
+/* strcmp(a0, a1): the original's paths -- 16 bytes at a time when both are
+ * 16-aligned, 8 when 8-aligned, else bytes; a block that differs is gone
+ * through by bytes, an equal one with a 0 in the first string ends it --
+ * so the back edges, and with them the cycles, are the original's. The
+ * difference of the first unequal bytes, unsigned. Its scans have an end
+ * here (the string's end or the RAM's): the original's are unbounded. */
+static int strcmp_run(const uint8_t *ram, uint32_t a, uint32_t b, uint32_t *edges)
+{
+    uint32_t k = 0, first = 1;
+    const uint32_t blk = ((a | b) & 7u) ? 0u : ((a | b) & 15u) ? 8u : 16u;
+    if (blk) {
+        for (;;) {
+            if (!in_ram(a, blk) || !in_ram(b, blk))
+                return 256;             /* (the original reads on) */
+            if (memcmp(ram + a, ram + b, blk))
+                break;
+            k += !first;                /* (the back edge is the next compare's) */
+            first = 0;
+            if (memchr(ram + a, 0, blk)) {
+                *edges = k;
+                return 0;
+            }
+            a += blk;
+            b += blk;
+        }
+    }
+    for (;;) {
+        if (!in_ram(a, 1u) || !in_ram(b, 1u))
+            return 256;
+        const uint8_t x = ram[a], y = ram[b];
+        if (!x || x != y) {
+            *edges = k + (x != 0);      /* (the test of x comes first) */
+            return (int)x - (int)y;
+        }
+        a++;
+        b++;
+        k++;
+    }
+}
+
+void hle_0029ec1c(EECtx *ctx)
+{
+    uint32_t edges = 0;
+    const int r = strcmp_run(ctx->ram, ctx->r[4].w[0], ctx->r[5].w[0], &edges);
+    if (r == 256) {
+        orig_0029ec1c(ctx);
+        return;
+    }
+    if (EE_UNLIKELY(checking())) {
+        orig_0029ec1c(ctx);
+        counted(ctx->r[2].w[0] != (uint32_t)r, "strcmp", ctx);
+        return;
+    }
+    ctx->r[2].d[0] = (uint64_t)(int64_t)r;
+    loops(ctx, edges);
+}
+
+/* memmove(a0, a1, a2): backward by bytes when the source lies below the
+ * destination and runs into it, else forward as memcpy (by 32 bytes when
+ * both are 16-aligned and there are 32 or more, then by 8, then bytes):
+ * either way what memmove() leaves. It compares whole registers: words
+ * that are not sign-extended go to the original. */
+void hle_0029bab8(EECtx *ctx)
+{
+    uint32_t d = ctx->r[4].w[0], s = ctx->r[5].w[0], n = ctx->r[6].w[0];
+    int sext = 1;
+    for (int i = 4; i <= 6; i++)
+        sext &= ctx->r[i].d[0] == (uint64_t)(int64_t)(int32_t)ctx->r[i].w[0];
+    if (!sext || !in_ram(d, n) || !in_ram(s, n)) {
+        orig_0029bab8(ctx);
+        return;
+    }
+    int back = s < d && d < s + n;
+    if (EE_UNLIKELY(checking())) {
+        static uint8_t *want;           /* (the check only: not in the 3DS's memory) */
+        const uint32_t cap = EE_RAM_SIZE / 64u;
+        if (!want)
+            want = (uint8_t *)malloc(cap);
+        int big = !want || n > cap, bad = 0;
+        if (!big)
+            memmove(want, ctx->ram + s, n);
+        orig_0029bab8(ctx);
+        if (!big)
+            bad = memcmp(want, ctx->ram + d, n) != 0;
+        counted(bad || ctx->r[2].w[0] != d, "memmove", ctx);
+        return;
+    }
+    memmove(ctx->ram + d, ctx->ram + s, n);
+    ctx->r[2].d[0] = ctx->r[4].d[0];
+    loops(ctx, copy_loops(n, !back && ((d | s) & 15u) == 0, 32u, 1u));
 }
 
 /* memset(a0, a1, a2) */

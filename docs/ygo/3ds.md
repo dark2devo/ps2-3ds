@@ -157,7 +157,11 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   "The info panel") and drawn over the map. The art comes from the card's
   D_SYS.BIN. `bottom=0`: the text console, the panel on top. Azahar, `prof=0`:
   no difference without a panel (battle 83.9 and 83.7 vsync/s), 84.4 -> 83.9
-  with one. Screenshots write it too, `..b.ppm`.
+  with one. Screenshots write it too, `..b.ppm`. **Touch:** a tap on a square
+  of the map moves the cursor there (`ps2rt_cursor_jump`, `hle_view.c`, "The
+  battle's cursor": only where the game itself listens to the stick, and
+  only to a square a piece may stand on); a tap while a panel is up puts it
+  away until another piece is highlighted.
 * **The whole top screen** (on by default): the 3D scenes 400 x 240 with 1.25
   times as wide a view, menus and text 4:3 in the middle; `wide=0` is the 4:3
   picture (`perf.md`, "The whole top screen").
@@ -412,8 +416,9 @@ drawing time per frame (average and the slowest), the CPU time between
 frame begin and end, and "GPU busy" (drawing time over wall time). On
 Azahar the GPU numbers are the emulator's own timing; read them on a
 console only. A `hw:` line at the start names the console and its free
-memory. Tapping the bottom screen writes `MARK n at vsync v`, to tie the
-numbers to what was on screen; the game does not use the touch screen.
+memory. Tapping the bottom screen outside the map (or with no map: the
+logo) writes `MARK n at vsync v`, to tie the numbers to what was on screen;
+taps on the map move the cursor.
 
 With `prof=1` a `gst last s` line splits the time of the thread that runs
 the GS stage (the GS thread with `threads=2`, else the main thread's

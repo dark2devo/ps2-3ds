@@ -59,9 +59,10 @@ void gs_pica_set_wide(int on);      /* the whole top screen, before any target *
 #define GSPICA_SHAPES 72
 enum { GSPICA_DISC, GSPICA_DIAMOND, GSPICA_FRAME, GSPICA_RECT };
 typedef struct GSPicaShape { int kind; float x, y, rx, ry; uint32_t rgba; } GSPicaShape;
-typedef struct GSPicaBottom { int image, n; GSPicaShape s[GSPICA_SHAPES]; } GSPicaBottom;
+typedef struct GSPicaBottom { int image, hide, n; GSPicaShape s[GSPICA_SHAPES]; } GSPicaBottom;
 void gs_pica_set_bottom(int on);
 int  gs_pica_has_bottom(void);      /* after gs_pica_init: there was room */
+int  gs_pica_bottom_panel(void);    /* the game has a panel up (hide: not drawn) */
 void gs_pica_bottom_image(int k, const uint16_t *px);
 void gs_pica_bottom_set(const GSPicaBottom *b);
 void gs_pica_set_kick(int draws);   /* a piece of the frame to the GPU every N draws */

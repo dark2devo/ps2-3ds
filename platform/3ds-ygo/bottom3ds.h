@@ -11,5 +11,8 @@ int  bottom_init(const char *disc_dir, PrintConsole *con);
 void bottom_console(void);
 /* each picture, on the main thread before it is presented */
 void bottom_frame(void);
+/* a tap there: on a square of the map the cursor jumps to it, on the info
+ * panel it is put away (until another piece is highlighted); 0: neither */
+int  bottom_touch(int x, int y);
 
 #endif

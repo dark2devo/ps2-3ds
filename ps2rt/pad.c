@@ -16,18 +16,28 @@
  * 0x0001 SELECT, 0x0008 START, 0x0010 UP, 0x0020 RIGHT, 0x0040 DOWN,
  * 0x0080 LEFT, 0x1000 TRIANGLE, 0x2000 CIRCLE, 0x4000 CROSS, 0x8000 SQUARE,
  * 0x0400 L1 0x0800 R1 0x0100 L2 0x0200 R2); the buttons hold from that vsync
- * until the next line. '#' starts a comment.
+ * until the next line. '#' starts a comment. "VSYNC attack": from there
+ * the battle is played by itself (autoplay, below). "VSYNC jump C R" puts
+ * the battle's cursor on square C,R (ps2rt_cursor_jump). Lines "symbol C R",
+ * "place C R", "summon C R", "move C R C2 R2" are autoplay's tasks, in
+ * that order (tasks_step).
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "rt.h"
+#include "ps2rt.h"
 
 static struct { uint32_t area; int port, slot; } pads[4];
 static int npads;
 static struct { uint32_t vsync; uint16_t buttons; } script[4096];
 static int nscript;
-static uint32_t frame_no;
+static uint32_t frame_no, attack_from;
+static struct { uint32_t vsync; int col, row; } jumps[64];
+static int njumps;
+enum { T_SYMBOL, T_PLACE, T_SUMMON, T_MOVE };
+static struct { int type, c, r, c2, r2; } tasks[8];
+static int ntasks;
 
 int rt_pad_load_script(const char *path)
 {
@@ -40,7 +50,27 @@ int rt_pad_load_script(const char *path)
         if (h)
             *h = 0;
         unsigned long v, b;
-        if (sscanf(line, "%lu %lx", &v, &b) == 2) {
+        int c, r, c2, r2;
+        char w[16];
+        if (strstr(line, "attack"))
+            attack_from = (uint32_t)strtoul(line, NULL, 10);
+        else if (sscanf(line, "%lu jump %d %d", &v, &c, &r) == 3) {
+            if (njumps < 64) {
+                jumps[njumps].vsync = (uint32_t)v;
+                jumps[njumps].col = c;
+                jumps[njumps++].row = r;
+            }
+        } else if (sscanf(line, " %15s %d %d", w, &c, &r) == 3 && ntasks < 8 &&
+                   (!strcmp(w, "symbol") || !strcmp(w, "place") || !strcmp(w, "summon") ||
+                    (!strcmp(w, "move") && sscanf(line, " move %d %d %d %d", &c, &r, &c2, &r2) == 4))) {
+            tasks[ntasks].type = w[0] == 's' ? (w[1] == 'y' ? T_SYMBOL : T_SUMMON)
+                               : w[0] == 'p' ? T_PLACE : T_MOVE;
+            tasks[ntasks].c = c;
+            tasks[ntasks].r = r;
+            tasks[ntasks].c2 = c2;
+            tasks[ntasks++].r2 = r2;
+        }
+        else if (sscanf(line, "%lu %lx", &v, &b) == 2) {
             script[nscript].vsync = (uint32_t)v;
             script[nscript].buttons = (uint16_t)b;
             nscript++;
@@ -50,8 +80,217 @@ int rt_pad_load_script(const char *path)
     return nscript;
 }
 
+/* ---- "VSYNC attack" ----
+ * A battle without fixed times (the opponent's turn is not equally long in
+ * every build): ends the player's turns until one of the player's monsters
+ * is attacked, turns the battle animation on and goes on to the attack
+ * scene, notes its vsync in rt.scene_vsync and stops 1000 vsyncs later.
+ * The memory is docs/ygo/board.md's. Whether it is the player's turn it
+ * finds out with ps2rt_cursor_jump, which the game must be listening for. */
+#define AP_STEP 60u
+static int rs16(uint32_t a) { return (int16_t)(rt.ram[a] | rt.ram[a + 1u] << 8); }
+static uint32_t rw(uint32_t a) { uint32_t w; memcpy(&w, rt.ram + a, 4); return w; }
+
+/* the move's squares are shown: a square with bit 0x01 of its byte +2 */
+static int move_shown(uint32_t b)
+{
+    uint32_t i = rw(b + 36u), h, sq;
+    if (i > 7u || (h = rw(b + 4u + 4u * i)) >= EE_RAM_SIZE - 2u ||
+        (sq = rw(b + 48u)) >= EE_RAM_SIZE - 16u * 40u * 40u)
+        return 0;
+    for (uint32_t k = 0; k < (uint32_t)rt.ram[h] * rt.ram[h + 1u] && k < 1600u; k++)
+        if (rt.ram[sq + 16u * k + 2u] & 1u)
+            return 1;
+    return 0;
+}
+
+#define PIECE(i) (0x4fea10u + 0x240u * (uint32_t)(i))
+static int on_board(uint32_t i) { return rt.ram[PIECE(i) + 0x157u] && (int8_t)rt.ram[PIECE(i) + 0x95u] >= 0; }
+
+/* the slot of the player's monster on c,r (0 none) */
+static uint32_t player_at(int c, int r)
+{
+    for (uint32_t i = 1; i < 16u; i++) {
+        float x[3];
+        memcpy(x, rt.ram + PIECE(i) + 32u, 12);
+        if (on_board(i) && (int)x[0] / 10 == c && (int)x[2] / 10 == r)
+            return i;
+    }
+    return 0;
+}
+
+/* a monster of the player's waits to be placed */
+static int player_waiting(void)
+{
+    for (uint32_t i = 1; i < 16u; i++)
+        if (rt.ram[PIECE(i) + 0x157u] && (int8_t)rt.ram[PIECE(i) + 0x95u] < 0)
+            return 1;
+    return 0;
+}
+
+/* ---- autoplay's tasks ----
+ * symbol C R: when the game asks for the Symbol's square (placement squares
+ * shown, the Symbol not on the board) it goes to C,R. place C R: the same
+ * for the monster waiting to be placed. summon C R, move C R C2 R2: one of
+ * the player's turns each, then End Turn: the capsule on C,R summoned (done
+ * when its PP, +0x158, is no longer the capsule's, +0x15c), or the monster
+ * moved. CROSS goes through the menus between (Manual place and the
+ * monster are their first entries). Whose turn it is: a jump to an empty
+ * square other than the cursor's (11,10 or 10,10) moves the cursor only on
+ * the player's turn. A jump can take a step to land: CROSS only once the
+ * cursor is there. */
+static int ti, tstate, probe_c = -1, probe_r;   /* tstate: 1 doing, 2 done */
+
+static uint16_t go_press(int c, int r, int cx, int cy)
+{
+    if (cx != c || cy != r) {
+        ps2rt_cursor_jump(c, r);
+        return 0;
+    }
+    return 0x4000;
+}
+
+static void probe(int cx, int cy)
+{
+    probe_c = cx == 11 && cy == 10 ? 10 : 11;
+    probe_r = 10;
+    ps2rt_cursor_jump(probe_c, probe_r);
+}
+
+static uint16_t tasks_step(uint32_t b, int cx, int cy, int hl, int mode, int on,
+                           uint32_t *same, uint32_t *presses, uint32_t *prompt)
+{
+    const int pend = ti < ntasks ? tasks[ti].type : -1;
+    const int c = pend >= 0 ? tasks[ti].c : 0, r = pend >= 0 ? tasks[ti].r : 0;
+    if (pend == T_SYMBOL || pend == T_PLACE) {
+        if (pend == T_SYMBOL ? on_board(0) : player_at(c, r) != 0) {
+            ti++;
+            return 0;
+        }
+        if (mode == 11 && move_shown(b) && (pend == T_SYMBOL ? rt.ram[PIECE(0) + 0x157u] != 0
+                                                             : player_waiting()))
+            return go_press(c, r, cx, cy);
+        if (*same > 2) {
+            *same = 0;
+            return 0x4000;
+        }
+        return 0;
+    }
+    if (tstate == 1) {
+        const uint32_t i = player_at(c, r);
+        int done = 0;
+        if (pend == T_SUMMON)
+            done = i && rs16(PIECE(i) + 0x158u) != rs16(PIECE(i) + 0x15cu);
+        else
+            done = player_at(tasks[ti].c2, tasks[ti].r2) != 0 && mode == 11;
+        if (done) {
+            ti++;
+            tstate = 2;
+            probe(cx, cy);
+            return 0;
+        }
+        if (mode != 11)
+            return 0;                   /* (moving, summoning) */
+        if (pend == T_MOVE && move_shown(b))
+            return go_press(tasks[ti].c2, tasks[ti].r2, cx, cy);
+        return go_press(c, r, cx, cy);
+    }
+    if (tstate == 0 && hl > 0 && hl < 16 && on) {   /* a monster of the player's is attacked */
+        ++*prompt;
+        return *prompt == 3 ? 0x0800 : *prompt > 5 ? 0x4000 : 0;
+    }
+    if (*prompt)
+        return 0x4000;                  /* what they have to say */
+    if (probe_c >= 0 && cx == probe_c && cy == probe_r) {
+        probe_c = -1;                   /* the player's turn */
+        if (tstate == 0 && pend >= 0) {
+            tstate = 1;
+            return 0;
+        }
+        tstate = 0;
+        *presses = 2;                   /* the menu, End Turn, Yes */
+        return 0x4000;
+    }
+    if (mode == 11 && *same > 0) {
+        probe(cx, cy);
+        if (*same > 4) {
+            *same = 0;
+            return 0x4000;
+        }
+    }
+    return 0;
+}
+
+static uint16_t autoplay(void)
+{
+    static uint32_t next, until, was, same, presses, prompt;
+    static uint16_t held;
+    const uint32_t v = rt.vsync_count;
+    if (rt.scene_vsync || !attack_from || v < attack_from)
+        return 0;
+    if (v < until)
+        return held;
+    if (v < next)
+        return 0;
+    next = v + AP_STEP;
+    uint32_t b, key = 2166136261u;
+    memcpy(&b, rt.ram + 0x5033a0u, 4);
+    if (b < 0x100000u || b >= EE_RAM_SIZE - 80u)
+        return 0;
+    const int cx = rs16(0x4fe920u), cy = rs16(0x4fe922u), hl = rs16(0x4fe968u), mode = rt.ram[b + 69u];
+    uint16_t press = 0;
+    for (uint32_t i = 0; i < 32u; i++) {
+        float p[3];
+        memcpy(p, rt.ram + 0x4fea10u + 0x240u * i + 32u, 12);
+        key = (key ^ (uint32_t)((int)p[0] / 10 << 8 | ((int)p[2] / 10 & 255))) * 16777619u;
+    }
+    key = (key ^ (uint32_t)(cx << 16 | cy << 8 | mode)) * 16777619u;
+    same = key == was ? same + 1u : 0u;
+    was = key;
+    /* (it keeps the last piece while the cursor is on an empty square) */
+    const uint32_t pc = 0x4fea10u + 0x240u * (uint32_t)(hl & 31);
+    float px[3];
+    memcpy(px, rt.ram + pc + 32u, 12);
+    const int on = (int)px[0] / 10 == cx && (int)px[2] / 10 == cy;
+    if (prompt && mode == 5) {
+        rt_log("attack scene at vsync %u\n", (unsigned)v);
+        rt.scene_vsync = v;
+        rt.max_vsyncs = v + 1000u;
+        return 0;
+    }
+    if (presses) {                      /* the menu, End Turn, Yes */
+        presses--;
+        press = 0x4000;
+    } else if (ntasks) {
+        press = tasks_step(b, cx, cy, hl, mode, on, &same, &presses, &prompt);
+    } else if (hl > 0 && hl < 16 && on) {     /* a monster of the player's is attacked */
+        prompt++;
+        press = prompt == 3 ? 0x0800 : prompt > 5 ? 0x4000 : 0;
+    } else if (prompt) {
+        press = 0x4000;                 /* what they have to say */
+    } else if (cx == 11 && cy == 10 && same < 2) {
+        presses = 2;                    /* the jump: the player's turn */
+        press = 0x4000;
+    } else if (hl == 0 && mode == 11) {
+        ps2rt_cursor_jump(11, 10);
+        if (same > 5)
+            press = same % 2 ? 0x4000 : 0x2000;
+    } else if (same > 4) {
+        press = 0x4000;
+        same = 0;
+    }
+    held = press;
+    until = press ? v + 4u : 0;
+    return press;
+}
+
 static uint16_t buttons_now(void)
 {
+    for (int i = 0; i < njumps; i++)
+        if (jumps[i].vsync == rt.vsync_count)
+            ps2rt_cursor_jump(jumps[i].col, jumps[i].row);
+    if (attack_from && rt.vsync_count >= attack_from)
+        return autoplay();
     uint16_t b = 0;
     for (int i = 0; i < nscript; i++)
         if (script[i].vsync <= rt.vsync_count)

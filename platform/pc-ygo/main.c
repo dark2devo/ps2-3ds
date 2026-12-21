@@ -174,7 +174,7 @@ static void on_frame(uint32_t vsync, void *user)
 #define EX_RUN_S 60
 #define EX_IDLE_S 1800
 static char ex_dir[512], ex_name[64] = "start";
-static struct { uint32_t until; uint16_t buttons; } ex_play[256];
+static struct { uint32_t until, buttons; } ex_play[256];
 static int ex_n, ex_calls;
 
 static void ex_pad(uint16_t *buttons, uint8_t sticks[4], void *user)
@@ -183,7 +183,11 @@ static void ex_pad(uint16_t *buttons, uint8_t sticks[4], void *user)
     (void)sticks;
     for (int i = 0; i < ex_n; i++)
         if (rt.vsync_count < ex_play[i].until) {
-            *buttons = ex_play[i].buttons;
+            uint32_t b = ex_play[i].buttons;
+            if (b >> 16)                /* bit 31, row, column: the cursor there */
+                ps2rt_cursor_jump((int)(b >> 16 & 255u), (int)(b >> 24 & 127u)), ex_play[i].buttons = 0;
+            else
+                *buttons = (uint16_t)b;
             return;
         }
 }
@@ -275,7 +279,7 @@ static void explore(uint32_t vsync)
             ps2rt_probe_all();
         }
         for (const char *s = line + at; ex_n < 256 && sscanf(s, " %x:%u%n", &b, &k, &at) == 2; s += at) {
-            ex_play[ex_n].buttons = (uint16_t)b;
+            ex_play[ex_n].buttons = b;
             ex_play[ex_n++].until = v += k;
         }
         return;

@@ -68,6 +68,7 @@ int vu_hle_pending;
 #define LIB_CLIPTSAC  0x0cfa0u      /* CLIP_TRIANGLESTRIP_ARRAY_CULLFACE */
 #define LIB_CLIPSETUP 0x0d010u      /* CLIP_VERTEX_SETUP */
 #define LIB_CULLBACK  0x0f1d0u
+#define LIB_CULLFRONT 0x0f0d0u      /* CULL_FRONTFACE */
 #define LIB_CLIPFOG   0x0ed70u      /* CLIP_FOG_LINEAR */
 #define LIB_VKEC      0x0da80u      /* VIEWPORT_KICK_END_CLIP */
 #define LIB_FOG       0x0e640u
@@ -262,13 +263,15 @@ static void chain_vertex(const VuHleBatch *b, const VuHleVtx *v, HV *o)
 /* ---- the packets ------------------------------------------------------- */
 
 /* CLIP_STANDARD's loop over the triangles where none is clipped: one
- * packet a triangle CULL_BACKFACE leaves, by VIEWPORT_KICK_END_CLIP */
+ * packet a triangle CULL_BACKFACE leaves (the sign of the area clear;
+ * CULL_FRONTFACE: set), by VIEWPORT_KICK_END_CLIP */
 static void build_cull(const VuHleBatch *b,
                        void (*kick)(void *user, const uint32_t *qw, uint32_t n),
                        void *user)
 {
     static HV h[VU_HLE_MAXV];
     uint32_t pk[4 * 10], t, i, j, l, a = 0;
+    const uint32_t front = (b->kind & VU_HLE_CULLF) != 0;
     const uint32_t *tags = vu_hle_tags(b);
     const VuHleVtx *vt = vu_hle_vtx(b);
     for (i = 0; i < b->nv; i++)
@@ -289,7 +292,7 @@ static void build_cull(const VuHleBatch *b,
                 c = vu_xmsub(vu_xmul(x[j], y[n]), x[n], y[j]);
                 z = j ? vu_xmadd(z, c, sg) : vu_xmul(c, sg);
             }
-            if (z >> 31)
+            if ((z >> 31) ^ front)
                 continue;
             for (j = 0; j < 3; j++, o += 12) {
                 o[0] = vu_xmul(v[j].st[0], v[j].qz);
@@ -794,16 +797,16 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
         k += 2;
     } else if (L[k] == LIB_CLIPTSAC) {
         /* the stages a triangle goes through: qwords 33.x, 35.x on */
-        uint32_t f = L[k + 2] == LIB_FOG;
+        uint32_t f = L[k + 2] == LIB_FOG, cull = lib_at(vu, (uint16_t)m[QWI(35)]);
         if (L[k + 1] != LIB_CLIPEXIT ||
                 lib_at(vu, (uint16_t)m[QWI(33)]) != LIB_CLIPSETUP ||
-                lib_at(vu, (uint16_t)m[QWI(35)]) != LIB_CULLBACK ||
+                (cull != LIB_CULLBACK && cull != LIB_CULLFRONT) ||
                 (f && lib_at(vu, (uint16_t)m[QWI(36)]) != LIB_CLIPFOG) ||
                 lib_at(vu, (uint16_t)m[QWI(36u + f)]) != LIB_VKEC ||
                 m[QWI(31) + 2] != (f ? ONE : 0u))
             return 0;
         clip = 1;
-        kind |= VU_HLE_CULL;
+        kind |= VU_HLE_CULL | (cull == LIB_CULLFRONT ? VU_HLE_CULLF : 0u);
         k += 2;
     }
     if (L[k] == LIB_FOG) {

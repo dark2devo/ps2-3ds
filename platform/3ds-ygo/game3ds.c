@@ -133,6 +133,22 @@ static void pace_tick(void)
         s_pace.jit += gap > gap0 ? gap - gap0 : gap0 - gap;
         if (gap > s_pace.max)
             s_pace.max = gap;
+        /* a late picture, and what the threads did since the last one (a wait
+         * still going on is not in it) */
+        static unsigned told;
+        static uint64_t w0, v0, g0;
+        static u32 kb0;
+        const uint64_t w = rt.prof_wait, v = rt.prof_gs_idle, g = rt.prof_gss_idle;
+        const u32 kb = (u32)(gs_hw_stats()->tex_bytes >> 10);
+        if (gap > 72u * (SYSCLOCK_ARM11 / 1000u) && told < 600u) {
+            told++;
+            printf("late picture at vsync %u: %.0f ms; main waited %.0f, VU thread idle %.0f, GS thread "
+                   "idle %.0f, textures made %u KB\n", (unsigned)rt.vsync_count,
+                   (double)gap * 1000.0 / SYSCLOCK_ARM11, (double)(w - w0) * 1000.0 / SYSCLOCK_ARM11,
+                   (double)(v - v0) * 1000.0 / SYSCLOCK_ARM11, (double)(g - g0) * 1000.0 / SYSCLOCK_ARM11,
+                   (unsigned)(kb - kb0));
+        }
+        w0 = w, v0 = v, g0 = g, kb0 = kb;
         gap0 = gap;
     }
     last = t;
@@ -808,9 +824,11 @@ static void read_input(void)
     s_sticks[1] = axis(-cs.dy, 156);
     s_sticks[2] = axis(cp.dx, 156);
     s_sticks[3] = axis(-cp.dy, 156);
-    /* the PS2 game has no touch screen: a tap on the bottom screen writes
-     * a numbered marker to the log, to tie the numbers to a scene */
-    if (hidKeysDown() & KEY_TOUCH) {
+    /* a tap on the battle's map moves the cursor; anywhere else it writes a
+     * numbered marker to the log, to tie the numbers to a scene */
+    touchPosition tp;
+    hidTouchRead(&tp);
+    if ((hidKeysDown() & KEY_TOUCH) && !bottom_touch(tp.px, tp.py)) {
         static unsigned marks;
         printf("MARK %u at vsync %u (bottom screen tapped)\n", ++marks,
                (unsigned)rt.vsync_count);
@@ -1663,9 +1681,18 @@ static void pace_wait(void)
     }
 }
 
+/* "profscene=N": profmark's recording starts N vsyncs after the attack
+ * scene of an input script's "attack" (ps2rt/pad.c) */
+static int s_prof_scene;        /* (from 1: 0 is off) */
+
 static void on_frame(uint32_t vsync, void *user)
 {
     (void)user;
+    if (s_prof_scene && rt.scene_vsync &&
+        vsync >= rt.scene_vsync + (unsigned)s_prof_scene) {
+        s_prof_scene = 0;
+        ygo_prof_mark = 1;
+    }
     if (s_ahead)
         ps2rt_gs_ahead(s_ahead);
     if (s_pace_on)
@@ -1860,6 +1887,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 want_gss = atoi(line + 9) != 0;
             else if (!strncmp(line, "cdasync=", 8))
                 s_cd_async = atoi(line + 8) != 0;
+            else if (!strncmp(line, "profscene=", 10))
+                s_prof_scene = atoi(line + 10);
             else if (!strncmp(line, "profmark=", 9))
                 ygo_prof_by_mark = atoi(line + 9);
             else if (!strncmp(line, "profat=", 7))

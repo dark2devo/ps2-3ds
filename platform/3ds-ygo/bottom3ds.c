@@ -21,6 +21,7 @@
 #define H 240
 #define BOARD     0x005033a0u
 #define CURSOR    0x004fe920u
+#define HIGHLIGHT 0x004fe968u           /* s16: the highlighted piece's slot */
 #define PIECES    0x004fea10u
 #define PIECE_SZ  0x240u
 #define NPIECES   32
@@ -203,6 +204,27 @@ static int board_get(Board *b)
 }
 
 static int s_cell, s_x0, s_y0;
+static int s_map, s_mw, s_mh;           /* the map is up, its squares */
+static int s_hide, s_hide_slot;         /* the panel was put away, whose */
+
+static int highlight(void) { return (int)(rd(HIGHLIGHT) & 0xffffu); }
+
+int bottom_touch(int x, int y)
+{
+    if (!s_img || !s_map)
+        return 0;
+    if (gs_pica_bottom_panel() && !s_hide) {
+        s_hide = 1;
+        s_hide_slot = highlight();
+        return 1;
+    }
+    x -= s_x0;
+    y -= s_y0;
+    if (x < 0 || y < 0 || x >= s_cell * s_mw || y >= s_cell * s_mh)
+        return 0;
+    ps2rt_cursor_jump(x / s_cell, y / s_cell);
+    return 1;
+}
 
 static void paint(const Board *b)
 {
@@ -221,6 +243,12 @@ static void paint(const Board *b)
     s_x0 = (W - s_cell * b->w) / 2;
     s_y0 = (H - s_cell * b->h) / 2;
     memcpy(map, s_img + 2 * W * H, W * H * 2);
+    /* a move shown (board.md: bit 0x01 of +2 where the piece may go, 0x10
+     * where it may attack; 0x10 is there around a highlighted piece
+     * without a move too, so only with one) */
+    int moving = 0;
+    for (int i = 0; i < b->w * b->h; i++)
+        moving |= sq[16 * i + 1] && (sq[16 * i + 2] & 1);
     for (int i = 0; i < b->w * b->h; i++) {
         const uint8_t *q = sq + 16 * i;
         int c[3] = { 140, 130, 104 };
@@ -230,6 +258,11 @@ static void paint(const Board *b)
         case 2: c[0] = 132; c[1] = 126; c[2] = 118; break;
         case 3: c[0] = 98;  c[1] = 142; c[2] = 74;  break;
         case 7: c[0] = 48;  c[1] = 108; c[2] = 168; break;
+        }
+        if (moving && (q[2] & 0x10)) {
+            c[0] = 236; c[1] = 150; c[2] = 56;      /* attack: orange */
+        } else if (moving && (q[2] & 1)) {
+            c[0] = 70;  c[1] = 170; c[2] = 236;     /* move: blue */
         }
         /* the higher the lighter; blocked squares dark */
         int f = 170 + (hi > lo ? ((int8_t)q[12] - lo) * 110 / (hi - lo) : 60);
@@ -298,15 +331,27 @@ void bottom_frame(void)
                 paint(&b);
                 /* the GS thread reads the picture when its turn comes */
                 send_image(1);
-                if (h != hash)
+                static int wh;
+                if ((b.w << 8 | b.h) != wh)
                     printf("bottom: board %dx%d\n", b.w, b.h);
+                wh = b.w << 8 | b.h;
                 hash = h;
             }
             now.image = 1;
         }
     }
+    s_map = now.image;
+    if (!s_map || highlight() != s_hide_slot)
+        s_hide = 0;
+    now.hide = s_hide;
     if (now.image) {
+        s_mw = b.w;
+        s_mh = b.h;
         const float c = (float)s_cell;
+        /* one piece a square: the game keeps a stand-in in the last slot
+         * (31) on a square of another (a summon, a piece it looks at), and
+         * it would be drawn as the opponent's */
+        uint8_t taken[40 * 40 / 8] = { 0 };
         for (int i = 0; i < NPIECES; i++) {
             uint32_t p = PIECES + PIECE_SZ * (uint32_t)i;
             if (!rt.ram[p + 0x157u] || (int8_t)rt.ram[p + 0x95u] < 0)
@@ -314,6 +359,10 @@ void bottom_frame(void)
             float x = rdf(p + 0x20u) * 0.1f, z = rdf(p + 0x28u) * 0.1f;
             if (!(x > 0.0f && x < (float)b.w && z > 0.0f && z < (float)b.h))
                 continue;
+            const int at = (int)z * b.w + (int)x;
+            if (taken[at >> 3] & (1 << (at & 7)))
+                continue;
+            taken[at >> 3] |= (uint8_t)(1 << (at & 7));
             x = (float)s_x0 + x * c;
             z = (float)s_y0 + z * c;
             /* the Symbol a diamond, the monsters discs */

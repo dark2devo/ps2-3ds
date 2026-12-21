@@ -125,6 +125,8 @@ void ps2rt_gs_ahead(uint32_t n);
  * skipped; the previous picture stays). Always 1 with frameskip off. */
 int ps2rt_frame_shown(void);
 void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len);
+/* the battle's cursor to a square, if the player may move it now */
+void ps2rt_cursor_jump(int col, int row);
 
 /* the stall sampler, for a platform watchdog thread: between begin and
  * end every recompiled function entry counts itself; end logs "stall:"

@@ -297,3 +297,74 @@ void hle_0031c6e0(EECtx *ctx)
     }
     memcpy(rt.ram + o + S_CORNERS, c, sizeof c);
 }
+
+/* ---- The battle's cursor ----
+ *
+ * 002c81e0 moves it: from the buttons and the stick it makes a direction
+ * (DIR_X), moves the position and glides to the nearest square's middle.
+ * ps2rt_cursor_jump puts it on a square at once. Only where the game would
+ * have listened to the stick: it clears the direction there, and leaves the
+ * function before that when a menu is open, a piece moves or it is the
+ * opponent's turn. */
+#define BOARD     0x005033a0u
+#define CUR_X     0x004fe940u           /* f32; z at +8 */
+#define CUR_GLIDE 0x004fe96bu           /* u8: 1 gliding */
+#define CUR_FROM  0x004fe926u           /* s16 column, row of the glide's start; */
+#define CUR_TO    0x004fe92cu           /* and its end */
+#define DIR_X     0x00493638u
+#define MARK_BITS 0x7fc0d1e5u           /* no direction the game makes */
+
+void ps2rt_cursor_jump(int col, int row)
+{
+    rt.jump = 0x10000u | (uint32_t)(row & 255) << 8 | (uint32_t)(col & 255);
+    rt.jump_vsync = rt.vsync_count;
+}
+
+/* may the cursor stand there (0036a670: the kind of the square's ground) */
+static int can_stand(uint32_t col, uint32_t row)
+{
+    uint32_t b = rd(BOARD);
+    if (!ram_ok(b, 80u) || rd(b + 36u) > 7u)
+        return 0;
+    uint32_t h = rd(b + 4u + 4u * rd(b + 36u)), sq = rd(b + 48u);
+    if (!ram_ok(h, 4u) || col >= rt.ram[h] || row >= rt.ram[h + 1u])
+        return 0;
+    sq += (row * rt.ram[h] + col) * 16u;
+    if (!ram_ok(sq, 16u) || !rt.ram[sq + 1u])
+        return 0;
+    uint32_t k = 0x00421610u + 2u * rt.ram[sq + 1u];
+    k = (uint32_t)(rt.ram[k] | rt.ram[k + 1u] << 8) + rt.ram[sq];
+    return rt.ram[0x00421630u + 4u * k] & 15;
+}
+
+void hle_002c81e0(EECtx *ctx)
+{
+    uint32_t j = rt.jump, was = rd(DIR_X), b;
+    if (!j) {
+        orig_002c81e0(ctx);
+        return;
+    }
+    const uint32_t mark = MARK_BITS;
+    memcpy(rt.ram + DIR_X, &mark, 4);
+    orig_002c81e0(ctx);
+    b = rd(BOARD);
+    if (rd(DIR_X) == mark || !ram_ok(b, 80u) || rt.ram[b + 69u] == 13) {
+        if (rd(DIR_X) == mark)
+            memcpy(rt.ram + DIR_X, &was, 4);
+        if (rt.vsync_count - rt.jump_vsync > 15u)
+            rt.jump = 0;                /* not now */
+        return;
+    }
+    rt.jump = 0;
+    if (!can_stand(j & 255u, j >> 8 & 255u))
+        return;
+    const float x = (float)(j & 255u) * 10.0f + 5.0f, z = (float)(j >> 8 & 255u) * 10.0f + 5.0f;
+    memcpy(rt.ram + CUR_X, &x, 4);
+    memcpy(rt.ram + CUR_X + 8u, &z, 4);
+    /* a glide at its end: the game's next call updates the height, the ring
+     * and what is highlighted, as after any other */
+    const int16_t to[2] = { (int16_t)(j & 255u), (int16_t)(j >> 8 & 255u) };
+    memcpy(rt.ram + CUR_FROM, to, 4);
+    memcpy(rt.ram + CUR_TO, to, 4);
+    rt.ram[CUR_GLIDE] = 1;
+}

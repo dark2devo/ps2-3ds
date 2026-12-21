@@ -36,6 +36,7 @@ extern "C" {
  *   TRANS_CONVERT_MVP_SCALE, the two in one module)
  *   [CLIP_TRIANGLESTRIP_ARRAY, CLIP_SHARED's no-clip exit]   (clip)
  *   | CLIP_TRIANGLESTRIP_ARRAY_CULLFACE, CLIP_STANDARD with CULL_BACKFACE
+ *     (or CULL_FRONTFACE: VU_HLE_CULLF)
  *   [CLIP_FOG_LINEAR] VIEWPORT_KICK_END_CLIP a triangle      VU_HLE_CULL
  *   [FOG_LINEAR]                                   VU_HLE_FOG
  *   VIEWPORT_KICK_END_ARRAY, EXECUTE_ENDSTAGE
@@ -60,8 +61,10 @@ enum {
     VU_HLE_LOCAL  = 512,    /* with LIGHT and LMAT: local lights too, amb what
                                the colour starts from */
     VU_HLE_SETC   = 1024,   /* the vertices' c are all qword 27 */
-    VU_HLE_CULL   = 128     /* back faces not drawn: a strip's triangle i is
+    VU_HLE_CULL   = 128,    /* back faces not drawn: a strip's triangle i is
                                where (-1)^i * (its area in x/w, y/w) < 0 */
+    VU_HLE_CULLF  = 2048    /* with CULL: CULL_FRONTFACE, the other way:
+                               drawn where that is negative */
 };
 /* the first chain taken over */
 #define VU_HLE_LIGHT_FOG (VU_HLE_LIGHT | VU_HLE_FOG)

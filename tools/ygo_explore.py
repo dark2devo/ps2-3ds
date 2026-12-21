@@ -8,7 +8,7 @@ From the state FROM ("start" is the first) a copy plays the buttons, N
 vsyncs in all, and becomes the state NAME: DIR/NAME.png, DIR/NAME.ram.
 BUTTONS are names joined by + (up down left right x o tri sq l1 r1 l2 r2
 start select, - for none); 4 vsyncs each, then 10 of none, unless VSYNCS
-says otherwise. With "calls" the functions entered are logged to
+says otherwise; @COL,ROW puts the battle's cursor on a square. With "calls" the functions entered are logged to
 DIR/NAME.calls and the state does not stay.
 """
 import os
@@ -44,7 +44,11 @@ def main():
         play.append(args.pop(0))
     for a in args:
         b, _, k = a.partition(":")
-        v = 0 if b == "-" else sum(BITS[x] for x in b.split("+"))
+        if b[0] == "@":
+            col, row = map(int, b[1:].split(","))
+            v = 1 << 31 | row << 24 | col << 16
+        else:
+            v = 0 if b == "-" else sum(BITS[x] for x in b.split("+"))
         play.append("%x:%d" % (v, int(k or 4)))
         if not k:
             play.append("0:10")
