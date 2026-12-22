@@ -1,6 +1,7 @@
 /*
  * bottom3ds.c -- the bottom screen: a map of the board in a battle, the
- * game's wall picture otherwise, and a button for the Attributes' chart.
+ * game's wall picture otherwise, and a button for the Attributes' chart;
+ * while Select Monster is up the highlighted monster's Capability card.
  * Everything else (menus, messages, the info panel) stays on the top
  * screen, where the game draws it.
  *
@@ -33,7 +34,7 @@
 #define E_WALL    59u                   /* the memory card screens' wall, 640x448 */
 #define E_ICONS   13u                   /* the Attributes' icons, images 1-8 */
 
-static u16 *s_img;                      /* shown, map, wall, chart: W x H RGB565 each */
+static u16 *s_img;                      /* shown, map, wall, chart, card: W x H RGB565 each */
 static char s_path[128];
 static PrintConsole *s_con;
 static u16 *s_con_fb, *s_con_off;
@@ -275,7 +276,7 @@ static void art(void)
 
 int bottom_init(const char *disc_dir, PrintConsole *con)
 {
-    s_img = malloc(4 * W * H * 2);
+    s_img = malloc(5 * W * H * 2);
     s_con_off = malloc(W * H * 2);
     if (!s_img || !s_con_off) {
         free(s_img);
@@ -297,6 +298,386 @@ void bottom_console(void)
     s_con->frameBuffer = s_con_fb;
     memset(s_con_fb, 0, W * H * 2);
     gfxFlushBuffers();
+}
+
+/* ---- The Capability card (docs/ygo/monsters.md) ----
+ * While Select Monster's list is up (on the top screen, as the game has
+ * it) the highlighted monster's card is drawn here as the game's
+ * Capability page has it. The scene's cursor, the order of the list (a
+ * line's slot of the monsters owned), the slots (bit 0 owned, 5-13 the
+ * monster, 16-19 its level, 20 on its EXP), the monsters' table (28 bytes
+ * each) and the growth a level (signed percent, by growth curve,
+ * Attribute, stat and level), as 0038c590 reads them */
+#define SEL      0x004934d0u            /* +2 the cursor, +6 lines */
+#define ORDER    0x004933b0u
+#define SLOTS    0x00492790u
+#define MONSTERS 0x00417800u
+#define NMON     277
+#define GROWTH   0x00421340u
+#define SPAS     0x0041ab90u            /* 14 bytes a monster (monsters.md) */
+#define RANGES   0x00423b10u            /* 9 rows of 9 bits a range */
+#define R_ICON   0x00424280u            /* a range's icon: 8 +, 9 X, 14 square */
+#define R_MOVE   0x004215d0u            /* s8: the number shown, Move's */
+#define R_ATK    0x004215f0u            /* Attack's */
+#define FLAGS    0x0048fde4u            /* the game's flags, a bit each */
+#define POOL     0x00511c28u            /* the choices' controllers */
+#define POOL_END 0x00511fa8u
+
+static int u16at(uint32_t a) { return rt.ram[a] | rt.ram[a + 1] << 8; }
+
+/* Select Monster's list is open: a controller of the pool open (+4 0x81,
+ * +8 1, sane counts) with lines 56 high (+0x22), 3 of them shown (+0xc) */
+static int select_monster(void)
+{
+    for (uint32_t a = POOL; a <= POOL_END; a += 0x80u) {
+        const int n = u16at(a + 0xau);
+        if (rt.ram[a + 4u] == 0x81u && rt.ram[a + 8u] == 1u && n >= 1 && n <= 255 &&
+            rt.ram[a + 0xcu] == 3u && u16at(a + 0x22u) == 56)
+            return 1;
+    }
+    return 0;
+}
+
+/* stat s of a monster at level lvl (0038c590): a level's growth each */
+static int grow(int v, const uint8_t *m, int s, int lvl)
+{
+    for (int k = 0; k < lvl - 1 && k < 9; k++) {
+        const int p = (int8_t)rt.ram[GROWTH + (uint32_t)(((8 * m[22] + (m[1] & 15)) * 9 + s) * 9 + k)];
+        v = (v + (p < 0 ? p * v - 99 : p * v + 99) / 100) & 0xffff;
+    }
+    return v;
+}
+
+/* the monsters' names: 0x1f between them, the first the monster 0's
+ * (D_MESS, where the game loaded it) */
+static uint32_t s_names;
+static const char *s_key = "Happy Lover\x1f";
+
+static uint32_t names_at(void)
+{
+    const size_t k = strlen(s_key);
+    if (s_names && !memcmp(rt.ram + s_names, s_key, k))
+        return s_names;
+    s_names = 0;
+    for (uint32_t a = 0x100000u; a + k < EE_RAM_SIZE; a++) {
+        const uint8_t *p = memchr(rt.ram + a, 'H', EE_RAM_SIZE - k - a);
+        if (!p)
+            break;
+        a = (uint32_t)(p - rt.ram);
+        if (!memcmp(p, s_key, k)) {
+            s_names = a;
+            break;
+        }
+    }
+    return s_names;
+}
+
+static void mon_name(int id, char *o, size_t cap)
+{
+    uint32_t a = names_at();
+    o[0] = 0;
+    if (!a)
+        return;
+    for (int i = 0; i < id && a < EE_RAM_SIZE - 1; a++)
+        i += rt.ram[a] == 0x1f;
+    size_t n = 0;
+    for (; a < EE_RAM_SIZE && rt.ram[a] != 0x1f && rt.ram[a] && n + 1 < cap; a++)
+        if (rt.ram[a] >= 32 && rt.ram[a] < 127)
+            o[n++] = (char)rt.ram[a];
+    o[n] = 0;
+}
+
+/* a string in the game's memory, its address (0 none) */
+static uint32_t find(const char *k, size_t n)
+{
+    for (uint32_t a = 0x100000u; a + n < EE_RAM_SIZE; a++) {
+        const uint8_t *p = memchr(rt.ram + a, k[0], EE_RAM_SIZE - n - a);
+        if (!p)
+            break;
+        a = (uint32_t)(p - rt.ram);
+        if (!memcmp(p, k, n))
+            return a;
+    }
+    return 0;
+}
+
+/* a message file's table: u16 a message, its string at the entry's own
+ * address plus the value; the entry of the monster 0's message, found from
+ * its text and checked by the monster 34's */
+static uint32_t at_entry(uint32_t e, int id)
+{
+    const uint32_t q = e + 2u * (uint32_t)id;
+    return q + (uint32_t)u16at(q);
+}
+static int is_entry(uint32_t e, const char *k0, const char *k34)
+{
+    return e && e + 600 < EE_RAM_SIZE && at_entry(e, 0) < EE_RAM_SIZE - 64 &&
+           !memcmp(rt.ram + at_entry(e, 0), k0, strlen(k0)) &&
+           at_entry(e, 34) < EE_RAM_SIZE - 64 &&
+           !memcmp(rt.ram + at_entry(e, 34), k34, strlen(k34));
+}
+static uint32_t table(uint32_t *cache, const char *k0, const char *k34)
+{
+    if (is_entry(*cache, k0, k34))
+        return *cache;
+    *cache = 0;
+    const uint32_t a = find(k0, strlen(k0));
+    for (uint32_t e = a > 0x8000u ? a - 0x8000u : 0; a && e < a; e += 2)
+        if (is_entry(e, k0, k34))
+            return *cache = e;
+    return 0;
+}
+
+/* the SPA's name (0) or text (1) of a monster, the game's codes made
+ * ASCII: 0x91 a space, 0x1d a new line, 0x0f the numbers given in turn,
+ * 0x80 an opening quote */
+static void spa_text(int which, int id, const int *num, char *o, size_t cap)
+{
+    static uint32_t s_tab[2];
+    static const char *const k0[2] = { "Heart Beam\x1f",
+        "Helps\x91" "1\x91monster\x1dwithin\x91" "Effect\x91Range\x1drecover\x91\x0f\x91PP.\x1f" };
+    static const char *const k34[2] = { "Perfect Block\x1f", "Neutralizes\x91" "an\x91" "enemy" };
+    const uint32_t e = table(&s_tab[which], k0[which], k34[which]);
+    size_t n = 0;
+    int k = 0;
+    o[0] = 0;
+    if (!e)
+        return;
+    for (uint32_t a = at_entry(e, id); a < EE_RAM_SIZE && n + 8 < cap; a++) {
+        const uint8_t c = rt.ram[a];
+        if (c == 0x1f || !c)
+            break;
+        if (c == 0x0f)
+            n += (size_t)snprintf(o + n, cap - n, "%d", num[k < 1 ? k++ : 1]);
+        else if (c == 0x91)
+            o[n++] = ' ';
+        else if (c == 0x1d)
+            o[n++] = '\n';
+        else if (c == 0x80)
+            o[n++] = '"';
+        else if (c >= 32 && c < 127)
+            o[n++] = (char)c;
+    }
+    o[n] = 0;
+}
+
+/* the console's 8 x 8 font, k times as large */
+static void glyphs(u16 *d, int x, int y, int k, const char *s, u16 c)
+{
+    const ConsoleFont *f = &s_con->font;
+    for (; *s; s++, x += 8 * k) {
+        const int ch = (unsigned char)*s - f->asciiOffset;
+        if (!f->gfx || ch < 0 || ch >= f->numChars)
+            continue;
+        const uint8_t *g = f->gfx + 8 * ch;
+        for (int r = 0; r < 8 * k; r++)
+            for (int q = 0; q < 8 * k; q++)
+                if (g[r / k] >> (7 - q / k) & 1)
+                    dot(d, x + q, y + r, c);
+    }
+}
+
+/* glyphs as the game's pages letter them: a black shadow, the colour
+ * from top (a) to bottom (b) */
+static void gtext(u16 *d, int x, int y, int k, const char *s, const int a[3], const int b[3])
+{
+    const ConsoleFont *f = &s_con->font;
+    for (; *s; s++, x += 8 * k) {
+        const int ch = (unsigned char)*s - f->asciiOffset;
+        if (!f->gfx || ch < 0 || ch >= f->numChars)
+            continue;
+        const uint8_t *g = f->gfx + 8 * ch;
+        for (int r = 0; r < 8 * k; r++)
+            for (int q = 0; q < 8 * k; q++)
+                if (g[r / k] >> (7 - q / k) & 1)
+                    dot(d, x + q + 1, y + r + 1, 0);
+        for (int r = 0; r < 8 * k; r++) {
+            const int u = r * 256 / (8 * k - 1);
+            const u16 c = rgb(a[0] + (b[0] - a[0]) * u / 256, a[1] + (b[1] - a[1]) * u / 256,
+                              a[2] + (b[2] - a[2]) * u / 256);
+            for (int q = 0; q < 8 * k; q++)
+                if (g[r / k] >> (7 - q / k) & 1)
+                    dot(d, x + q, y + r, c);
+        }
+    }
+}
+
+static void fill(u16 *d, int x0, int y0, int x1, int y1, u16 c)
+{
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++)
+            dot(d, x, y, c);
+}
+
+
+static const char *const s_attr[8] = { "LIGHT", "DARK", "FIRE", "WATER", "EARTH", "WIND", "WOOD",
+                                       "THUNDER" };
+static const int s_attr_icon[8] = { 7, 8, 1, 5, 3, 4, 2, 6 };          /* E_ICONS' */
+static const char *const s_type[21] = {
+    "", "Fairy", "Fiend", "Zombie", "Spellcaster", "Warrior", "Beast-Warrior", "Dragon",
+    "Sea Serpent", "Dinosaur", "Machine", "Rock", "Reptile", "Beast", "Winged Beast", "Fish",
+    "Insect", "Plant", "Thunder", "Aqua", "Pyro" };
+
+/* a range's icon (R_ICON): a yellow square with a + , an X or a square */
+static void range_icon(u16 *d, int x, int y, int kind)
+{
+    const u16 face = rgb(246, 246, 128), ink = rgb(44, 44, 44);
+    fill(d, x, y, x + 11, y + 11, face);
+    for (int i = 2; i < 9; i++)
+        switch (kind) {
+        case 9:  dot(d, x + i, y + i, ink); dot(d, x + 10 - i, y + i, ink); break;
+        case 14: dot(d, x + i, y + 2, ink); dot(d, x + i, y + 8, ink);
+                 dot(d, x + 2, y + i, ink); dot(d, x + 8, y + i, ink); break;
+        default: dot(d, x + 5, y + i, ink); dot(d, x + i, y + 5, ink); break;
+        }
+}
+
+/* a range's grid (RANGES): n x n squares of c pixels, the middle n of the
+ * 9; on_rgb where the range reaches, the middle square the monster's */
+static void range_grid(u16 *d, int x, int y, int code, int n, int c, u16 on, int lit)
+{
+    const int o = (9 - n) / 2;
+    for (int r = 0; r < n; r++) {
+        const int bits = code < 0 ? 0 : u16at(RANGES + 18u * (uint32_t)code + 2u * (uint32_t)(r + o));
+        for (int q = 0; q < n; q++) {
+            /* (the game's: light lines, dark squares) */
+            const u16 sq = lit && bits >> (q + o) & 1 ? on : lit ? rgb(64, 64, 64) : rgb(40, 40, 40);
+            fill(d, x + q * c, y + r * c, x + (q + 1) * c + 1, y + (r + 1) * c + 1,
+                 lit ? rgb(220, 220, 220) : rgb(110, 110, 110));
+            fill(d, x + q * c + 1, y + r * c + 1, x + (q + 1) * c, y + (r + 1) * c, sq);
+        }
+    }
+}
+
+/* the card of a slot's monster into s_img's fifth picture */
+static void card(uint32_t w)
+{
+    u16 *d = s_img + 4 * W * H;
+    const int id = (int)(w >> 5 & 0x1ffu), lvl = (int)(w >> 16 & 15u), exp = (int)(w >> 20);
+    const uint8_t *m = rt.ram + MONSTERS + 28u * (uint32_t)(id < NMON ? id : 0);
+    const uint8_t *sp = rt.ram + SPAS + 14u * (uint32_t)(id < NMON ? id : 0);
+    const uint8_t *cap = rt.ram + MONSTERS + 28u * (278u + (m[17] & 15u));
+    const int pp = grow(m[4] | m[5] << 8, m, 2, lvl), at = grow(m[6] | m[7] << 8, m, 0, lvl);
+    const int df = grow(m[8] | m[9] << 8, m, 1, lvl), ap = grow(m[10] | m[11] << 8, m, 3, lvl);
+    const int pap = grow(m[12] | m[13] << 8, m, 4, lvl), mp = grow(m[14] | m[15] << 8, m, 5, lvl);
+    const int e = m[1] & 7, mv = m[2] & 0x1f, ak = m[3] & 0x1f;
+    const int spa_ap = sp[8] | sp[9] << 8, uses = sp[10], sc = sp[6] & 0x1f;
+    /* the SPA there (00391510): from the level in the code's top 4 bits,
+     * or with the game's flag 1124 */
+    const int spa = spa_ap && (lvl >= sp[11] >> 4 || (rt.ram[FLAGS + 1124 / 8] >> (1124 % 8) & 1));
+    /* the colours of the game's page (its 0..197 brightened to 0..246) */
+    static const int white[3] = { 250, 250, 246 }, grey[3] = { 200, 200, 196 };
+    static const int ytop[3] = { 250, 250, 240 }, ybot[3] = { 246, 246, 48 };
+    static const int gtop[3] = { 236, 246, 240 }, gbot[3] = { 95, 240, 95 };
+    static const int otop[3] = { 255, 236, 140 }, obot[3] = { 240, 130, 12 };
+    static const int dim[3] = { 150, 146, 136 };
+    const u16 ink = rgb(250, 250, 246);
+    char s[256];
+    for (int y = 0; y < H; y++)                 /* the dimmed scene's brown */
+        fill(d, 0, y, W, y + 1, rgb(74 - y * 20 / H, 64 - y * 18 / H, 54 - y * 16 / H));
+    gtext(d, 6, 2, 2, "Capability", otop, obot);
+    fill(d, 0, 19, W, 21, rgb(28, 46, 37));
+    /* the name in its black bar, the Attribute, the type */
+    mon_name(id, s, sizeof s);
+    const int big = (int)strlen(s) * 16 <= 180;
+    fill(d, 4, 23, 190, 41, 0);
+    gtext(d, 8, big ? 24 : 28, big ? 2 : 1, s, white, white);
+    size_t len = 0;
+    uint8_t *ic = entry(E_ICONS, &len);
+    icon(d, ic, len, s_attr_icon[e], 18, 52, 1);
+    free(ic);
+    gtext(d, 34, 46, 1, s_attr[e], white, grey);
+    gtext(d, 106, 46, 1, m[0] < 21 ? s_type[m[0]] : "", white, grey);
+    /* the level, the numbers (at this level, before cards and Symbols) */
+    gtext(d, 8, 60, 1, "Level", ytop, ybot);
+    snprintf(s, sizeof s, "%d", lvl);
+    gtext(d, 50, 56, 2, s, ytop, ybot);
+    gtext(d, 74, 60, 1, "EXP", ytop, ybot);
+    snprintf(s, sizeof s, "%d", exp);
+    gtext(d, 102, 60, 1, s, white, white);
+    gtext(d, 128, 60, 1, "Next", ytop, ybot);
+    snprintf(s, sizeof s, "%d", 100 - exp > 0 ? 100 - exp : 0);
+    gtext(d, 166, 60, 1, s, white, white);
+    static const int stc[6][3] = { { 240, 95, 95 },  { 246, 220, 60 }, { 246, 220, 60 },
+                                   { 102, 246, 111 }, { 128, 135, 246 }, { 102, 246, 111 } };
+    const struct { const char *k; int v, x, y, c; } st[6] = {
+        { "AP", ap, 8, 74, 3 }, { "+AP", pap, 64, 74, 5 }, { "MP", mp, 130, 74, 4 },
+        { "PP", pp, 8, 88, 0 }, { "AT", at, 72, 88, 1 }, { "DF", df, 130, 88, 2 } };
+    for (int i = 0; i < 6; i++) {
+        gtext(d, st[i].x, st[i].y, 1, st[i].k, white, stc[st[i].c]);
+        snprintf(s, sizeof s, "%d", st[i].v);
+        gtext(d, st[i].x + 8 * (int)strlen(st[i].k) + 4, st[i].y, 1, s, white, white);
+    }
+    /* the capsule (the rank's record after the monsters): navy, a light
+     * and a darker grey-green line round it */
+    fill(d, 196, 23, W - 6, 98, rgb(166, 199, 166));
+    fill(d, 198, 25, W - 8, 96, rgb(111, 151, 128));
+    fill(d, 199, 26, W - 9, 95, rgb(23, 35, 103));
+    gtext(d, 210, 29, 1, "Capsule info", white, white);
+    static const char rank[] = "SABCD";
+    gtext(d, 206, 49, 1, "Rank", white, grey);
+    snprintf(s, sizeof s, "%c", rank[(m[17] & 15) < 5 ? m[17] & 15 : 4]);
+    gtext(d, 252, 42, 2, s, white, grey);
+    gtext(d, 206, 66, 1, "PP", white, stc[0]);
+    snprintf(s, sizeof s, "%d", cap[4] | cap[5] << 8);
+    gtext(d, 230, 66, 1, s, white, white);
+    gtext(d, 206, 80, 1, "DF", white, stc[2]);
+    snprintf(s, sizeof s, "%d", cap[8] | cap[9] << 8);
+    gtext(d, 230, 80, 1, s, white, white);
+    fill(d, 4, 101, W - 4, 103, rgb(28, 46, 37));
+    /* Move, Attack, SPA: the icon and number, the grid (00348850) */
+    gtext(d, 8, 106, 1, "Move", ytop, ybot);
+    range_icon(d, 44, 104, rt.ram[R_ICON + mv]);
+    snprintf(s, sizeof s, "%d", (int8_t)rt.ram[R_MOVE + mv]);
+    gtext(d, 58, 106, 1, s, white, white);
+    range_grid(d, 8, 118, mv, 9, 6, rgb(95, 95, 191), 1);
+    gtext(d, 76, 106, 1, "Attack", ytop, ybot);
+    range_icon(d, 126, 104, rt.ram[R_ICON + ak]);
+    snprintf(s, sizeof s, "%d", (int8_t)rt.ram[R_ATK + ak]);
+    gtext(d, 140, 106, 1, s, white, white);
+    range_grid(d, 76, 118, ak, 7, 7, rgb(191, 95, 95), 1);
+    gtext(d, 160, 106, 1, "SPA", spa ? ytop : dim, spa ? ybot : dim);
+    range_grid(d, 160, 118, spa ? sc : -1, 7, 7, rgb(95, 191, 119), spa);
+    gtext(d, 218, 120, 1, "SPA Uses", spa ? gtop : dim, spa ? gbot : dim);
+    gtext(d, 218, 140, 1, "SPA AP", spa ? gtop : dim, spa ? gbot : dim);
+    if (spa) {
+        snprintf(s, sizeof s, "%d/%d", uses, uses);
+        gtext(d, W - 10 - 8 * (int)strlen(s), 130, 1, s, white, white);
+        snprintf(s, sizeof s, "%d", spa_ap);
+        gtext(d, W - 10 - 8 * (int)strlen(s), 150, 1, s, white, white);
+    } else {
+        gtext(d, W - 18, 130, 1, "-", dim, dim);
+        gtext(d, W - 18, 150, 1, "-", dim, dim);
+    }
+    /* the SPA's name and text in the game's black box: the amount (+4) and
+     * the turns (the code's low 4 bits) in its blanks, the other way round
+     * for 201 (003471f0) */
+    fill(d, 4, 176, W - 4, H - 3, 0);
+    if (spa) {
+        int num[2] = { sp[4] | sp[5] << 8, sp[11] & 15 };
+        if (id == 201) {
+            const int x = num[0];
+            num[0] = num[1];
+            num[1] = x;
+        }
+        spa_text(0, id, num, s, sizeof s);
+        glyphs(d, 12, 181, 1, s, ink);
+        spa_text(1, id, num, s, sizeof s);
+        int y = 193, x = 12;            /* (4 lines at most) */
+        for (const char *c = s; *c && y < H - 12; c++) {
+            if (*c == '\n' || x > W - 20) {
+                y += 11;
+                x = 12;
+                if (*c == '\n')
+                    continue;
+            }
+            const char g[2] = { *c, 0 };
+            glyphs(d, x, y, 1, g, ink);
+            x += 8;
+        }
+    } else
+        glyphs(d, 12, 181, 1, spa_ap ? "SPA: not yet at this level" : "No SPA",
+               rgb(dim[0], dim[1], dim[2]));
 }
 
 /* ---- the board ---- */
@@ -321,6 +702,7 @@ static int board_get(Board *b)
 
 static int s_cell, s_x0, s_y0;
 static int s_map, s_mw, s_mh;           /* the map is up, its squares */
+static int s_card;                      /* the Capability card is up */
 
 int bottom_touch(int x, int y)
 {
@@ -330,6 +712,8 @@ int bottom_touch(int x, int y)
         s_chart = 0;
         return 1;
     }
+    if (s_card)
+        return 0;                       /* (the card has no button) */
     if (x < 3 + BTN + 4 && y < 3 + BTN + 4) {
         s_chart = 1;
         return 1;
@@ -443,16 +827,35 @@ void bottom_frame(void)
         send_image(0);
         was.n = -1;
     }
-    static int chart_was;
-    if (s_chart != chart_was) {         /* the chart, or the wall again */
-        chart_was = s_chart;
-        memcpy(s_img, s_img + (s_chart ? 3 : 2) * W * H, W * H * 2);
+    /* Select Monster: the highlighted monster's card, drawn again when it
+     * changes */
+    static uint32_t card_w;
+    int fresh = 0;
+    s_card = 0;
+    if (!s_chart && select_monster()) {
+        const int line = u16at(SEL + 2u), slot = rt.ram[ORDER + (uint32_t)line];
+        const uint32_t w = slot < 64 ? rd(SLOTS + 4u * (uint32_t)slot) : 0;
+        if (w & 1u) {
+            s_card = 1;
+            if (w != card_w) {
+                card_w = w;
+                card(w);
+                fresh = 1;
+            }
+        }
+    }
+    /* the picture: the chart, the card or the wall */
+    static int shown = 2;
+    const int want = s_chart ? 3 : s_card ? 4 : 2;
+    if (want != shown || (fresh && want == 4)) {
+        shown = want;
+        memcpy(s_img, s_img + want * W * H, W * H * 2);
         send_image(0);
         was.n = -1;
     }
     memset(&now, 0, sizeof now);
     Board b;
-    if (!s_chart && board_get(&b)) {
+    if (!s_chart && !s_card && board_get(&b)) {
         int any = 0;
         for (int i = 0; i < NPIECES; i++) {
             uint32_t p = PIECES + PIECE_SZ * (uint32_t)i;
