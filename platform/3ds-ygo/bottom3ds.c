@@ -549,6 +549,8 @@ static void range_grid(u16 *d, int x, int y, int code, int n, int c, u16 on, int
     }
 }
 
+#define CARD_BTN 18                     /* the chart's button on the card, at 3, 1 */
+
 /* the card of a slot's monster into s_img's fifth picture */
 static void card(uint32_t w)
 {
@@ -575,7 +577,20 @@ static void card(uint32_t w)
     char s[256];
     for (int y = 0; y < H; y++)                 /* the dimmed scene's brown */
         fill(d, 0, y, W, y + 1, rgb(74 - y * 20 / H, 64 - y * 18 / H, 54 - y * 16 / H));
-    gtext(d, 6, 2, 2, "Capability", otop, obot);
+    /* the chart's button, smaller, at the top left (CARD_BTN); the title
+     * right of it */
+    {
+        size_t il = 0;
+        uint8_t *ie = entry(E_ICONS, &il);
+        const u16 rim = rgb(220, 200, 140), face = rgb(40, 36, 70);
+        for (int y = 1; y < 1 + CARD_BTN; y++)
+            for (int x = 3; x < 3 + CARD_BTN; x++)
+                d[y * W + x] = x == 3 || y == 1 || x == 2 + CARD_BTN || y == CARD_BTN ? rim : face;
+        icon(d, ie, il, 7, 3 + CARD_BTN / 2 - 3, 1 + CARD_BTN / 2 - 3, 1);   /* Light */
+        icon(d, ie, il, 8, 3 + CARD_BTN / 2 + 3, 1 + CARD_BTN / 2 + 3, 1);   /* Dark */
+        free(ie);
+    }
+    gtext(d, 30, 2, 2, "Capability", otop, obot);
     fill(d, 0, 19, W, 21, rgb(28, 46, 37));
     /* the name in its black bar, the Attribute, the type */
     mon_name(id, s, sizeof s);
@@ -712,9 +727,8 @@ int bottom_touch(int x, int y)
         s_chart = 0;
         return 1;
     }
-    if (s_card)
-        return 0;                       /* (the card has no button) */
-    if (x < 3 + BTN + 4 && y < 3 + BTN + 4) {
+    if (s_card ? x < 3 + CARD_BTN + 16 && y < 1 + CARD_BTN + 3
+               : x < 3 + BTN + 4 && y < 3 + BTN + 4) {
         s_chart = 1;
         return 1;
     }
@@ -756,6 +770,11 @@ static void paint(const Board *b)
      * chosen, bit 0x40: its range */
     const int moving = (b->flags & (BF_MOVE | BF_PLACE)) != 0;
     const int spa = (b->flags & BF_SPA) != 0;
+    /* layered as the 3D board shows them: the square (its terrain, or the
+     * start area's blue while pieces are placed: +3 bit 0x02), a move's
+     * square a little smaller on it, an attack's smaller still, so the
+     * move's shows round it */
+    const int place = (b->flags & BF_PLACE) != 0;
     for (int i = 0; i < b->w * b->h; i++) {
         const uint8_t *q = sq + 16 * i;
         int c[3] = { 140, 130, 104 };
@@ -766,23 +785,44 @@ static void paint(const Board *b)
         case 3: c[0] = 98;  c[1] = 142; c[2] = 74;  break;
         case 7: c[0] = 48;  c[1] = 108; c[2] = 168; break;
         }
-        if (spa && (q[2] & 0x40)) {
-            c[0] = 196; c[1] = 96;  c[2] = 236;     /* SPA: violet */
-        } else if (moving && (q[2] & 0x10)) {
-            c[0] = 236; c[1] = 150; c[2] = 56;      /* attack: orange */
-        } else if (moving && (q[2] & 1)) {
-            c[0] = 70;  c[1] = 170; c[2] = 236;     /* move: blue */
+        if (place && (q[3] & 2)) {      /* the start area: the terrain blued */
+            c[0] = (c[0] + 40) / 2;
+            c[1] = (c[1] + 120) / 2;
+            c[2] = (c[2] + 250) / 2;
         }
         /* the higher the lighter; blocked squares dark */
         int f = 170 + (hi > lo ? ((int8_t)q[12] - lo) * 110 / (hi - lo) : 60);
         if (q[2] & 0x20)
             f = f * 2 / 5;
-        u16 in = rgb(c[0] * f / 256, c[1] * f / 256, c[2] * f / 256);
-        u16 ln = rgb(c[0] * f / 420, c[1] * f / 420, c[2] * f / 420);
         u16 *d = map + (s_y0 + i / b->w * s_cell) * W + s_x0 + i % b->w * s_cell;
+        const u16 in = rgb(c[0] * f / 256, c[1] * f / 256, c[2] * f / 256);
+        const u16 ln = rgb(c[0] * f / 420, c[1] * f / 420, c[2] * f / 420);
         for (int y = 0; y < s_cell; y++)
             for (int x = 0; x < s_cell; x++)
                 d[y * W + x] = x && y ? in : ln;
+        /* the marks over it, each inset (k1 the move's, k2 the attack's) */
+        const int k1 = s_cell >= 10 ? 2 : 1, k2 = s_cell >= 10 ? s_cell / 4 + 1 : 2;
+        static const int mv[3] = { 70, 170, 236 }, ak[3] = { 236, 150, 56 }, sp[3] = { 196, 96, 236 };
+        const int *mark[2] = { NULL, NULL };
+        if (spa && (q[2] & 0x40))
+            mark[1] = sp;                           /* SPA: violet */
+        else {
+            if (moving && (q[2] & 1))
+                mark[0] = mv;                       /* move: blue */
+            if (moving && (q[2] & 0x10))
+                mark[1] = ak;                       /* attack: orange */
+        }
+        for (int m = 0; m < 2; m++) {
+            const int *mc = mark[m];
+            const int k = m ? k2 : k1;
+            if (!mc)
+                continue;
+            const u16 mi = rgb(mc[0] * f / 256, mc[1] * f / 256, mc[2] * f / 256);
+            const u16 ml = rgb(mc[0] * f / 380, mc[1] * f / 380, mc[2] * f / 380);
+            for (int y = k; y <= s_cell - k; y++)
+                for (int x = k; x <= s_cell - k; x++)
+                    d[y * W + x] = x == k || y == k || x == s_cell - k || y == s_cell - k ? ml : mi;
+        }
     }
 }
 
@@ -791,7 +831,7 @@ static uint32_t board_hash(const Board *b)
     uint32_t h = 2166136261u ^ (uint32_t)(b->w << 8 | b->h);
     for (int i = 0; i < b->w * b->h; i++) {
         const uint8_t *q = rt.ram + b->sq + 16 * i;
-        h = (h ^ (uint32_t)(q[1] | q[2] << 8 | q[12] << 16)) * 16777619u;
+        h = (h ^ (uint32_t)(q[1] | q[2] << 8 | q[12] << 16 | (q[3] & 2u) << 24)) * 16777619u;
     }
     h = (h ^ (b->flags & (BF_MOVE | BF_PLACE | BF_SPA))) * 16777619u;
     return h;

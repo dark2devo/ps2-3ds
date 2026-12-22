@@ -154,10 +154,14 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   map of the board (terrain, the higher the lighter, blocked squares dark;
   the player's pieces blue, the opponent's red, the Symbols diamonds, the
   cursor a yellow frame), from the game's memory (`board.md`); the memory
-  card screens' wall (D_SYS 59) otherwise and behind the map. The squares a
-  monster may move to are blue, those it may attack orange, while a move is
-  chosen or the pieces are placed; an SPA's range violet while its target is
-  chosen. `bottom=0`: the text console. Screenshots write it too, `..b.ppm`.
+  card screens' wall (D_SYS 59) otherwise and behind the map. As the 3D
+  board layers them: the square, a move's square (blue) a little smaller on
+  it, an attack's (orange) smaller still, so the move's shows round it; an
+  SPA's range violet while its target is chosen; the player's start area
+  blued while the pieces are placed (`board.md`). **Capability card:** while
+  Select Monster's list is up (on the top screen) the highlighted monster's
+  card, as the game's Capability page, with a smaller chart button at its
+  top left. `bottom=0`: the text console. Screenshots write it too, `..b.ppm`.
   **Touch:** a tap on a square moves the cursor there (`ps2rt_cursor_jump`,
   `hle_view.c`, "The battle's cursor": only where the game itself listens to
   the stick, and only to a square a piece may stand on); a tap on the
