@@ -98,9 +98,6 @@ typedef struct Ps2rtConfig {
      * view"): 1.25 for a 5:3 screen; 0: as the game has it. The picture
      * then shows 3D squeezed by that much; the platform widens it */
     float       wide;
-    /* the highlighted piece's panel drawn beside the picture (hle_view.c,
-     * "The info panel"), for a platform that shows it elsewhere */
-    int         panel_out;
     /* a test of late disc data: without a disc thread, sceCdRead's data
      * arrives this many EE cycles a sector after the call (0: at once) */
     uint32_t    cd_delay;
@@ -130,7 +127,10 @@ int ps2rt_frame_shown(void);
 void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len);
 /* the battle's cursor to a square, if the player may move it now */
 void ps2rt_cursor_jump(int col, int row);
+/* the game listens to the battle's cursor now (no menu, the player's turn) */
+int ps2rt_cursor_live(void);
 /* cdvd.c, after a read of len bytes at off of a disc file (buttons.c) */
+void rt_buttons_build(void);         /* buttons.c: at boot, before the game's clock */
 void rt_buttons_patch(const char *name, const char *host, uint32_t off, uint8_t *dst, uint32_t len);
 
 /* the stall sampler, for a platform watchdog thread: between begin and

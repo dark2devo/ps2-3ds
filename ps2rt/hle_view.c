@@ -264,19 +264,18 @@ void hle_002b3060(EECtx *ctx)
  *
  * 0031c6e0 makes a 2D sprite's four corners (+76, x y z w each) when the
  * sprite or its window changed. The windows of the highlighted piece's
- * panel are known by their kinds (docs/ygo/board.md); with rt.panel_out their
- * sprites go beside the picture, the main box to x 1024 and the Advantage
- * boxes to 1424, each from its window's corner, so the sliding in is gone.
- * The 3DS draws what it finds there on the bottom screen (gs_pica.c). */
+ * panel are known by their kinds (docs/ygo/board.md): 1 the Advantage
+ * boxes, 3 the player's main box (at 8), 4 the opponent's (at 320). On a
+ * wider screen (2D drawn 4:3 in its middle, gs_pica.c) the panel goes to
+ * its edges: the player's 80 to the left, the opponent's 80 to the right. */
 #define S_WINDOW  52u
 #define S_CORNERS 76u
-#define OUT_X     1024.0f
 
 void hle_0031c6e0(EECtx *ctx)
 {
     uint32_t o = ctx->r[4].w[0];
     orig_0031c6e0(ctx);
-    if (!rt.panel_out || !ram_ok(o, 256u))
+    if (!(rt.wide > 1.01f) || !ram_ok(o, 256u))
         return;
     uint32_t n = rd(o + S_WINDOW);
     if (!ram_ok(n, 4u))
@@ -286,16 +285,25 @@ void hle_0031c6e0(EECtx *ctx)
     const int adv = id == 1u;
     if ((!adv && id != 3u && id != 4u) || !rd(0x005033a0u))
         return;                         /* (no board: not in a battle) */
-    float c[4][4], w[2];
-    memcpy(c, rt.ram + o + S_CORNERS, sizeof c);
+    float w[2];
     memcpy(w, rt.ram + n - 64u, sizeof w);
-    if (!(c[0][0] < OUT_X - 24.0f))
-        return;                         /* not made anew: there already */
-    for (int i = 0; i < 4; i++) {
-        c[i][0] += OUT_X + (adv ? 400.0f : 0.0f) - w[0];
-        c[i][1] -= w[1];
-    }
+    const float dx = id == 3u || (adv && w[0] > 200.0f) ? -80.0f : 80.0f;
+    static struct { uint32_t o; float x; } was[64];
+    static unsigned next;
+    float c[4][4];
+    memcpy(c, rt.ram + o + S_CORNERS, sizeof c);
+    unsigned k = 0;
+    while (k < 64u && was[k].o != o)
+        k++;
+    if (k < 64u && was[k].x == c[0][0])
+        return;                         /* (moved already, not made anew) */
+    for (int i = 0; i < 4; i++)
+        c[i][0] += dx;
     memcpy(rt.ram + o + S_CORNERS, c, sizeof c);
+    if (k == 64u)
+        k = next++ & 63u;
+    was[k].o = o;
+    was[k].x = c[0][0];
 }
 
 /* ---- The battle's cursor ----
@@ -313,6 +321,11 @@ void hle_0031c6e0(EECtx *ctx)
 #define CUR_TO    0x004fe92cu           /* and its end */
 #define DIR_X     0x00493638u
 #define MARK_BITS 0x7fc0d1e5u           /* no direction the game makes */
+
+int ps2rt_cursor_live(void)
+{
+    return rt.cursor_vsync && rt.vsync_count - rt.cursor_vsync < 8u;
+}
 
 void ps2rt_cursor_jump(int col, int row)
 {
@@ -340,13 +353,16 @@ static int can_stand(uint32_t col, uint32_t row)
 void hle_002c81e0(EECtx *ctx)
 {
     uint32_t j = rt.jump, was = rd(DIR_X), b;
-    if (!j) {
-        orig_002c81e0(ctx);
-        return;
-    }
     const uint32_t mark = MARK_BITS;
     memcpy(rt.ram + DIR_X, &mark, 4);
     orig_002c81e0(ctx);
+    if (rd(DIR_X) != mark)
+        rt.cursor_vsync = rt.vsync_count | 1u;  /* (ps2rt_cursor_live) */
+    if (!j) {
+        if (rd(DIR_X) == mark)
+            memcpy(rt.ram + DIR_X, &was, 4);
+        return;
+    }
     b = rd(BOARD);
     if (rd(DIR_X) == mark || !ram_ok(b, 80u) || rt.ram[b + 69u] == 13) {
         if (rd(DIR_X) == mark)

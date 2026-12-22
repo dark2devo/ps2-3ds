@@ -62,12 +62,15 @@ static float sat(const float c[3])
     return hi > 0.0f ? (hi - lo) / hi : 0.0f;
 }
 
-static float seg_d(float px, float py, float ax, float ay, float bx, float by)
+/* the square of the distance from p to the segment a..b (squares only: a
+ * boot-time job on the 3DS's CPU) */
+static float seg_d2(float px, float py, const float *s)
 {
-    float dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy;
+    const float ax = s[0], ay = s[1], dx = s[2] - ax, dy = s[3] - ay, l = dx * dx + dy * dy;
     float t = l > 0.0f ? ((px - ax) * dx + (py - ay) * dy) / l : 0.0f;
     t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
-    return hypotf(px - ax - t * dx, py - ay - t * dy);
+    const float ex = px - ax - t * dx, ey = py - ay - t * dy;
+    return ex * ex + ey * ey;
 }
 
 /* idx (w x h, 0 clear) redrawn with the letter, in its columns lo to hi;
@@ -90,10 +93,11 @@ static void redraw(int w, int h, int lo, int hi, uint8_t *idx, const uint16_t *p
         col(pal[i], c[i]);
     /* the face: the commonest colour inside, the saturated (the symbol)
      * counted little; the letter: the lightest */
-    for (int k = 0; k < w * h; k++)
-        if (idx[k] && k % w >= lo && k % w < hi &&
-            hypotf((float)(k % w) + 0.5f - cx, (float)(k / w) + 0.5f - cy) < 0.7f * r)
+    for (int k = 0; k < w * h; k++) {
+        const float u = (float)(k % w) + 0.5f - cx, v = (float)(k / w) + 0.5f - cy;
+        if (idx[k] && k % w >= lo && k % w < hi && u * u + v * v < 0.49f * r * r)
             cnt[idx[k]] += sat(c[idx[k]]) < 0.45f ? 1.0f : 0.2f;
+    }
     int face = 1, white = 1;
     for (int i = 1; i < 16; i++) {
         if (cnt[i] > cnt[face])
@@ -110,15 +114,19 @@ static void redraw(int w, int h, int lo, int hi, uint8_t *idx, const uint16_t *p
     case 'X': g = s_x; ns = sizeof s_x / sizeof s_x[0] / 4; break;
     default:  g = s_y; ns = sizeof s_y / sizeof s_y[0] / 4; break;
     }
-    const float gh = 1.05f * r, gw = 0.8f * gh, sw = 0.2f * gh;
+    const float gh = 1.05f * r, gw = 0.8f * gh, sw = 0.2f * gh, lim = sw * sw / 4.0f;
     const float lx = cx - gw / 2.0f, ly = cy - gh / 2.0f - 0.03f * r;
+    float seg[10][4];
+    for (int j = 0; j < ns && j < 10; j++)
+        for (int q = 0; q < 4; q++)
+            seg[j][q] = g[4 * j + q] * (q & 1 ? gh : gw);
     for (int k = 0; k < w * h; k++) {
         if (!idx[k] || k % w < lo || k % w >= hi)
             continue;
         const int x = k % w, y = k / w;
-        const float d = hypotf((float)x + 0.5f - cx, (float)y + 0.5f - cy);
-        if (d >= 0.74f * r) {
-            if (d < 0.9f * r && sat(c[idx[k]]) >= 0.45f)
+        const float u = (float)x + 0.5f - cx, v = (float)y + 0.5f - cy, d2 = u * u + v * v;
+        if (d2 >= 0.5476f * r * r) {
+            if (d2 < 0.81f * r * r && sat(c[idx[k]]) >= 0.45f)
                 idx[k] = (uint8_t)face;  /* what the symbol left on the rim */
             continue;
         }
@@ -126,11 +134,11 @@ static void redraw(int w, int h, int lo, int hi, uint8_t *idx, const uint16_t *p
         for (int s = 0; s < 16; s++) {
             const float px = (float)x + ((float)(s & 3) + 0.5f) / 4.0f - lx;
             const float py = (float)y + ((float)(s >> 2) + 0.5f) / 4.0f - ly;
-            float dm = 1e9f;
-            for (int j = 0; j < ns; j++)
-                dm = fminf(dm, seg_d(px, py, g[4 * j] * gw, g[4 * j + 1] * gh,
-                                     g[4 * j + 2] * gw, g[4 * j + 3] * gh));
-            cov += dm <= sw / 2.0f;
+            for (int j = 0; j < ns && j < 10; j++)
+                if (seg_d2(px, py, seg[j]) <= lim) {
+                    cov++;
+                    break;
+                }
         }
         float want[3], best = 1e18f;
         for (int j = 0; j < 3; j++)
@@ -149,54 +157,65 @@ static void redraw(int w, int h, int lo, int hi, uint8_t *idx, const uint16_t *p
 
 static uint32_t u32at(const uint8_t *b) { uint32_t v; memcpy(&v, b, 4); return v; }
 
+static int at(FILE *f, uint32_t off, void *d, uint32_t n)
+{
+    return !fseek(f, (long)off, SEEK_SET) && fread(d, 1, n, f) == n;
+}
+
 /* the patches, from the host file: each picture's pixels as redrawn */
 static void build(const char *host)
 {
     s_built = 1;
+    const uint64_t t0 = rt_io_begin();
     uint32_t tab = u32at(rt.ram + D_SYS_TABLE);
     if (tab < 0x100000u || tab >= EE_RAM_SIZE - 4096u)
         return;
     FILE *f = fopen(host, "rb");
     if (!f)
         return;
-    uint8_t *e = NULL;
     for (size_t n = 0; n < NICONS; n++) {
+        /* small reads only: some entries are megabytes */
         const uint32_t a = u32at(rt.ram + tab + 4u * s_icons[n].entry) & 0x7fffffffu;
         const uint32_t b = u32at(rt.ram + tab + 4u * s_icons[n].entry + 4u) & 0x7fffffffu;
-        if (b <= a || b - a > (4u << 20))
+        if (b <= a || b - a > (64u << 20))
             continue;
         const uint32_t len = b - a;
-        free(e);
-        e = malloc(len);
-        if (!e || fseek(f, (long)a, SEEK_SET) || fread(e, 1, len, f) != len)
-            continue;
         /* the pack's sub-file (ygo_disc.unpack): self-relative offsets */
         uint32_t s0 = 0, s1 = len;
+        uint8_t hd[16];
         if (s_icons[n].sub >= 0) {
-            const uint32_t hdr = u32at(e), k = (uint32_t)s_icons[n].sub;
-            if (hdr < 8u || hdr > 0x400u || (k + 1u) * 4u >= hdr)
+            const uint32_t k = (uint32_t)s_icons[n].sub;
+            if (!at(f, a, hd, 4))
                 continue;
-            s0 = k ? u32at(e + 4u * k) + 4u * k : hdr;
-            s1 = u32at(e + 4u * k + 4u) + 4u * k + 4u;
+            const uint32_t hdr = u32at(hd);
+            if (hdr < 8u || hdr > 0x400u || (k + 1u) * 4u >= hdr || !at(f, a + 4u * k, hd, 8))
+                continue;
+            s0 = k ? u32at(hd) + 4u * k : hdr;
+            s1 = u32at(hd + 4) + 4u * k + 4u;
             if (s1 > len || s1 <= s0)
                 continue;
         }
-        const uint8_t *q = e + s0;
-        const uint32_t ql = s1 - s0, np = (uint32_t)(q[2] | q[3] << 8), pi = s_icons[n].pic;
-        if (ql < 8u || q[0] != 'q' || q[1] != '_' || pi >= np || 8u + 16u * np > ql)
+        const uint32_t q = a + s0, ql = s1 - s0, pi = s_icons[n].pic;
+        if (ql < 8u || !at(f, q, hd, 4) || hd[0] != 'q' || hd[1] != '_')
             continue;
-        const uint8_t *rec = q + 4 + 16 * pi;
+        const uint32_t np = (uint32_t)(hd[2] | hd[3] << 8);
+        uint8_t rec[16];
+        if (pi >= np || 8u + 16u * np > ql || !at(f, q + 4u + 16u * pi, rec, 16) ||
+            !at(f, q + 4u + 16u * np, hd, 4))
+            continue;
         const uint32_t off = u32at(rec), base = (rec[4] & 255u) * 16u;
         const int w = rec[8] | rec[9] << 8, h = rec[10] | rec[11] << 8;
-        const uint32_t ncol = u32at(q + 4 + 16 * np), bytes = (uint32_t)(w * h + 1) / 2u;
+        const uint32_t ncol = u32at(hd), bytes = (uint32_t)(w * h + 1) / 2u;
         if (w < 8 || h < 8 || w > PIC_W || h > PIC_H || base + 16u > ncol ||
             8u + 16u * np + 2u * ncol > ql || off + bytes > ql)
             continue;
         uint16_t pal[16];
-        memcpy(pal, q + 8 + 16 * np + 2 * base, sizeof pal);
+        static uint8_t px[PIC_W * PIC_H / 2];
+        if (!at(f, q + 8u + 16u * np + 2u * base, pal, sizeof pal) || !at(f, q + off, px, bytes))
+            continue;
         /* the second icon of a picture: on top of the first */
-        const int again = s_npatch && s_patch[s_npatch - 1].off == a + s0 + off;
-        const uint8_t *from = again ? s_patch[s_npatch - 1].px : q + off;
+        const int again = s_npatch && s_patch[s_npatch - 1].off == q + off;
+        const uint8_t *from = again ? s_patch[s_npatch - 1].px : px;
         uint8_t idx[PIC_W * PIC_H + 1];
         for (uint32_t i = 0; i < bytes; i++) {
             idx[2 * i] = from[i] & 15u;
@@ -222,15 +241,22 @@ static void build(const char *host)
         }
         if (again)
             s_npatch--;
-        s_patch[s_npatch].off = a + s0 + off;
+        s_patch[s_npatch].off = q + off;
         s_patch[s_npatch].len = bytes;
         for (uint32_t i = 0; i < bytes; i++)
             s_patch[s_npatch].px[i] = (uint8_t)(idx[2 * i] | idx[2 * i + 1] << 4);
         s_npatch++;
     }
-    free(e);
     fclose(f);
+    rt_io_end(RT_IO_DISC, t0, 0, "buttons: the pictures redrawn");
     rt_log("buttons: %d of %u pictures redrawn\n", s_npatch, (unsigned)NICONS);
+}
+
+void rt_buttons_build(void)
+{
+    char host[512];
+    if (rt.buttons3ds && !s_built && !rt_cd_host_path("\\D_SYS.BIN", host, sizeof host))
+        build(host);
 }
 
 void rt_buttons_patch(const char *name, const char *host, uint32_t off, uint8_t *dst, uint32_t len)

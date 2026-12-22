@@ -579,7 +579,7 @@ static void usage(void)
             "              [--probe HEXADDR,...|all[@VSYNC]] [--savedir DIR]\n"
             "              [--memcard DIR|none] [--wav FILE] [--profile N]\n"
             "              [--threads 1|2] [--frameskip]\n"
-            "              [--step-fields N[:VSYNC]] [--vram-end BLOCK] [--wide RATIO] [--panel-out] [--buttons3ds] [--explore VSYNC:DIR]\n"
+            "              [--step-fields N[:VSYNC]] [--vram-end BLOCK] [--wide RATIO] [--buttons3ds] [--explore VSYNC:DIR]\n"
             "              [--vu-native 0|1|check] [--vu-hle 0|1|check]\n"
             "              [--texpack FILE] [--texpack-check] [--tex-capture FILE]\n"
             "  LIST: syscalls,rpc,dma,gs,irq,thread,hw,file,call,all\n");
@@ -622,7 +622,6 @@ int main(int argc, char **argv)
             i++, cfg.pad_read = ex_pad;
         else if (!strcmp(a, "--vram-end") && v)
             cfg.vram_end = (uint32_t)strtoul(argv[++i], NULL, 0);
-        else if (!strcmp(a, "--panel-out")) cfg.panel_out = 1;
         else if (!strcmp(a, "--buttons3ds")) cfg.buttons3ds = 1;
         else if (!strcmp(a, "--wide") && v) cfg.wide = (float)atof(argv[++i]);
         else if (!strcmp(a, "--step-fields") && v) {    /* N[:from this vsync] */

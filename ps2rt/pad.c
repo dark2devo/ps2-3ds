@@ -17,7 +17,9 @@
  * 0x0080 LEFT, 0x1000 TRIANGLE, 0x2000 CIRCLE, 0x4000 CROSS, 0x8000 SQUARE,
  * 0x0400 L1 0x0800 R1 0x0100 L2 0x0200 R2); the buttons hold from that vsync
  * until the next line. '#' starts a comment. "VSYNC attack": from there
- * the battle is played by itself (autoplay, below). "VSYNC jump C R" puts
+ * the battle is played by itself (autoplay, below); "VSYNC manual": no
+ * buttons from there (tests whose presses come from the front end, such as
+ * the 3DS's taps= and pads=). "VSYNC jump C R" puts
  * the battle's cursor on square C,R (ps2rt_cursor_jump). Lines "symbol C R",
  * "place C R", "summon C R", "move C R C2 R2" are autoplay's tasks, in
  * that order (tasks_step).
@@ -32,7 +34,7 @@ static struct { uint32_t area; int port, slot; } pads[4];
 static int npads;
 static struct { uint32_t vsync; uint16_t buttons; } script[4096];
 static int nscript;
-static uint32_t frame_no, attack_from;
+static uint32_t frame_no, attack_from, manual_from;
 static struct { uint32_t vsync; int col, row; } jumps[64];
 static int njumps;
 enum { T_SYMBOL, T_PLACE, T_SUMMON, T_MOVE };
@@ -52,7 +54,9 @@ int rt_pad_load_script(const char *path)
         unsigned long v, b;
         int c, r, c2, r2;
         char w[16];
-        if (strstr(line, "attack"))
+        if (strstr(line, "manual"))
+            manual_from = (uint32_t)strtoul(line, NULL, 10);
+        else if (strstr(line, "attack"))
             attack_from = (uint32_t)strtoul(line, NULL, 10);
         else if (sscanf(line, "%lu jump %d %d", &v, &c, &r) == 3) {
             if (njumps < 64) {
@@ -289,6 +293,8 @@ static uint16_t buttons_now(void)
     for (int i = 0; i < njumps; i++)
         if (jumps[i].vsync == rt.vsync_count)
             ps2rt_cursor_jump(jumps[i].col, jumps[i].row);
+    if (manual_from && rt.vsync_count >= manual_from)
+        return 0;                       /* (the front end's presses only) */
     if (attack_from && rt.vsync_count >= attack_from)
         return autoplay();
     uint16_t b = 0;

@@ -83,8 +83,6 @@ typedef struct PDepth { void *buf; } PDepth;
 typedef struct PTarget {
     int bars, shown;            /* a 4:3 backdrop in it (wide_2d); presented */
     int over, sky;              /* 3D batches drawn over that; it was widened */
-    struct BotList *bot;        /* the panel's draws ("The bottom screen") */
-    int bot_shown;
     u32 fbp;                           /* the GS key (diagnostics) */
     C3D_Tex tex;
     C3D_RenderTarget *rt;
@@ -768,38 +766,14 @@ static u32 s_pv_serial;
 static float s_kx, s_ky, s_bx, s_by, s_iu, s_iv;
 
 /* ---- The bottom screen ----
- * The highlighted piece's panel arrives as 2D draws beside the picture
- * (hle_view.c: from BOT_X on, the main box, and BOT_ADV further the
- * Advantage boxes, each from its own corner). They are kept with the target
- * they were meant for, and drawn on the bottom screen when that is
- * presented, over what gs_pica_bottom_set gave. Drawn only when something
- * changed or a panel is up. */
-#define BOT_X   1024.0f
-#define BOT_ADV 400.0f
-#define BOT_E   96
-#define BOT_V   1536
-typedef struct BotList {
-    int ne, nv;
-    struct { GSHwState s; int first, n; } e[BOT_E];
-    PV v[BOT_V];
-} BotList;
+ * A picture (the wall, the board's map; bottom3ds.c) and shapes over it
+ * (the pieces, the cursor), drawn again only when they change. */
 static int s_bot;                       /* gs_pica_set_bottom, and room for it */
 static C3D_RenderTarget *s_bot_rt;
 static PTarget s_bot_t;                 /* it, as a draw's target */
 static C3D_Tex s_bot_tex[2];
 static GSPicaBottom s_bot_now;
-static int s_bot_dirty, s_bot_up;       /* to draw again; a panel is shown */
-static BotList *s_bot_l[4];
-
-/* the first draw of a new picture in t */
-static inline void bot_fresh(PTarget *t)
-{
-    if (t->bot_shown) {
-        t->bot_shown = 0;
-        if (t->bot)
-            t->bot->ne = t->bot->nv = 0;
-    }
-}
+static int s_bot_dirty;                 /* to draw again */
 
 /* a frame, room, the state applied and its vertex mapping */
 static void prep(const GSHwState *s, int nv, int ni)
@@ -807,7 +781,6 @@ static void prep(const GSHwState *s, int nv, int ni)
     gs_cat_where = "prep";
     frame_begin();
     hle_off();
-    bot_fresh(s->target);
     need(nv, ni);
     if (!s_cur_ok || s->serial != s_cur.serial) {
         if (!s_cur_ok || memcmp(s, &s_cur, offsetof(GSHwState, serial))) {
@@ -960,79 +933,8 @@ static void wide_2d(PV *v, int n)
         v[i].x = v[i].x * WIDE_2D + c;
 }
 
-/* the draw just written (n vertices at v; ix: ni indices from base, or
- * NULL) is the panel's: kept, not drawn; 0: it is not */
-static int bot_take(const PV *v, int n, const u16 *ix, int ni, int base)
-{
-    const float lim = s_bx + 1000.0f * s_kx;
-    /* only with the map up (a battle): elsewhere the game draws there
-     * itself, off the screen (the button guide after Select Area) */
-    if (s_bot_now.image != 1)
-        return 0;
-    for (int i = 0; i < n; i++)
-        if (v[i].w != 1.0f || !(v[i].x >= lim))
-            return 0;
-    PTarget *t = s_cur.target;
-    if (!n)
-        return 0;
-    if (!t->bot) {
-        int k = 0;
-        while (k < 4 && s_bot_l[k])
-            k++;
-        if (k == 4 || !(t->bot = calloc(1, sizeof *t->bot)))
-            return 1;
-        s_bot_l[k] = t->bot;
-    }
-    BotList *l = t->bot;
-    const int m = ix ? ni : n;
-    if (l->nv + m > BOT_V)
-        return 1;
-    GSHwState s = s_cur;
-    s.target = &s_bot_t;
-    s.depth = NULL;
-    s.sc_x0 = s.sc_y0 = 0;
-    s.sc_x1 = s.sc_y1 = 2047;
-    s.serial = 0;
-    if (!l->ne || memcmp(&l->e[l->ne - 1].s, &s, sizeof s)) {
-        if (l->ne == BOT_E)
-            return 1;
-        l->e[l->ne].s = s;
-        l->e[l->ne].first = l->nv;
-        l->e[l->ne++].n = 0;
-    }
-    l->e[l->ne - 1].n += m;
-    /* 312 x 192 of the box, and the two 184 x 40 ones (48 lines apart, and
-     * often in one draw) side by side under it; 448 lines are 480 square
-     * pixels high */
-    int low = 0;
-    for (int i = 0; i < m; i++) {
-        PV *o = &l->v[l->nv++];
-        if (i % 3 == 0) {               /* which of the two the triangle is of */
-            low = 1;
-            for (int k = i; k < i + 3 && k < m; k++)
-                low &= (v[ix ? ix[k] - base : k].y - s_by) / s_ky > 44.0f;
-        }
-        *o = v[ix ? ix[i] - base : i];
-        float x = (o->x - s_bx) / s_kx - BOT_X, y = (o->y - s_by) / s_ky;
-        if (x > BOT_ADV - 8.0f) {
-            x = (low ? 164.0f : 4.0f) + (x - BOT_ADV) * 0.83f;
-            y = 194.0f + (low ? y - 48.0f : y) * 0.89f;
-        } else {
-            x = 18.0f + x * 0.91f;
-            y = 3.0f + y * 0.975f;
-        }
-        o->x = 1.0f - y / 120.0f;       /* the screen is turned */
-        o->y = 1.0f - x / 160.0f;
-        o->z = -0.5f;
-        o->w = 1.0f;
-    }
-    return 1;
-}
-
 static void be_batch_done(int nv, int ni)
 {
-    if (s_bot && bot_take(s_vbase + s_used, nv, s_idx + s_iused, ni, s_used))
-        return;
     if (s_wide)
         wide_2d(s_vbase + s_used, nv);
     s_used += nv;
@@ -1071,8 +973,6 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
             s_pvc_next++;
         }
     }
-    if (s_bot && bot_take(s_vbase + s_used, n, NULL, 0, 0))
-        return;
     if (s_wide)
         wide_2d(s_vbase + s_used, n);
     s_used += n;
@@ -1583,16 +1483,6 @@ static int be_hle(const VuHleBatch *b)
     const GSHwState *s = h.s;
     if (!hle_params(b, s, &h))
         goto no;
-    if (s_bot && s_bot_now.image == 1 && s_hup.flat && nv) {
-        /* the bottom screen's panel: as packets (bot_take) */
-        const PTarget *t = s->target;
-        const float kx = 2.0f * t->sx / s_rt_w, bx = (0.5f * t->sx) * (2.0f / s_rt_w) - 1.0f;
-        const uint32_t *p = b->vx[0].p;
-        if (s_hu[0][0] * fbits(p[0]) + s_hu[0][1] * fbits(p[1]) + s_hu[0][2] * fbits(p[2]) +
-                s_hu[0][3] >= bx + (s_wide ? 864.0f : 1000.0f) * kx)
-            goto no;
-    }
-    bot_fresh(s->target);
     if (s_wide && !s_hup.flat)
         ((PTarget *)s->target)->over++;
     /* triangles leaving the target: clipped (hle_clip_tri), room for
@@ -1840,10 +1730,6 @@ static void *be_tex_create_pal(const uint8_t *ix, const uint32_t *pal, int n, in
 static void be_tex_free(void *p)
 {
     PTex *x = p;
-    for (int k = 0; k < 4 && s_bot_l[k]; k++)
-        for (int i = 0; i < s_bot_l[k]->ne; i++)
-            if (s_bot_l[k]->e[i].s.tex == p)
-                s_bot_l[k]->e[i].n = 0;
     if (s_nfree == MAX_TEX_FREE) {
         /* rare: wait for the GPU so the list can be emptied */
         frame_end();
@@ -2074,19 +1960,11 @@ static int bot_shape(PV *o, const GSPicaShape *s)
     return bot_quad(o, x0, y0, x1, y1, s->rgba);
 }
 
-static volatile int s_bot_panel;
-
-static void bot_draw(PTarget *from)
+static void bot_draw(void)
 {
-    static PV v[(GSPICA_SHAPES + 1) * 24];
-    const BotList *l = from ? from->bot : NULL;
-    const int up = l && l->ne && !s_bot_now.hide;
-    s_bot_panel = l && l->ne;
-    if (from)
-        from->bot_shown = 1;
-    if (!up && !s_bot_up && !s_bot_dirty)
+    static PV v[GSPICA_SHAPES * 24];
+    if (!s_bot_dirty)
         return;
-    s_bot_up = up;
     s_bot_dirty = 0;
     const u32 serial = s_pv_serial;
     /* the picture */
@@ -2106,7 +1984,7 @@ static void bot_draw(PTarget *from)
     o[1].s = o[2].s = o[4].s = 320.0f / 512.0f;
     o[2].t = o[4].t = o[5].t = 240.0f / 256.0f;
     draw_arrays(6);
-    /* the shapes, in order, one draw; under a panel the map is dimmed */
+    /* the shapes, in order, one draw */
     GSHwState s;
     memset(&s, 0, sizeof s);
     s.target = &s_bot_t;
@@ -2120,20 +1998,14 @@ static void bot_draw(PTarget *from)
     int n = 0;
     for (int i = 0; i < s_bot_now.n; i++)
         n += bot_shape(v + n, &s_bot_now.s[i]);
-    if (up)
-        n += bot_quad(v + n, 0.0f, 0.0f, 320.0f, 240.0f, 0x60000000u);
     if (n)
         bot_tri(&s, v, n);
-    for (int i = 0; up && i < l->ne; i++)
-        if (l->e[i].n)
-            bot_tri(&l->e[i].s, l->v + l->e[i].first, l->e[i].n);
     s_cur_ok = s_app_ok = 0;
     s_pv_serial = serial - 1u;          /* prep's mapping is this target's */
 }
 
 void gs_pica_set_bottom(int on) { s_bot = on; }
 int  gs_pica_has_bottom(void) { return s_bot; }
-int  gs_pica_bottom_panel(void) { return s_bot_panel; }
 
 void gs_pica_bottom_image(int k, const uint16_t *px)
 {
@@ -2191,7 +2063,7 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
 {
     frame_begin();
     if (s_bot)
-        bot_draw(n ? c[0].target : NULL);
+        bot_draw();
     need(6 * 2, 6 * 2);
     flush();
     /* The targets' draws go to the GPU as a command list of their own,

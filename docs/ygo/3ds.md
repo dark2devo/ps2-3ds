@@ -149,19 +149,26 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   behind, a game frame takes three vsyncs instead of two, so the game keeps
   its speed at 20 pictures a second; `step=0` turns it off (`perf.md`,
   "Three fields a frame").
-* **The bottom screen** (on by default, `bottom3ds.c`): in a battle a map of
-  the board (terrain, the higher the lighter, blocked squares dark; the
-  player's pieces blue, the opponent's red, the Symbols diamonds, the cursor a
-  yellow frame), from the game's memory (`board.md`); the logo otherwise. The
-  highlighted piece's panel is taken out of the top picture (`hle_view.c`,
-  "The info panel") and drawn over the map. The art comes from the card's
-  D_SYS.BIN. `bottom=0`: the text console, the panel on top. Azahar, `prof=0`:
-  no difference without a panel (battle 83.9 and 83.7 vsync/s), 84.4 -> 83.9
-  with one. Screenshots write it too, `..b.ppm`. **Touch:** a tap on a square
-  of the map moves the cursor there (`ps2rt_cursor_jump`, `hle_view.c`, "The
-  battle's cursor": only where the game itself listens to the stick, and
-  only to a square a piece may stand on); a tap while a panel is up puts it
-  away until another piece is highlighted.
+* **The bottom screen** (on by default, `bottom3ds.c`; v2: only these, the
+  game's menus, messages and panels stay on the top screen): in a battle a
+  map of the board (terrain, the higher the lighter, blocked squares dark;
+  the player's pieces blue, the opponent's red, the Symbols diamonds, the
+  cursor a yellow frame), from the game's memory (`board.md`); the memory
+  card screens' wall (D_SYS 59) otherwise and behind the map. The squares a
+  monster may move to are blue, those it may attack orange, while a move is
+  chosen or the pieces are placed; an SPA's range violet while its target is
+  chosen. `bottom=0`: the text console. Screenshots write it too, `..b.ppm`.
+  **Touch:** a tap on a square moves the cursor there (`ps2rt_cursor_jump`,
+  `hle_view.c`, "The battle's cursor": only where the game itself listens to
+  the stick, and only to a square a piece may stand on); a tap on the
+  cursor's own square presses A while the game listens to the cursor
+  (`ps2rt_cursor_live`: no menu over the board). **Attributes' chart:** a
+  button at the top left (the Light and Dark icons) shows which Attribute is
+  strong against which (Grandpa's words in D_MESS, the icons from D_SYS 13);
+  a tap anywhere puts it away. **Test taps:** `taps=V:X:Y,...` in the config.
+* **The info panel at the wide screen's edges** (`hle_view.c`, "The info
+  panel"): with the whole top screen the highlighted piece's panel moves 80
+  to the left (the player's) or right (the opponent's), out of the 4:3 middle.
 * **The 3DS's buttons** (on by default, `buttons.c`): the game's pictures of
   the face buttons are redrawn with the letter of the 3DS button that does
   that job, as D_SYS.BIN is read: CROSS A, CIRCLE B, TRIANGLE X, SQUARE Y

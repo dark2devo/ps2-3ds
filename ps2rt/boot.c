@@ -328,7 +328,6 @@ int ps2rt_run(const Ps2rtConfig *cfg)
     rt.step_fields = cfg->step_fields;
     rt.vram_end = cfg->vram_end;
     rt.wide = cfg->wide;
-    rt.panel_out = cfg->panel_out;
     rt.buttons3ds = cfg->buttons3ds;
     rt.cd_delay = cfg->cd_delay;
     if (!rt.ram || !rt.spr || !rt.iop_ram) {
@@ -345,6 +344,7 @@ int ps2rt_run(const Ps2rtConfig *cfg)
         return 1;
     }
     rt_cd_init(cfg->disc_dir);
+    rt_buttons_build();                 /* before the game's clock starts */
     rt_cd_thread_init();
     if (cfg->input_script && rt_pad_load_script(cfg->input_script) < 0)
         rt_log("cannot read input script %s\n", cfg->input_script);

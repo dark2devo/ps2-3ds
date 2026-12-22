@@ -188,6 +188,9 @@ static int s_hw;
 #define TEXPACK_FILE "sdmc:/ygocmc_texpack.bin"   /* tools/ygo_texpack.py */
 #define MAX_SHOTS 32
 static uint32_t s_shots[MAX_SHOTS];
+/* "taps=V:X:Y,...": bottom-screen taps at those vsyncs (tests) */
+static struct { uint32_t v; int16_t x, y; } s_taps[32];
+static int s_ntaps, s_tap_next;
 static int s_nshots, s_shot_next;
 
 /* the GS side on its own thread (config "threads=2"): ps2rt's callbacks */
@@ -827,8 +830,24 @@ static void read_input(void)
     /* a tap on the battle's map moves the cursor; anywhere else it writes a
      * numbered marker to the log, to tie the numbers to a scene */
     touchPosition tp;
+    /* a tap's press of CROSS (A): held 4 reads, let go 4 (a game frame can
+     * take 3 vsyncs) */
+    static int press_t = 8;
     hidTouchRead(&tp);
-    if ((hidKeysDown() & KEY_TOUCH) && !bottom_touch(tp.px, tp.py)) {
+    int tap = (hidKeysDown() & KEY_TOUCH) ? bottom_touch(tp.px, tp.py) : -1;
+    if (s_tap_next < s_ntaps && rt.vsync_count >= s_taps[s_tap_next].v) {
+        tap = bottom_touch(s_taps[s_tap_next].x, s_taps[s_tap_next].y);
+        printf("tap %d,%d at vsync %u: %d\n", s_taps[s_tap_next].x, s_taps[s_tap_next].y,
+               (unsigned)rt.vsync_count, tap);
+        s_tap_next++;
+        if (tap == 0)
+            tap = -1;                   /* (no marker for these) */
+    }
+    if (tap == 2 && press_t >= 8)
+        press_t = 0;
+    if (press_t < 8 && press_t++ < 4)
+        s_buttons |= 0x4000;
+    if (tap == 0) {
         static unsigned marks;
         printf("MARK %u at vsync %u (bottom screen tapped)\n", ++marks,
                (unsigned)rt.vsync_count);
@@ -1878,7 +1897,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
     FILE *cf = fopen(CONFIG_FILE, "r");
     int have_cfg = cf != NULL;
     if (cf) {
-        char line[256];
+        char line[1024];
         while (fgets(line, sizeof line, cf)) {
             if (!strncmp(line, "gs=sw", 5))
                 want_hw = 0;
@@ -1980,6 +1999,19 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
                 s_native_from = (uint32_t)strtoul(line + 14, NULL, 10);
             else if (!strncmp(line, "vsyncs=", 7))
                 cfg.max_vsyncs = strtoull(line + 7, NULL, 10);
+            else if (!strncmp(line, "taps=", 5)) {
+                char *p = line + 5;
+                unsigned v;
+                int x, y, n;
+                while (s_ntaps < 32 && sscanf(p, "%u:%d:%d%n", &v, &x, &y, &n) == 3) {
+                    s_taps[s_ntaps].v = v;
+                    s_taps[s_ntaps].x = (int16_t)x;
+                    s_taps[s_ntaps++].y = (int16_t)y;
+                    p += n;
+                    if (*p == ',')
+                        p++;
+                }
+            }
             else if (!strncmp(line, "shots=", 6)) {
                 char *p = line + 6;
                 while (*p && s_nshots < MAX_SHOTS) {
@@ -2053,8 +2085,8 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
         printf("config: hletest %d (VU HLE test: 1 no HLE draws, 2 no texgen, 3 no clipping, 4 batches leaving the target as packets, 5 minimal shader, 6 position-only vertices, 7 two infinite lights as local ones)\n", hle_test);
     gs_pica_set_bottom(want_bottom);
     s_hw = want_hw && gs_pica_init(res_full, texmax);
-    cfg.panel_out = s_hw && gs_pica_has_bottom() && bottom_init(disc_dir, s_bottom);
-    printf("bottom screen: %s\n", cfg.panel_out ? "map, logo, info panel" : "console");
+    const int bottom_on = s_hw && gs_pica_has_bottom() && bottom_init(disc_dir, s_bottom);
+    printf("bottom screen: %s\n", bottom_on ? "map, chart, background" : "console");
     if (!s_hw)
         cfg.wide = 0.0f;
     gs_pica_set_wide(cfg.wide > 0.0f);

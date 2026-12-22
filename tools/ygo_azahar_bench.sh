@@ -14,6 +14,8 @@
 # - Azahar's tick counter is emulated time, so the numbers do not depend
 #   on how fast the PC is (the global cpu_clock_percentage must be 100)
 # - INPUT=file: another input script in place of the Free Battle one
+# - SAVE=dir: the run's save (mc0/BASLUS-20940 in it) in place of a copy
+#   of the card's own
 # - the run's log is kept as build-ygo/bench/log.txt
 # Refuses when Azahar is already running (KILL=1 closes it first).
 set -euo pipefail
@@ -76,7 +78,7 @@ for f in ygocmc_config.txt ygocmc_input.txt ygocmc_log.txt; do
     [ ! -e "$SD/$f" ] || mv "$SD/$f" "$ASIDE/$f"
 done
 mv "$SD/ygocmc_save" "$ASIDE/ygocmc_save"
-cp -r "$ASIDE/ygocmc_save" "$SD/ygocmc_save"
+cp -r "${SAVE:-$ASIDE/ygocmc_save}" "$SD/ygocmc_save"
 
 { echo threads=2; echo "prof=${PROF:-1}"; echo "vsyncs=$vsyncs"; echo pace=0; for l in "$@"; do echo "$l"; done; } \
     > "$SD/ygocmc_config.txt"
