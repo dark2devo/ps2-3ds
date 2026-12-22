@@ -13,7 +13,8 @@ void bottom_console(void);
 void bottom_frame(void);
 /* a tap there: the chart's button shows it (any tap puts it away); on a
  * square of the map the cursor jumps to it; 1 done, 2 the cursor's own
- * square (press CROSS), 0 none of them */
+ * square or a line of a choice drawn here (press CROSS), 6 beside that
+ * choice (press CIRCLE), 0 none of them */
 int  bottom_touch(int x, int y);
 
 #endif

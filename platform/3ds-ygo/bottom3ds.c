@@ -34,8 +34,12 @@
 #define E_WALL    59u                   /* the memory card screens' wall, 640x448 */
 #define E_ICONS   13u                   /* the Attributes' icons, images 1-8 */
 
-static u16 *s_img;                      /* shown, map, wall, chart, card: W x H RGB565 each */
+/* shown, map, wall, chart, card, the wall without the chart's button: W x H
+ * RGB565 each */
+static u16 *s_img;
 static char s_path[128];
+#define D_MOJI 12u                      /* the game's letters */
+static char s_moji_path[128];
 static PrintConsole *s_con;
 static u16 *s_con_fb, *s_con_off;
 
@@ -66,16 +70,17 @@ static u16 rgb(int r, int g, int b)
     return (u16)((r >> 3) << 11 | (g >> 2) << 5 | b >> 3);
 }
 
-/* entry e of D_SYS.BIN (malloc), NULL if it cannot be */
-static uint8_t *entry(uint32_t e, size_t *len)
+/* entry e of the container in slot (its offsets where the game keeps
+ * them; malloc), NULL if it cannot be */
+static uint8_t *entry_of(uint32_t slot, const char *path, uint32_t e, size_t *len)
 {
-    uint32_t t = rd(OFFSETS + 4u * D_SYS);
+    uint32_t t = rd(OFFSETS + 4u * slot);
     if (!ram_ok(t, 4u * e + 8u))
         return NULL;
     uint32_t a = rd(t + 4u * e) & 0x7fffffffu, b = rd(t + 4u * e + 4u) & 0x7fffffffu;
     if (b <= a || b - a > (2u << 20))
         return NULL;
-    FILE *f = fopen(s_path, "rb");
+    FILE *f = fopen(path, "rb");
     uint8_t *p = f ? malloc(b - a) : NULL;
     if (p && (fseek(f, (long)a, SEEK_SET) || fread(p, 1, b - a, f) != b - a)) {
         free(p);
@@ -84,8 +89,12 @@ static uint8_t *entry(uint32_t e, size_t *len)
     if (f)
         fclose(f);
     *len = b - a;
+    if (p && slot == D_SYS)             /* the 3DS's button letters, as the game has them */
+        rt_buttons_patch("\\D_SYS.BIN", path, a, p, b - a);
     return p;
 }
+
+static uint8_t *entry(uint32_t e, size_t *len) { return entry_of(D_SYS, s_path, e, len); }
 
 /* image i of a Q_ entry (tools/ygo_tex.py): its pixels and palette */
 static const uint8_t *q_image_n(const uint8_t *e, size_t len, uint32_t i, int *w, int *h,
@@ -265,18 +274,19 @@ static void art(void)
             c[0] = 30, c[1] = 34, c[2] = 60;
             if (px && w >= W && h >= H)  /* (all of it, scaled) */
                 pal_rgb(pal, px[(y * h / H) * w + x * w / W], c);
-            wall[y * W + x] = rgb(c[0] * 3 / 4, c[1] * 3 / 4, c[2] * 3 / 4);
+            wall[y * W + x] = rgb(c[0] / 2, c[1] / 2, c[2] / 2);  /* (dim: the map and card over it) */
         }
     if (!px)
         printf("bottom: no wall picture\n");
     free(e);
+    memcpy(s_img + 5 * W * H, wall, W * H * 2);     /* (the card's background) */
     chart(wall);
     memcpy(s_img, wall, W * H * 2);
 }
 
 int bottom_init(const char *disc_dir, PrintConsole *con)
 {
-    s_img = malloc(5 * W * H * 2);
+    s_img = malloc(6 * W * H * 2);
     s_con_off = malloc(W * H * 2);
     if (!s_img || !s_con_off) {
         free(s_img);
@@ -285,6 +295,7 @@ int bottom_init(const char *disc_dir, PrintConsole *con)
         return 0;
     }
     snprintf(s_path, sizeof s_path, "%s/D_SYS.BIN", disc_dir);
+    snprintf(s_moji_path, sizeof s_moji_path, "%s/D_MOJI.BIN", disc_dir);
     s_con = con;
     s_con_fb = con->frameBuffer;
     con->frameBuffer = s_con_off;
@@ -575,8 +586,7 @@ static void card(uint32_t w)
     static const int dim[3] = { 150, 146, 136 };
     const u16 ink = rgb(250, 250, 246);
     char s[256];
-    for (int y = 0; y < H; y++)                 /* the dimmed scene's brown */
-        fill(d, 0, y, W, y + 1, rgb(74 - y * 20 / H, 64 - y * 18 / H, 54 - y * 16 / H));
+    memcpy(d, s_img + 5 * W * H, W * H * 2);    /* the bottom screen's wall */
     /* the chart's button, smaller, at the top left (CARD_BTN); the title
      * right of it */
     {
@@ -695,6 +705,304 @@ static void card(uint32_t w)
                rgb(dim[0], dim[1], dim[2]));
 }
 
+/* ---- A battle's choice, drawn here when a tap opened it ----
+ * The game's menu stays on the top screen; when the choice opened just
+ * after a tap (the cursor's square, or a line of a choice drawn here) it
+ * is drawn here too, over the map darkened, as the game draws it: its
+ * lines named by ps2rt_menu_labels, the battle's words its own pictures,
+ * text in the game's letters. A tap on a line puts the game's cursor
+ * there (ps2rt_choice_goto) and presses A; beside it, B */
+static char s_lab[12][PS2RT_LABEL], s_q[160];
+static uint8_t s_dim[12];
+static uint16_t s_pic[12];             /* a line's word picture (D_SYS.BIN 12), 0 text */
+static int s_nlab, s_mcur, s_my0, s_mx0, s_mx1;
+static int s_mb_h = 17;                 /* a line: the game's, at the top screen's size */
+#define MB_H s_mb_h
+#define MB_GAP 0
+
+/* the game's own letters (D_MOJI.BIN: 12 x 26 glyphs, 4 bits a pixel, the
+ * left pixel in the high nibble, a glyph a character code); the game shows
+ * them twice as wide, so here a glyph's pixel across is a pixel and its two
+ * rows one: 13 rows, the letters' tops 4 rows down */
+#define M_GLYPH 156u
+static uint8_t *s_moji;
+static size_t s_mojilen;
+static uint8_t s_mw_of[128];
+
+static const uint8_t *moji_glyph(unsigned c)
+{
+    if (!s_moji && s_moji_path[0]) {
+        s_moji = entry_of(D_MOJI, s_moji_path, 0, &s_mojilen);
+        if (!s_moji)
+            s_moji_path[0] = 0;
+    }
+    if (!s_moji || c < 32 || c >= 128 || (c + 1) * M_GLYPH > s_mojilen)
+        return NULL;
+    return s_moji + c * M_GLYPH;
+}
+
+/* a letter's advance: its last column with ink, and a column between */
+static int moji_adv(unsigned c)
+{
+    const uint8_t *g = moji_glyph(c);
+    if (!g)
+        return 8;
+    if (!s_mw_of[c]) {
+        int last = -1;
+        for (int i = 0; i < 12 * 26; i++)
+            if ((i & 1 ? g[i >> 1] & 15 : g[i >> 1] >> 4) && i % 12 > last)
+                last = i % 12;
+        s_mw_of[c] = (uint8_t)(last < 0 ? 3 : last + 1);
+    }
+    return s_mw_of[c];
+}
+
+static int mtext_w(const char *s)
+{
+    int w = 0;
+    for (; *s; s++)
+        w += moji_adv((unsigned char)*s);
+    return w;
+}
+
+/* s in the game's letters from x, its letters' tops at y: a dark shadow,
+ * then the colour from top (a) to bottom (b), each pixel as much as its
+ * ink; the console's letters when the font is not there */
+static void gtext(u16 *d, int x, int y, int k, const char *s, const int a[3], const int b[3]);
+static void mtext(u16 *d, int x, int y, const char *s, const int a[3], const int b[3])
+{
+    if (!moji_glyph('A')) {
+        gtext(d, x, y, 1, s, a, b);
+        return;
+    }
+    for (; *s; x += moji_adv((unsigned char)*s), s++) {
+        const uint8_t *g = moji_glyph((unsigned char)*s);
+        if (!g)
+            continue;
+        for (int pass = 0; pass < 2; pass++)
+            for (int r = 0; r < 13; r++) {
+                const int u = r * 256 / 12;
+                const int col[3] = { a[0] + (b[0] - a[0]) * u / 256, a[1] + (b[1] - a[1]) * u / 256,
+                                     a[2] + (b[2] - a[2]) * u / 256 };
+                for (int q = 0; q < 12; q++) {
+                    int v = 0;
+                    for (int h = 0; h < 2; h++) {
+                        const int i = (2 * r + h) * 12 + q;
+                        const int t = i & 1 ? g[i >> 1] & 15 : g[i >> 1] >> 4;
+                        /* (the values are a palette's steps: their bits
+                         * the ink, 1 faint, 5 a stroke, 15 full) */
+                        const int ink = __builtin_popcount((unsigned)t) * 6;
+                        v = ink > v ? (ink > 15 ? 15 : ink) : v;
+                    }
+                    const int X = x + q + !pass, Y = y + r - 4 + !pass;   /* (the shadow 1 down and right) */
+                    if (!v || X < 0 || X >= W || Y < 0 || Y >= H)
+                        continue;
+                    const u16 o = d[Y * W + X];
+                    const int ob[3] = { (o >> 11) << 3, ((o >> 5) & 63) << 2, (o & 31) << 3 };
+                    int c[3];
+                    for (int j = 0; j < 3; j++) {
+                        const int fg = pass ? col[j] : ob[j] / 4;
+                        c[j] = (fg * v + ob[j] * (15 - v)) / 15;
+                    }
+                    d[Y * W + X] = rgb(c[0], c[1], c[2]);
+                }
+            }
+    }
+}
+
+/* p broken at spaces into lines of at most px pixels (the game's letters) */
+static int wrap(const char *p, char (*o)[64], int px)
+{
+    int nl = 0;
+    while (*p && nl < 3) {
+        int len = (int)strlen(p), cut = 0, w = 0;
+        while (cut < len && cut < 63 && w + moji_adv((unsigned char)p[cut]) <= px)
+            w += moji_adv((unsigned char)p[cut++]);
+        if (cut < len) {
+            int sp = cut;
+            while (sp > 0 && p[sp] != ' ')
+                sp--;
+            if (sp)
+                cut = sp;
+        }
+        memcpy(o[nl], p, (size_t)cut);
+        o[nl++][cut] = 0;
+        p += cut;
+        while (*p == ' ')
+            p++;
+    }
+    return nl;
+}
+
+/* the battle's sheet of words (D_SYS.BIN 12: 4-bit pictures, greys from
+ * white to black, colour 0 the key), read once */
+#define E_WORDS 12u
+static uint8_t *s_wsheet;
+static size_t s_wlen;
+
+/* picture i of a q_ sheet (4 bits a pixel), as q_image_n */
+static const uint8_t *q4_image(const uint8_t *e, size_t len, uint32_t i, int *w, int *h,
+                               const uint8_t **pal)
+{
+    if (len < 24 || e[0] != 'q' || e[1] != '_')
+        return NULL;
+    uint32_t n = (uint32_t)(e[2] | e[3] << 8), off, nc;
+    if (i >= n || 4u + 16u * n + 4u > len)
+        return NULL;
+    memcpy(&off, e + 4 + 16 * i, 4);
+    *w = e[12 + 16 * i] | e[13 + 16 * i] << 8;
+    *h = e[14 + 16 * i] | e[15 + 16 * i] << 8;
+    memcpy(&nc, e + 4 + 16 * n, 4);
+    const uint32_t bank = 16u * e[8 + 16 * i];      /* (the picture's 16 colours) */
+    *pal = e + 8 + 16 * n + 2 * bank;
+    if (nc < 16 || nc > 256 || bank + 16u > nc || 8u + 16u * n + 2u * nc > len || off > len ||
+        ((size_t)*w * (size_t)*h + 1) / 2 > len - off)
+        return NULL;
+    return e + off;
+}
+
+static int word_w(int pic)
+{
+    int w = 0, h = 0;
+    const uint8_t *pal;
+    if (!s_wsheet)
+        s_wsheet = entry(E_WORDS, &s_wlen);
+    if (!s_wsheet || pic <= 0 || !q4_image(s_wsheet, s_wlen, (uint32_t)pic, &w, &h, &pal))
+        return 0;
+    return w / 2;
+}
+
+/* a word at half its size, as the top screen shows it (640 x 448 in 320 x
+ * 240): 2 x 2 of its pixels a pixel, over d, its greys times tint/256 */
+static void word_draw(u16 *d, int x, int y, int pic, const int tint[3])
+{
+    int w = 0, h = 0;
+    const uint8_t *pal, *px;
+    if (!s_wsheet || !(px = q4_image(s_wsheet, s_wlen, (uint32_t)pic, &w, &h, &pal)))
+        return;
+    for (int v = 0; v + 1 < h; v += 2)
+        for (int u = 0; u + 1 < w; u += 2) {
+            int n = 0, c[3], sum[3] = { 0, 0, 0 };
+            for (int k = 0; k < 4; k++) {
+                const int i = (v + (k >> 1)) * w + u + (k & 1);
+                const int p = i & 1 ? px[i >> 1] >> 4 : px[i >> 1] & 15;
+                if (!p || p >= 12)
+                    continue;           /* the key */
+                pal_rgb(pal, p, c);
+                for (int j = 0; j < 3; j++)
+                    sum[j] += c[j];
+                n++;
+            }
+            if (!n)
+                continue;
+            const int X = x + u / 2, Y = y + v / 2;
+            if (X < 0 || X >= W || Y < 0 || Y >= H)
+                continue;
+            const u16 o = d[Y * W + X];
+            const int ob[3] = { (o >> 11) << 3, ((o >> 5) & 63) << 2, (o & 31) << 3 };
+            int rgbv[3];
+            for (int j = 0; j < 3; j++) {
+                const int fg = sum[j] / n * tint[j] / 256;
+                rgbv[j] = (fg * n + ob[j] * (4 - n)) / 4;
+            }
+            d[Y * W + X] = rgb(rgbv[0] > 255 ? 255 : rgbv[0], rgbv[1] > 255 ? 255 : rgbv[1],
+                               rgbv[2] > 255 ? 255 : rgbv[2]);
+        }
+}
+
+/* a label's width at the top screen's size: the word's picture, else 8
+ * pixels a letter */
+static int label_w(int i)
+{
+    const int w = s_pic[i] ? word_w(s_pic[i]) : 0;
+    return w ? w : mtext_w(s_lab[i]);
+}
+
+
+static void menu_layout(void)
+{
+    char ql[3][64];
+    const int nq = s_q[0] ? wrap(s_q, ql, W - 40) : 0;
+    int wmax = 0;
+    for (int i = 0; i < s_nlab; i++)
+        wmax = label_w(i) > wmax ? label_w(i) : wmax;
+    for (int i = 0; i < nq; i++)
+        wmax = mtext_w(ql[i]) > wmax ? mtext_w(ql[i]) : wmax;
+    /* the line as high as on the top screen: the choice's (+0x22, of the
+     * game's 448 lines) at 240 / 448 */
+    const uint32_t c = ps2rt_choice();
+    const int gh = c ? u16at(c + 0x22u) : 0;
+    s_mb_h = gh ? gh * 240 / 448 : 17;
+    s_mb_h = s_mb_h < 15 ? 15 : s_mb_h > 22 ? 22 : s_mb_h;
+    int bw = wmax + 48;
+    bw = bw < 120 ? 120 : bw > W - 16 ? W - 16 : bw;
+    s_mx0 = (W - bw) / 2;
+    s_mx1 = s_mx0 + bw;
+    const int bottom = H - 6;
+    s_my0 = bottom - s_nlab * (MB_H + MB_GAP) - (nq ? nq * 12 + 8 : 0) - 14;
+    if (s_my0 < 4)
+        s_my0 = 4;
+}
+
+/* the line at y on the buttons, -1 none; the button's top */
+static int menu_button_y(int i)
+{
+    char ql[3][64];
+    const int nq = s_q[0] ? wrap(s_q, ql, W - 40) : 0;
+    return s_my0 + 8 + (nq ? nq * 12 + 8 : 0) + i * (MB_H + MB_GAP);
+}
+
+/* the game's cursor: a gold arrow pointing down and right */
+static void cursor_arrow(u16 *d, int x, int y)
+{
+    for (int r = 0; r < 9; r++)
+        for (int q = 0; q <= 8 - r; q++) {
+            const int edge = q == 0 || q == 8 - r || r == 0;
+            dot(d, x + q + r / 2, y + r, edge ? rgb(70, 44, 6) : rgb(236 - r * 8, 196 - r * 12, 90 - r * 8));
+        }
+}
+
+/* as the game draws a choice (on the top screen at its size): an opaque
+ * dark brown box in a dull gold border with a thin grey line inside, the
+ * letters silver over a dark shadow, the cursor's line a brown-gold band
+ * fading to the right */
+static void menu_draw(u16 *d)
+{
+    static const int sil_a[3] = { 236, 236, 230 }, sil_b[3] = { 150, 146, 138 };
+    static const int dim_a[3] = { 128, 118, 104 }, dim_b[3] = { 96, 88, 76 };
+    static const int t_lit[3] = { 255, 250, 236 }, t_nrm[3] = { 226, 222, 212 }, t_dim[3] = { 120, 112, 100 };
+    char ql[3][64];
+    const int nq = s_q[0] ? wrap(s_q, ql, W - 40) : 0;
+    const int x0 = s_mx0, x1 = s_mx1, y0 = s_my0, y1 = menu_button_y(s_nlab) + 6;
+    fill(d, x0, y0, x1, y1, rgb(16, 10, 2));                        /* the edge */
+    fill(d, x0 + 1, y0 + 1, x1 - 1, y1 - 1, rgb(88, 66, 24));       /* the border */
+    fill(d, x0 + 1, y0 + 1, x1 - 1, y0 + 2, rgb(116, 92, 40));
+    fill(d, x0 + 1, y1 - 2, x1 - 1, y1 - 1, rgb(62, 44, 12));
+    fill(d, x0 + 4, y0 + 4, x1 - 4, y1 - 4, rgb(140, 134, 112));    /* the grey line */
+    fill(d, x0 + 5, y0 + 5, x1 - 5, y1 - 5, rgb(30, 16, 0));
+    fill(d, x0 + 6, y0 + 6, x1 - 6, y1 - 6, rgb(58, 32, 0));        /* the inside */
+    for (int i = 0; i < nq; i++)
+        mtext(d, (x0 + x1) / 2 - mtext_w(ql[i]) / 2, y0 + 10 + i * 12, ql[i], sil_a, sil_b);
+    for (int i = 0; i < s_nlab; i++) {
+        const int y = menu_button_y(i), on = i == s_mcur;
+        if (on) {
+            for (int x = x0 + 6; x < x1 - 6; x++) {
+                const int t = (x - x0 - 6) * 256 / (x1 - x0 - 12);
+                const int a = 256 - t;
+                for (int v = y + 1; v < y + MB_H - 1 && v < y1 - 6; v++)
+                    d[v * W + x] = rgb((58 * (256 - a) + 132 * a) / 256, (32 * (256 - a) + 88 * a) / 256,
+                                       (0 * (256 - a) + 18 * a) / 256);
+            }
+            cursor_arrow(d, x0 + 9, y + MB_H / 2 - 4);
+        }
+        const int tx = x0 + 24, ty = y + MB_H / 2 - 4;
+        if (s_pic[i] && word_w(s_pic[i]))
+            word_draw(d, tx, ty, s_pic[i], s_dim[i] ? t_dim : on ? t_lit : t_nrm);
+        else
+            mtext(d, tx, ty, s_lab[i], s_dim[i] ? dim_a : sil_a, s_dim[i] ? dim_b : sil_b);
+    }
+}
+
 /* ---- the board ---- */
 
 typedef struct Board { int w, h; uint32_t sq, flags; } Board;
@@ -718,6 +1026,7 @@ static int board_get(Board *b)
 static int s_cell, s_x0, s_y0;
 static int s_map, s_mw, s_mh;           /* the map is up, its squares */
 static int s_card;                      /* the Capability card is up */
+static uint32_t s_tap_v;                /* a tap's press of A, its vsync | 1 */
 
 int bottom_touch(int x, int y)
 {
@@ -734,6 +1043,23 @@ int bottom_touch(int x, int y)
     }
     if (!s_map)
         return 0;
+    if (s_nlab) {
+        /* the choice drawn here: a line, the cursor there and A; beside
+         * it, B */
+        const uint32_t c = ps2rt_choice();
+        for (int i = 0; c && i < s_nlab; i++) {
+            const int y0 = menu_button_y(i);
+            if (x >= s_mx0 && x < s_mx1 && y >= y0 && y < y0 + MB_H) {
+                ps2rt_choice_goto(c, (rt.ram[c + 0x16u] | rt.ram[c + 0x17u] << 8) + i);
+                s_tap_v = rt.vsync_count | 1u;
+                return 2;
+            }
+        }
+        if (x >= s_mx0 && x < s_mx1 && y >= s_my0 && y < menu_button_y(s_nlab) + 6)
+            return 1;                   /* (the box, its question) */
+        s_tap_v = rt.vsync_count | 1u;
+        return 6;
+    }
     x -= s_x0;
     y -= s_y0;
     if (x < 0 || y < 0 || x >= s_cell * s_mw || y >= s_cell * s_mh)
@@ -741,8 +1067,12 @@ int bottom_touch(int x, int y)
     /* the cursor's own square: CROSS, while the game listens to the cursor
      * (no menu over the board) */
     const uint32_t c = rd(CURSOR);
-    if ((int16_t)(c & 0xffffu) == x / s_cell && (int16_t)(c >> 16) == y / s_cell)
-        return ps2rt_cursor_live() ? 2 : 1;
+    if ((int16_t)(c & 0xffffu) == x / s_cell && (int16_t)(c >> 16) == y / s_cell) {
+        if (!ps2rt_cursor_live())
+            return 1;
+        s_tap_v = rt.vsync_count | 1u;
+        return 2;
+    }
     ps2rt_cursor_jump(x / s_cell, y / s_cell);
     return 1;
 }
@@ -785,9 +1115,9 @@ static void paint(const Board *b)
         case 3: c[0] = 98;  c[1] = 142; c[2] = 74;  break;
         case 7: c[0] = 48;  c[1] = 108; c[2] = 168; break;
         }
-        if (place && (q[3] & 2)) {      /* the start area: the terrain blued */
-            c[0] = (c[0] + 40) / 2;
-            c[1] = (c[1] + 120) / 2;
+        if (place && (q[3] & 2)) {      /* the start area: the terrain tinted blue-violet */
+            c[0] = (c[0] + 130) / 2;
+            c[1] = (c[1] + 90) / 2;
             c[2] = (c[2] + 250) / 2;
         }
         /* the higher the lighter; blocked squares dark */
@@ -823,6 +1153,12 @@ static void paint(const Board *b)
                 for (int x = k; x <= s_cell - k; x++)
                     d[y * W + x] = x == k || y == k || x == s_cell - k || y == s_cell - k ? ml : mi;
         }
+    }
+    if (s_nlab) {                       /* a choice over it */
+        for (int i = 0; i < W * H; i++)
+            map[i] = (u16)((map[i] >> 1) & 0x7bef);
+        menu_layout();
+        menu_draw(map);
     }
 }
 
@@ -893,6 +1229,25 @@ void bottom_frame(void)
         send_image(0);
         was.n = -1;
     }
+    /* a battle's choice: drawn here when it opened just after a tap here
+     * (its A, or B), until it closes */
+    static uint32_t ch_c, ch_v;
+    static int mirror;
+    const uint32_t ch = s_card ? 0 : ps2rt_choice();
+    if (ch != ch_c) {
+        ch_c = ch;
+        ch_v = rt.vsync_count;
+        mirror = ch && s_tap_v && rt.vsync_count - s_tap_v < 240u;
+    }
+    s_nlab = 0;
+    if (mirror) {
+        s_nlab = ps2rt_menu_labels(ch_v, s_lab, s_dim, s_pic, 12, s_q, sizeof s_q);
+        s_mcur = s_nlab ? (rt.ram[ch + 0x14u]) : 0;
+    }
+    uint32_t mk = (uint32_t)(s_nlab << 8 | s_mcur) * 2654435761u;
+    for (int i = 0; i < s_nlab; i++)
+        mk = (mk ^ (uint32_t)(s_pic[i] << 1 | s_dim[i]) ^ (uint32_t)(uint8_t)s_lab[i][0] << 20) * 16777619u;
+    mk ^= (uint32_t)(uint8_t)s_q[0] << 24;
     memset(&now, 0, sizeof now);
     Board b;
     if (!s_chart && !s_card && board_get(&b)) {
@@ -902,7 +1257,7 @@ void bottom_frame(void)
             any |= rt.ram[p + 0x157u] && (int8_t)rt.ram[p + 0x95u] >= 0;
         }
         if (any) {
-            uint32_t h = board_hash(&b);
+            uint32_t h = board_hash(&b) ^ mk;
             if (h != hash || was.image != 1) {
                 paint(&b);
                 /* the GS thread reads the picture when its turn comes */
@@ -920,6 +1275,8 @@ void bottom_frame(void)
     if (now.image) {
         s_mw = b.w;
         s_mh = b.h;
+    }
+    if (now.image && !s_nlab) {         /* (under a choice: the map alone) */
         const float c = (float)s_cell;
         /* one piece a square: the game keeps a stand-in in the last slot
          * (31) on a square of another (a summon, a piece it looks at), and

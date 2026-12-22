@@ -843,10 +843,14 @@ static void read_input(void)
         if (tap == 0)
             tap = -1;                   /* (no marker for these) */
     }
-    if (tap == 2 && press_t >= 8)
+    /* the tap's press: 2 CROSS (A), 6 CIRCLE (B) */
+    static uint16_t press_b;
+    if ((tap == 2 || tap == 6) && press_t >= 8) {
         press_t = 0;
+        press_b = tap == 6 ? 0x2000 : 0x4000;
+    }
     if (press_t < 8 && press_t++ < 4)
-        s_buttons |= 0x4000;
+        s_buttons |= press_b;
     if (tap == 0) {
         static unsigned marks;
         printf("MARK %u at vsync %u (bottom screen tapped)\n", ++marks,

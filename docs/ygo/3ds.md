@@ -158,10 +158,19 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   board layers them: the square, a move's square (blue) a little smaller on
   it, an attack's (orange) smaller still, so the move's shows round it; an
   SPA's range violet while its target is chosen; the player's start area
-  blued while the pieces are placed (`board.md`). **Capability card:** while
+  tinted blue-violet while the pieces are placed (`board.md`). The wall is
+  at half brightness. **Menus opened by touch:** when a battle's choice
+  (a piece's commands, the turn's, a Yes/No) opens within 240 vsyncs of a
+  tap's A (the cursor's square, or a line of such a menu) or B, it is drawn
+  on the bottom screen too, over the darkened map, as the game draws it
+  (`ps2rt_menu_labels`: the lines named from the word sprites of the
+  windows made since it opened; text from the messages' buffer). A tap on
+  a line writes the game's cursor there (`ps2rt_choice_goto`) and presses
+  A; beside the menu, B. Opened by the buttons, it stays on the top screen
+  only. **Capability card:** while
   Select Monster's list is up (on the top screen) the highlighted monster's
-  card, as the game's Capability page, with a smaller chart button at its
-  top left. `bottom=0`: the text console. Screenshots write it too, `..b.ppm`.
+  card, as the game's Capability page, over the wall, with a smaller chart
+  button at its top left. `bottom=0`: the text console. Screenshots write it too, `..b.ppm`.
   **Touch:** a tap on a square moves the cursor there (`ps2rt_cursor_jump`,
   `hle_view.c`, "The battle's cursor": only where the game itself listens to
   the stick, and only to a square a piece may stand on); a tap on the

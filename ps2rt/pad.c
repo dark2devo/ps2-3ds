@@ -17,9 +17,9 @@
  * 0x0080 LEFT, 0x1000 TRIANGLE, 0x2000 CIRCLE, 0x4000 CROSS, 0x8000 SQUARE,
  * 0x0400 L1 0x0800 R1 0x0100 L2 0x0200 R2); the buttons hold from that vsync
  * until the next line. '#' starts a comment. "VSYNC attack": from there
- * the battle is played by itself (autoplay, below); "VSYNC manual": no
- * buttons from there (tests whose presses come from the front end, such as
- * the 3DS's taps= and pads=). "VSYNC jump C R" puts
+ * the battle is played by itself (autoplay, below); "VSYNC manual": autoplay
+ * ends there, only the lines after it press (tests whose presses come from
+ * the front end too, such as the 3DS's taps=). "VSYNC jump C R" puts
  * the battle's cursor on square C,R (ps2rt_cursor_jump). Lines "symbol C R",
  * "place C R", "summon C R", "move C R C2 R2" are autoplay's tasks, in
  * that order (tasks_step).
@@ -293,14 +293,17 @@ static uint16_t buttons_now(void)
     for (int i = 0; i < njumps; i++)
         if (jumps[i].vsync == rt.vsync_count)
             ps2rt_cursor_jump(jumps[i].col, jumps[i].row);
+    uint16_t b = 0;
+    uint32_t at = 0;
+    for (int i = 0; i < nscript; i++)
+        if (script[i].vsync <= rt.vsync_count) {
+            b = script[i].buttons;
+            at = script[i].vsync;
+        }
     if (manual_from && rt.vsync_count >= manual_from)
-        return 0;                       /* (the front end's presses only) */
+        return at >= manual_from ? b : 0;   /* (the front end's, and the lines after) */
     if (attack_from && rt.vsync_count >= attack_from)
         return autoplay();
-    uint16_t b = 0;
-    for (int i = 0; i < nscript; i++)
-        if (script[i].vsync <= rt.vsync_count)
-            b = script[i].buttons;
     return b;
 }
 

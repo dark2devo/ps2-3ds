@@ -23,7 +23,9 @@
 #include "rt.h"
 #include "rt_hook.h"
 #include "hle.h"
+#include "ps2rt.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #define VIEW_MGR  0x004877f0u
@@ -271,11 +273,44 @@ void hle_002b3060(EECtx *ctx)
 #define S_WINDOW  52u
 #define S_CORNERS 76u
 
+/* a battle is on: the board is one, and a piece is on it */
+static int in_battle(void)
+{
+    const uint32_t b = rd(0x005033a0u);
+    if (!ram_ok(b, 64u) || rd(b + 36u) > 7u)
+        return 0;
+    for (uint32_t i = 0; i < 32u; i++) {
+        const uint32_t p = 0x004fea10u + 0x240u * i;
+        if (rt.ram[p + 0x157u] && (int8_t)rt.ram[p + 0x95u] >= 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* sprites of the windows a battle's choice may have (any but the panels,
+ * from x 120 on: the message bars start at the left edge), as they are
+ * made: ps2rt_menu_labels names a choice's lines from them */
+#define NSEEN 96u
+static struct { uint32_t o, n, vsync; } s_seen[NSEEN];
+static unsigned s_seen_next;
+
+static void seen(uint32_t o, uint32_t n)
+{
+    unsigned k = 0;
+    while (k < NSEEN && s_seen[k].o != o)
+        k++;
+    if (k == NSEEN)
+        k = s_seen_next++ % NSEEN;
+    s_seen[k].o = o;
+    s_seen[k].n = n;
+    s_seen[k].vsync = rt.vsync_count;
+}
+
 void hle_0031c6e0(EECtx *ctx)
 {
     uint32_t o = ctx->r[4].w[0];
     orig_0031c6e0(ctx);
-    if (!(rt.wide > 1.01f) || !ram_ok(o, 256u))
+    if (!ram_ok(o, 256u))
         return;
     uint32_t n = rd(o + S_WINDOW);
     if (!ram_ok(n, 4u))
@@ -283,10 +318,17 @@ void hle_0031c6e0(EECtx *ctx)
     /* the top byte counts the windows as they open */
     uint32_t id = rd(n - 4u) & 0xffffffu;
     const int adv = id == 1u;
-    if ((!adv && id != 3u && id != 4u) || !rd(0x005033a0u))
+    if (!rd(0x005033a0u))
         return;                         /* (no board: not in a battle) */
     float w[2];
     memcpy(w, rt.ram + n - 64u, sizeof w);
+    if (!adv && id != 3u && id != 4u) {
+        if (id > 4u && w[0] >= 120.0f && in_battle())
+            seen(o, n);
+        return;
+    }
+    if (!(rt.wide > 1.01f))
+        return;
     const float dx = id == 3u || (adv && w[0] > 200.0f) ? -80.0f : 80.0f;
     static struct { uint32_t o; float x; } was[64];
     static unsigned next;
@@ -304,6 +346,189 @@ void hle_0031c6e0(EECtx *ctx)
         k = next++ & 63u;
     was[k].o = o;
     was[k].x = c[0][0];
+}
+
+/* ---- A battle's choice ----
+ * The game takes a choice's controller from a pool (docs/ygo/board.md):
+ * open, +4 0x81, +8 1, sane counts; +0xa the lines, +0xc the rows shown,
+ * +0x12 the cursor's line, +0x14 its row, +0x16 the top line, +0x22 the
+ * lines' height (56 Select Monster's list, 32 Config, 8-31 menus and
+ * Yes/No) */
+#define POOL      0x00511c28u
+#define POOL_END  0x00511fa8u
+static unsigned line_h(uint32_t a) { return rt.ram[a + 0x22u] | rt.ram[a + 0x23u] << 8u; }
+static int open8(uint32_t a)
+{
+    const unsigned n = rt.ram[a + 0xau] | rt.ram[a + 0xbu] << 8u;
+    return rt.ram[a + 4u] == 0x81u && rt.ram[a + 8u] == 1u && n >= 1u && n <= 255u &&
+           rt.ram[a + 0xcu] >= 1u && rt.ram[a + 0xcu] <= 12u;
+}
+
+uint32_t ps2rt_choice(void)
+{
+    if (!in_battle())
+        return 0;
+    for (uint32_t a = POOL_END; a >= POOL; a -= 0x80u)
+        if (open8(a) && line_h(a) >= 8u && line_h(a) < 32u)
+            return a;
+    return 0;
+}
+
+/* the cursor put on a line by hand (a tap): the line, its row and the top
+ * line, the top moved only as far as the line needs */
+void ps2rt_choice_goto(uint32_t c, int line)
+{
+    if (!c || !open8(c))
+        return;
+    const int n = rt.ram[c + 0xau] | rt.ram[c + 0xbu] << 8, rows = rt.ram[c + 0xcu];
+    line = line < 0 ? 0 : line >= n ? n - 1 : line;
+    int top = rt.ram[c + 0x16u] | rt.ram[c + 0x17u] << 8;
+    if (line < top)
+        top = line;
+    if (line >= top + rows)
+        top = line - rows + 1;
+    rt.ram[c + 0x12u] = (uint8_t)line;
+    rt.ram[c + 0x13u] = (uint8_t)(line >> 8);
+    rt.ram[c + 0x14u] = (uint8_t)(line - top);
+    rt.ram[c + 0x15u] = 0;
+    rt.ram[c + 0x16u] = (uint8_t)top;
+    rt.ram[c + 0x17u] = (uint8_t)(top >> 8);
+}
+
+/* Its lines are pictures: the battle's sheet of words (D_SYS.BIN 12), a
+ * sprite a line whose +0xbe is the picture's number; it is taken for one
+ * of these when the sprite is the picture's size as well. Manual / Random
+ * (window kind 0xb6) are pictures of another sheet; a Yes / No's question
+ * and answers are text, the game's messages' buffer, each piece after
+ * 0x11, x, y (16 bits each) */
+static const struct { uint16_t pic, w, h; const char *s; } s_words[] = {
+    { 0x13, 88, 16, "Summon" },    { 0x14, 104, 16, "Move" },      { 0x15, 112, 16, "Attack" },
+    { 0x16, 48, 16, "SPA" },       { 0x17, 104, 16, "Capability" }, { 0x18, 104, 16, "Land Form" },
+    { 0x19, 168, 16, "MAP Info" }, { 0x1a, 96, 16, "End Turn" },
+    { 0x1b, 168, 16, "Play Interrupted" }, { 0x1c, 48, 16, "Status" },
+    { 0x1d, 56, 16, "Config" },    { 0x61, 48, 16, "End" },        { 0x66, 40, 16, "OK?" },
+    { 0x67, 40, 16, "Yes" },       { 0x68, 40, 16, "No" },         { 0xa0, 112, 16, "Unit List" },
+    { 0xa1, 112, 16, "Surrender" }, { 0xa5, 64, 16, "Fusion" },    { 0xa6, 112, 16, "Evolve" },
+    { 0xa9, 96, 16, "Land Form" }, { 0xaa, 96, 16, "Map" },
+    { 0xae, 112, 16, "Attribute Chart" },
+};
+
+/* the text's pieces: their y and text */
+static int text_pieces(int *py, char (*t)[PS2RT_LABEL], int max)
+{
+    const uint32_t m = rd(0x004fdfd0u);
+    if (!ram_ok(m, 0x400u))
+        return 0;
+    int np = -1, k = 0;
+    for (uint32_t a = m + 0x260u; a < m + 0x3f8u; a++) {
+        const uint8_t c = rt.ram[a];
+        if (c == 0x1fu || c == 0)
+            break;
+        if (c == 0x11u) {
+            if (np + 1 >= max)
+                break;
+            np++;
+            py[np] = rt.ram[a + 3u] | rt.ram[a + 4u] << 8;
+            t[np][0] = 0;
+            k = 0;
+            a += 4u;
+            continue;
+        }
+        if (np < 0 || k >= PS2RT_LABEL - 1)
+            continue;
+        t[np][k++] = c == 0x91u ? ' ' : c >= 0x20u && c < 0x7fu ? (char)c : ' ';
+        t[np][k] = 0;
+    }
+    return np + 1;
+}
+
+int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, uint16_t *pic, int max,
+                      char *q, int qcap)
+{
+    q[0] = 0;
+    const uint32_t c = ps2rt_choice();
+    if (!c)
+        return 0;
+    const int n = rt.ram[c + 0xau] | rt.ram[c + 0xbu] << 8, rows = rt.ram[c + 0xcu];
+    if (n < 1 || n > max || rows != n || n > 12)
+        return 0;
+    /* the word sprites of the windows on the screen, made lately */
+    struct { float y; int i; uint8_t dim; } got[12];
+    int ng = 0, b6 = 0, extra = 0;
+    for (unsigned k = 0; k < NSEEN; k++) {
+        const uint32_t o = s_seen[k].o, w = s_seen[k].n;
+        /* (made as it opened or later: an earlier menu's sprites may
+         * still be in the reused window) */
+        if (!o || (int32_t)(s_seen[k].vsync - since) < -120 || !ram_ok(o, 200u) ||
+            !ram_ok(w - 64u, 64u) || rd(o + S_WINDOW) != w || (rd(w - 8u) & 0xffu) != 1u)
+            continue;
+        b6 |= (rd(w - 4u) & 0xffffffu) == 0xb6u;
+        float cn[4][4];
+        memcpy(cn, rt.ram + o + S_CORNERS, sizeof cn);
+        if (cn[0][0] < -100.0f || cn[0][0] > 700.0f || cn[0][1] < -100.0f || cn[0][1] > 500.0f)
+            continue;                   /* (off the screen) */
+        const int p = (int)(rd(o + 188u) >> 16), sw = (int)(cn[3][0] - cn[0][0] + 0.5f),
+                  sh = (int)(cn[3][1] - cn[0][1] + 0.5f);
+        for (unsigned i = 0; i < sizeof s_words / sizeof *s_words; i++)
+            if (s_words[i].pic == p && s_words[i].w == sw && s_words[i].h == sh) {
+                int again = 0;          /* (once a line) */
+                for (int j = 0; j < ng; j++)
+                    again |= fabsf(got[j].y - cn[0][1]) < 2.0f;
+                if (again)
+                    break;
+                if (ng == 12) {
+                    extra = 1;
+                    break;
+                }
+                const uint32_t col = rd(o + 140u);
+                got[ng].y = cn[0][1];
+                got[ng].i = (int)i;
+                got[ng].dim = ((col & 0xffu) + (col >> 8 & 0xffu)) < 0x140u;
+                ng++;
+                break;
+            }
+    }
+    if (ng == n && !extra) {
+        for (int i = 0; i < ng; i++)            /* (by y) */
+            for (int j = i + 1; j < ng; j++)
+                if (got[j].y < got[i].y) {
+                    const float y = got[i].y; const int t = got[i].i; const uint8_t d = got[i].dim;
+                    got[i] = got[j];
+                    got[j].y = y; got[j].i = t; got[j].dim = d;
+                }
+        for (int i = 0; i < n; i++) {
+            snprintf(lab[i], PS2RT_LABEL, "%s", s_words[got[i].i].s);
+            dim[i] = got[i].dim;
+            pic[i] = s_words[got[i].i].pic;
+        }
+        return n;
+    }
+    if (b6 && n == 2) {
+        snprintf(lab[0], PS2RT_LABEL, "Manual place");
+        snprintf(lab[1], PS2RT_LABEL, "Random place");
+        dim[0] = dim[1] = 0;
+        pic[0] = pic[1] = 0;
+        return 2;
+    }
+    /* text: its last n pieces the lines, a line height apart; the rest
+     * the question */
+    int py[16];
+    char t[16][PS2RT_LABEL];
+    const int np = text_pieces(py, t, 16), h = rt.ram[c + 0x22u];
+    if (np < n || np > 15)
+        return 0;
+    for (int i = np - n + 1; i < np; i++)
+        if (py[i] - py[i - 1] != h)
+            return 0;
+    int qk = 0;
+    for (int i = 0; i < np - n && qk < qcap - 1; i++)
+        qk += snprintf(q + qk, (size_t)(qcap - qk), "%s%s", qk ? " " : "", t[i]);
+    for (int i = 0; i < n; i++) {
+        snprintf(lab[i], PS2RT_LABEL, "%s", t[np - n + i]);
+        dim[i] = 0;
+        pic[i] = 0;
+    }
+    return n;
 }
 
 /* ---- The battle's cursor ----

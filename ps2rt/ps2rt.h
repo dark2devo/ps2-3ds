@@ -127,6 +127,16 @@ int ps2rt_frame_shown(void);
 void ps2rt_gs_call(void (*fn)(void *data), const void *data, uint32_t len);
 /* the battle's cursor to a square, if the player may move it now */
 void ps2rt_cursor_jump(int col, int row);
+/* a battle's choice (hle_view.c): its controller, 0 none; its cursor put
+ * on a line; its lines' labels (dim: not to be had; pic: the line's word
+ * picture on the battle's sheet, D_SYS.BIN 12, 0 text), a question above
+ * them, the lines (0 not known yet), from the sprites made since about
+ * the vsync it opened */
+#define PS2RT_LABEL 40
+uint32_t ps2rt_choice(void);
+void ps2rt_choice_goto(uint32_t c, int line);
+int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, uint16_t *pic, int max,
+                      char *q, int qcap);
 /* the game listens to the battle's cursor now (no menu, the player's turn) */
 int ps2rt_cursor_live(void);
 /* cdvd.c, after a read of len bytes at off of a disc file (buttons.c) */
