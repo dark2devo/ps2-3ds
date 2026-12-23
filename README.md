@@ -1,396 +1,179 @@
-# Need for Speed: Hot Pursuit 2 for the New 3DS
+# Yu-Gi-Oh! Capsule Monster Coliseum for the New 3DS
 
-An unofficial homebrew port of the PS2 version of **Need for Speed: Hot
-Pursuit 2** to the New Nintendo 3DS. It is the PS2 game itself, not a
-remake: its code was reverse-engineered from the retail disc and
-reimplemented in C, function by function, and checked against the disc's
-own code. It plays from your own disc's files, which you copy to the SD
-card. No game data comes with it.
+An unofficial homebrew port of the PS2 game **Yu-Gi-Oh! Capsule Monster
+Coliseum** (SLUS-20940, the North American disc) to the New Nintendo 3DS.
+It is the PS2 game itself, not a remake: the game's EE program is
+statically recompiled to C (`ps2recomp/`), and a runtime (`ps2rt/`) and a
+GS model drawn by the 3DS's GPU (`gs/`) stand in for the PS2. It needs your
+own disc: the app, the recompiled code and the files on the SD card are all
+made from it, and none of them come with this repository.
 
-What you get is the PS2 game: Hot Pursuit and World Racing, Quick Race,
-You're The Cop, the challenges and the career, the cops and the
-helicopter, the replays, the EA TRAX jukebox, every car and track, the
-saves, and the PS2's cheat codes. The top screen shows the race and the
-bottom screen the map and the standings. On top of that, Local Wireless
-races up to eight New 3DS consoles against each other.
+What you get is the whole game: the story, Free Battle, the Entrance Hall
+(Manage Monsters, Build Unit, the collection), the saves, the music and
+the voices. On top of the PS2 game:
+
+- The **top screen** shows the game in widescreen, with the monsters' info
+  panels moved to the screen's edges. 2D menus keep their 4:3 picture with
+  black sides.
+- The **bottom screen** shows the battle's board as a map. Tap a square to
+  move the cursor there; tap it again to choose it. Attack and SPA targets
+  show only the squares they can reach. Tap an empty square twice to bring
+  up the menu where you end the turn. The battle's menus (Manual / Random,
+  the placement list, the turn menu, Yes / No) show up there too, to be
+  tapped. The chart button shows the Attributes' chart.
+- Dialogs, the turn banner and the blue messages that wait for A show a
+  **Next** button: tap it or press A.
+- The game's button pictures show the 3DS's letters.
 
 ## What you need
 
 - A **New 3DS, New 3DS XL or New 2DS XL** with custom firmware (Luma3DS)
-  and FBI. An Old 3DS or 2DS shows a message at boot and stops: it has too
-  little memory and a third of the speed.
-- **Your own PS2 disc** of Need for Speed: Hot Pursuit 2 (specifically
-  SLES-50731, the PAL version). Other discs are untested.
-- About **2.9 GB** free on the SD card.
-- A Windows PC for **NFSHP2-3DS Packer**, with about 3.5 GB free while it
-  runs. Or any computer with **Python 3.8 or newer** (nothing else to
-  install), for the same tools as scripts, with about 7 GB free.
+  and FBI. On an Old 3DS or 2DS it shows a message at boot and stops.
+- **Your own PS2 disc** of Yu-Gi-Oh! Capsule Monster Coliseum, SLUS-20940,
+  or a disc image (`.iso`) of it. Other discs are untested.
+- About **2.1 GB** free on the SD card.
+- For sound, `sdmc:/3ds/dspfirm.cdc` (made by the DSP1 homebrew; most
+  custom-firmware guides already had you make it).
+- A PC with **WSL or Linux**, **devkitPro**'s 3DS tools, **Python 3.8** or
+  newer and `bsdtar` (for an `.iso`), to build the app from your disc.
 
 ## Installing
 
-The easy way is **NFSHP2-3DS Packer**, on this repository's Releases page
-(nothing to install). Choose your disc and your SD card, and press **Make
-SD card files**. The disc can be a disc image (`.iso`) of it, the disc
-itself in a drive, or a folder with the disc's `ZDIR.BIN` and
-`ZZDATA.BIN`. It does steps 1 to 4 below in a few minutes, then you
-install the CIA (step 5). It keeps `NFSHP2/SAVES`, and with "Delete old
-game files" ticked it also does what `--prune` does below.
+1. Copy the root of your disc (its files, with `MOVIE/` and `IRX/`) into
+   `PS2 Files/YGO-CMC/` in this repository's top folder. From an `.iso`:
 
-The Packer is `tools/hp2_packer_gui.pyw` in this repository, and the same
-runs from a command line, on any system with Python:
+   ```
+   mkdir -p "PS2 Files/YGO-CMC"
+   bsdtar -xf <disc>.iso -C "PS2 Files/YGO-CMC"
+   ```
+
+2. Build the app. It recompiles the game from the disc's `SLUS_209.40`
+   (a few minutes) and makes the CIA, with the HOME Menu icon, banner and
+   sound taken from the disc:
+
+   ```
+   tools/build_ygo_cia.sh
+   ```
+
+   The result is `ygo3ds/YGO-CMC-3DS.cia` (and `.3dsx`).
+
+3. Copy the disc's files to the SD card, here mounted at `/mnt/e`:
+
+   ```
+   python3 tools/ygo_make_card.py --card /mnt/e
+   ```
+
+   That makes `YGOCMC/` on the card. `--disc <disc>.iso` copies straight
+   from the image instead; files already there are skipped, and
+   `--dry-run` lists what would be copied.
+
+4. Install `YGO-CMC-3DS.cia` with FBI and start it from the HOME Menu. Its
+   title ID is `0004000009AE9A00`.
+
+The CIA holds code made from the disc: keep it for yourself, don't share it.
+
+At boot the app checks that the disc's 19 main files are in
+`sdmc:/YGOCMC/`. If one is missing it lists it and waits for START.
+
+### Saves
+
+The game saves to a PS2 memory card kept in `sdmc:/ygocmc_save/mc0`, with
+its own Save and Load screens, as on the PS2. To carry on from a PS2 save
+exported as a `.PSV` file (PS3 format):
 
 ```
-python tools/hp2_packer.py --disc NFSHP2.iso --card E:\
+python3 -I tools/ygo_psv.py BASLUS-20940.PSV <SD card>/ygocmc_save/mc0
 ```
-
-`nfshp2-packer.exe` on the Releases page is the same command without
-Python. `python tools/build_packer.py` builds both programs (with
-PyInstaller) into `PC Apps/NFSHP2-3DS Packer/`, with their source.
-
-### With Python, step by step
-
-1. In this repository's top folder, make a `PS2 Files/Full Game/` folder
-   and copy `ZDIR.BIN` and `ZZDATA.BIN` from the root of your disc into
-   it. Run the commands below from the top folder too.
-2. Extract the disc's files into `extracted-retail/` (3.3 GB, a minute or
-   two):
-
-   ```
-   python tools/zdir_extract.py --retail --decompress
-   ```
-
-3. Turn the sound banks into the 3DS's format:
-
-   ```
-   python tools/audio_pack.py extracted-retail/SOUND extracted-retail/SOUND
-   ```
-
-4. Copy the files the game reads to the SD card, here with the card in
-   your computer as `E:`:
-
-   ```
-   python tools/make_card.py E:\
-   ```
-
-   That makes `E:\NFSHP2` (2.9 GB), so that
-   `sdmc:/NFSHP2/GLOBAL/GLOBALB.BUN` exists. Give it a folder instead
-   and it makes the `NFSHP2` folder there, for you to copy to the card's
-   root. Don't copy `extracted-retail/` over as it is: it holds the
-   tracks a second time, packed, and the game would load those.
-5. Install `NFSHP2-3DS.cia`, from this repository's Releases page or
-   built as below, with FBI and start it from the HOME Menu. The
-   `.3dsx` runs from the Homebrew Launcher as well, but the CIA is what has
-   been tested on hardware.
-
-Saves go to `sdmc:/NFSHP2/SAVES`, made the first time the game saves. A
-screen that changes your save asks whether to save when you leave it.
-
-If the game stops at boot saying a file is missing or isn't the disc's, or
-a step above says `extracted-retail` came from an older `zdir_extract.py`,
-the files were extracted wrongly. Older copies of the tools could put
-another disc's files under the wrong names. Get the current tools, delete
-`extracted-retail/`, and do steps 2 to 4 again. Run step 4 as
-`python tools/make_card.py E:\ --prune` so it also deletes the old files
-on the card. It keeps `NFSHP2/SAVES`.
 
 ## Controls
 
-### In a race
-
-| Key | Racer | You're The Cop |
+| 3DS | PS2 | In the game |
 | --- | --- | --- |
-| Circle Pad, D-pad Left / Right | steer | steer |
-| A | gas | gas |
-| B | brake and reverse | brake and reverse |
-| X | horn | change the target |
-| Y | change the camera | change the camera |
-| L | look back | call a roadblock |
-| R | handbrake | call the helicopter |
-| ZL | shift down | nitro |
-| ZR | shift up | shift up |
-| D-pad Down | | shift down |
-| D-pad Up | change the HUD | change the HUD |
-| C-Stick up / down | gas / brake | gas / brake |
-| START | pause | pause |
+| A | Cross | select, next |
+| B | Circle | back |
+| X | Triangle | |
+| Y | Square | |
+| L / R | L1 / R1 | |
+| ZL / ZR | L2 / R2 | |
+| D-pad, Circle Pad | D-pad, left stick | move |
+| C-Stick | right stick | |
+| START / SELECT | START / SELECT | |
+| Touch screen | | the board's squares, the menus, Next, the chart |
 
-With the automatic gearbox, shift down is Zone Freeze and shift up Zone
-Preview; Y held with either does the same with the manual gearbox, as on
-the PS2. The keys in the table can be changed in Options, Controller,
-for the racer and the cop separately; steering, the C-Stick and START
-stay where they are.
-
-### In the menus
-
-The D-pad or the Circle Pad moves, A selects, B goes back and Y shows the
-help. In the pause menu and on the screens at a race's end, X goes back
-instead of B, as the PS2's Triangle does there.
-
-## Local Wireless
-
-Local Wireless on the main menu races two to eight New 3DS consoles. Each
-needs the game and the disc's files on its own SD card. One console hosts
-and picks the race; the others join it. The host can fill the grid with
-CPU racers.
-
-## Cheat codes
-
-The PS2 game's cheat codes are entered on the main menu: press the eight
-keys in order and the menu says "Unlocked" and what. On the main menu L,
-ZL, R and ZR are the PS2's L1, L2, R1 and R2, X is Square and B is
-Triangle.
-
-A car, track or bonus-event code stays on until you switch the game off.
-A picture code (Motion Blur, Black & White, Heavy Fog, R/C Car, Video
-Mode, Chrome Cars) lasts the next race, and only one at a time works.
-Nothing is saved.
-
-### Picture and bonus codes
-
-| Unlocks | 3DS keys |
-| --- | --- |
-| Motion Blur | ZL, L, R, X, R, R, R, L |
-| Black & White | R, L, D-pad Left, B, D-pad Left, D-pad Left, D-pad Left, L |
-| Heavy Fog | B, X, D-pad Right, ZR, D-pad Right, D-pad Right, D-pad Right, X |
-| R/C Car | D-pad Right, B, L, R, L, L, L, B |
-| Video Mode | L, R, D-pad Right, X, D-pad Right, D-pad Right, D-pad Right, R |
-| Championship Bonus Event | L, X, ZR, ZR, ZR, R, L, X |
-| Ultimate Racer Bonus Event | D-pad Right, X, D-pad Left, D-pad Left, D-pad Left, ZR, D-pad Right, X |
-| Chrome Cars | ZL, ZR, D-pad Left, X, D-pad Left, D-pad Left, D-pad Left, ZR |
-
-### Cars
-
-| Unlocks | 3DS keys |
-| --- | --- |
-| McLaren F1 | B, L, B, L, R, D-pad Left, R, D-pad Left |
-| McLaren F1: NFS | D-pad Left, B, B, B, ZL, X, X, B |
-| McLaren F1 LM | X, L, X, L, B, D-pad Right, B, D-pad Right |
-| McLaren F1 LM: NFS | R, X, X, X, ZR, D-pad Left, D-pad Left, X |
-| Mercedes CLK-GTR | ZR, R, ZR, R, D-pad Left, B, D-pad Left, B |
-| Mercedes CLK-GTR: NFS | B, D-pad Left, D-pad Left, D-pad Left, L, ZL, ZL, D-pad Left |
-| Chevrolet Corvette Z06 | D-pad Left, ZR, D-pad Left, ZR, L, R, L, R |
-| Chevrolet Corvette: NFS | X, D-pad Right, D-pad Right, D-pad Right, ZR, R, R, D-pad Right |
-| Dodge Viper GTS: NFS | L, ZL, ZL, ZL, D-pad Right, B, B, ZL |
-| Ferrari F50 | L, B, L, B, D-pad Right, ZL, D-pad Right, ZL |
-| Ferrari F50: NFS | B, L, L, L, D-pad Left, D-pad Right, D-pad Right, L |
-| Lamborghini Diablo 6.0 VT | D-pad Right, ZR, D-pad Right, ZR, R, L, R, L |
-| Lamborghini Diablo: NFS | X, ZR, ZR, ZR, B, R, R, ZR |
-| Lamborghini Murcielago | R, ZL, R, ZL, L, D-pad Right, L, D-pad Right |
-| Lamborghini Murcielago: NFS | L, ZR, ZR, ZR, D-pad Left, X, X, ZR |
-| Porsche 911 Turbo: NFS | D-pad Right, D-pad Left, D-pad Left, D-pad Left, B, R, R, D-pad Left |
-| Porsche Carrera GT | D-pad Left, D-pad Right, D-pad Left, D-pad Right, R, ZR, R, ZR |
-| Porsche Carrera GT: NFS | ZR, B, B, B, R, X, X, B |
-| Aston Martin V12 Vanquish | ZR, D-pad Right, ZR, D-pad Right, B, D-pad Left, B, D-pad Left |
-| V12 Vanquish: NFS | X, D-pad Left, D-pad Left, D-pad Left, R, ZR, ZR, D-pad Left |
-| BMW Z8 | X, D-pad Right, X, D-pad Right, ZR, B, ZR, B |
-| Ferrari 360 Challenge | D-pad Left, X, X, X, R, ZL, ZL, X |
-| Ferrari 360 Spider | ZR, X, ZR, X, B, ZL, B, ZL |
-| Ferrari 550 Barchetta | L, X, L, X, D-pad Right, R, D-pad Right, R |
-| Ferrari 550 Barchetta: NFS | X, R, R, R, ZR, D-pad Left, D-pad Left, R |
-| Mustang Cobra R: NFS | R, D-pad Right, D-pad Right, D-pad Right, D-pad Left, ZR, ZR, D-pad Right |
-| HSV Coupe GTS | L, ZL, L, ZL, R, B, R, B |
-| HSV Coupe GTS: NFS | D-pad Right, ZL, ZL, ZL, L, D-pad Left, D-pad Left, ZL |
-| Jaguar XKR: NFS | L, D-pad Right, D-pad Right, D-pad Right, ZL, R, R, D-pad Right |
-| Ford TS50 | D-pad Right, D-pad Left, D-pad Right, D-pad Left, ZR, X, ZR, X |
-| Ford TS50: NFS | D-pad Right, L, L, L, R, D-pad Left, D-pad Left, L |
-| Lotus Elise | B, ZR, B, ZR, D-pad Left, X, D-pad Left, X |
-| Lotus Elise: NFS | X, L, L, L, ZR, ZL, ZL, L |
-| Mercedes CL55 AMG | L, D-pad Right, L, D-pad Right, ZL, X, ZL, X |
-| Mercedes CL55 AMG: NFS | B, ZR, ZR, ZR, R, L, L, ZR |
-| Opel Speedster: NFS | ZL, ZR, ZR, ZR, X, D-pad Left, D-pad Left, ZL |
-| Vauxhall VX220: NFS | L, R, R, R, D-pad Left, D-pad Right, D-pad Right, L |
-| Pursuit Corvette Z06 in all Challenge Modes | ZL, ZR, ZR, ZL, B, D-pad Right, B, D-pad Right |
-| Pursuit Murcielago in all Challenge Modes | R, L, L, R, D-pad Right, ZR, D-pad Right, ZR |
-| Pursuit Mustang Cobra R in all Challenge Modes | D-pad Left, X, D-pad Left, X, ZR, R, ZR, R |
-| Pursuit M5 in all Challenge Modes | X, B, B, X, D-pad Left, R, D-pad Left, R |
-| Pursuit Crown Victoria in all Challenge Modes | D-pad Right, D-pad Left, D-pad Left, D-pad Right, X, B, X, B |
-
-### Cop cars in You're The Cop
-
-| Unlocks | 3DS keys |
-| --- | --- |
-| Pursuit Corvette Z06 in You're The Cop Mode | ZR, L, L, ZR, R, D-pad Right, D-pad Right, R |
-| Pursuit Murcielago in You're The Cop Mode | D-pad Right, ZL, ZL, D-pad Right, X, D-pad Left, D-pad Left, X |
-| Pursuit Mustang Cobra R in You're The Cop Mode | D-pad Left, B, B, D-pad Left, R, ZR, ZR, R |
-| Pursuit M5 in You're The Cop Mode | B, X, X, B, L, R, R, L |
-
-### Tracks
-
-| Unlocks | 3DS keys |
-| --- | --- |
-| Coastal Parklands II | ZR, ZR, D-pad Left, D-pad Left, D-pad Left, ZR, R, L |
-| National Forest | X, X, ZL, ZL, R, R, D-pad Left, D-pad Left |
-| National Forest II | D-pad Left, D-pad Left, L, L, L, D-pad Left, D-pad Right, X |
-| Scenic Drive II | ZL, ZL, L, L, L, ZL, B, X |
-| Desert Heat II | R, R, ZR, ZR, ZR, R, L, D-pad Left |
-| Outback | B, B, D-pad Right, D-pad Right, L, L, R, R |
-| Outback II | L, L, B, B, B, L, X, D-pad Right |
-| Rocky Canyons | R, R, D-pad Left, D-pad Left, X, X, D-pad Right, D-pad Right |
-| Rocky Canyons II | X, X, B, B, B, X, L, D-pad Left |
-| Ancient Ruins II | D-pad Right, D-pad Right, D-pad Left, D-pad Left, D-pad Left, D-pad Right, L, X |
-| Calypso Coast | ZR, ZR, R, R, L, L, B, B |
-| Calypso Coast II | B, B, D-pad Right, D-pad Right, D-pad Right, B, X, L |
-| Mediterranean Paradise II | X, X, D-pad Right, D-pad Right, D-pad Right, X, D-pad Left, ZL |
-| Fall Winds II | ZR, ZR, X, X, X, ZR, D-pad Left, R |
-| Alpine Trail | X, X, B, B, D-pad Left, D-pad Left, ZL, ZL |
-| Alpine Trail II | D-pad Left, D-pad Left, ZR, ZR, ZR, D-pad Left, R, X |
-| Autumn Crossing | D-pad Right, D-pad Right, B, B, R, R, D-pad Left, D-pad Left |
-| Autumn Crossing II | R, R, D-pad Right, D-pad Right, D-pad Right, R, ZR, B |
-| Island Outskirts II | ZL, ZL, R, R, R, ZL, D-pad Left, ZR |
-| Palm City Island | D-pad Left, D-pad Left, R, R, D-pad Right, D-pad Right, X, X |
-| Palm City Island II | D-pad Right, D-pad Right, ZR, ZR, ZR, D-pad Right, R, D-pad Left |
-| Tropical Circuit | ZR, ZR, B, B, D-pad Right, D-pad Right, R, R |
-| Tropical Circuit II | L, L, D-pad Right, D-pad Right, D-pad Right, L, X, ZR |
-
-The PS2 game's Pet Helicopter code has no keys on the disc, so nothing
-can enter it. `docs/formats/easter-eggs.md` has every code with its PS2
-buttons too.
+START and SELECT together quit to the HOME Menu.
 
 ## The config file
 
-`sdmc:/nfshp2_config.txt` is optional. Each line is a name and a number,
-and a line the game doesn't know does nothing. The ones a player might
-want:
+Players need none: without `sdmc:/ygocmc_config.txt` the game runs with the
+settings it was tested with. Each line is `name=value`, and a line the game
+doesn't know does nothing. The ones a player might want:
 
 | Line | What it does |
 | --- | --- |
-| `DebugLog 1` | writes `sdmc:/nfshp2_debug.txt`, for a bug report |
-| `PauseLog 1` | keeps the last 3 seconds of a race and writes `sdmc:/nfshp2_pause_N.bin` when you pause, for a graphics bug |
-| `FallLog 1` | with `DebugLog 1`, logs your car's collisions every frame, for a car that falls through the road |
-| `DemoReplays 1` | lets attract mode start the disc's demo replays (on the 3DS they leave the PS2's path after one frame and end, so they are off by default) |
-| `DemoReplayDrift 1` | with `DemoReplays 1` and `DebugLog 1`, a demo replay plays on past that point, and the log counts the frames that left the path |
-| `DemoReplayFile N` | with `DemoReplays 1`, attract mode plays the disc's replay file N (1 to 6) each time, where the game would pick one by chance |
-| `EggCodes N` | turns cheat codes on at boot by N's bits, as entering them does: 1 Motion Blur, 2 Black & White, 4 Heavy Fog, 8 R/C Car, 16 Video Mode, 256 Chrome Cars |
+| `log=0` | no `sdmc:/ygocmc_log.txt` (by default it is written each time, for a bug report) |
+| `wide=0` | the 4:3 picture in the middle of the top screen, not widescreen |
+| `bottom=0` | a text console on the bottom screen instead of the map |
+| `buttons=0` | the PS2's button symbols in the game's pictures, not the 3DS's letters |
+| `threads=1` | everything on one CPU core (slower; only to rule threads out in a bug report) |
+
+`docs/ygo/3ds.md` lists the rest, which are for testing and measuring.
 
 ## Known issues
 
-- On Ancient Ruins, at the curb turn by the cones, the road can vanish
-  for a frame or two.
-- The frame rate drops below 30 in the heaviest places: the fire on
-  Coastal Parklands, the end of Desert Heat, and by some roadblocks.
-- On Coastal Parklands, the low stone wall before the tunnel can look
-  blocky and flicker when seen side-on.
-- Attract mode doesn't play the disc's demo replays: on the 3DS they
-  leave the PS2's path after one frame, so it plays its AI race demo
-  instead. `DemoReplays 1` in the config file turns them back on.
-- In Local Wireless, the consoles can fall out of step just after a
-  player finishes (two races in eight in testing): that car, driven by
-  the CPU from the finish on, can end up in a different place on each
-  console.
-- In French, the LOADING screen and the Need for Speed logo keep their
-  English art.
-- The language screen at boot appears at once, without the PS2's
-  slide-in.
+- A short stutter as an attack scene starts, and about a second's pause as
+  Select Monster opens.
+- The game sometimes draws a picture every third frame instead of every
+  second to keep the game at full speed, in the heaviest scenes.
 
-## Building from source
+## Building from source and the project's layout
 
-Requires devkitPro's 3DS tools (`DEVKITPRO` and `DEVKITARM` set up). In
-PowerShell:
+`tools/build_ygo_cia.sh` builds everything (WSL or Linux with devkitPro;
+`makerom` and `bannertool` are the Windows programs in `tools/3ds-bin`, run
+through WSL interop). Without `PS2 Files/YGO-CMC/SLUS_209.40` it builds
+only a viewer of the title screen.
 
-```powershell
-& .\tools\build_cia.ps1
-```
-
-It works around the space in the path and produces
-`3DS Files/NFSHP2-3DS.3dsx` and `.cia`.
-
-- `3DS Files/` -- the devkitARM project.
-- `tools/hp2_packer*.py*` and `tools/build_packer.py` -- NFSHP2-3DS
-  Packer, its command line, and the script that builds them.
-- `tools/` -- the Python reverse-engineering and data tools, and the
-  vendored `makerom` and `bannertool`. The `*_check.py` scripts run the
-  disc's own code in a MIPS emulator (`tools/mipsemu.py`) beside the
-  port's, and their `--mutate` passes break the port on purpose to show
-  that the check notices.
-- `docs/formats/` -- write-ups of every file format and system.
-- `HANDOFF.md` -- the session-by-session engineering log.
-- `TASKS.md` -- the numbered task list.
-- `PS2 Files/` -- your own disc's files, never in the repository.
+- `ps2recomp/` -- the static recompiler from the game's R5900 code to C,
+  and the VU1 microcode's native and HLE versions
+  ([docs/ygo/recomp.md](docs/ygo/recomp.md),
+  [docs/ygo/vu-microcode.md](docs/ygo/vu-microcode.md)).
+- `ps2rt/` -- the PS2 runtime: memory, syscalls, threads, DMA, VIF, the
+  pad, the memory card, sound and the game-specific hooks
+  ([docs/ygo/ee-runtime.md](docs/ygo/ee-runtime.md),
+  [docs/ygo/threads.md](docs/ygo/threads.md)).
+- `gs/` -- the Graphics Synthesizer model and its PICA200 back end;
+  `make -C gs test` runs its tests ([docs/ygo/gs.md](docs/ygo/gs.md)).
+- `platform/3ds-ygo/` -- the 3DS side: the main loop, input, the bottom
+  screen ([docs/ygo/3ds.md](docs/ygo/3ds.md),
+  [docs/ygo/board.md](docs/ygo/board.md)); `platform/pc-ygo/` -- a PC
+  runner of the same code, for tests.
+- `ygo3ds/` -- the 3DS app that boots it, checks the files and builds the
+  CIA.
+- `tools/ygo_*.py` -- the disc, texture, sound and save tools.
+  `docs/ygo/formats.md` describes the disc's files,
+  [docs/ygo/perf.md](docs/ygo/perf.md) the speed work.
+- `PS2 Files/`, `build-ygo/`, `extracted-ygo/` -- your disc's files and
+  what is made from them, never in the repository.
 
 ## About
 
-A fan project, not made, endorsed or supported by Electronic Arts.
-Need for Speed Hot Pursuit 2 and Need for Speed are Electronic Arts' trademarks. The
-repository holds no game data: the port runs only with files from a disc
-you own. The one exception is the CIA's HOME Menu icon, banner and
-siren: `tools/make_banner.py` makes them from the disc's files, and they
-are kept in `3DS Files/meta/hp2` so the CIA builds without the disc.
+A fan project, not made, endorsed or supported by Konami. Yu-Gi-Oh! and
+Capsule Monster Coliseum are trademarks of their owners. The repository
+holds no game data and no code from the game: the port runs only with what
+is made from a disc you own.
+
+This repository began as a port of Need for Speed: Hot Pursuit 2, which
+stays on the `master` branch.
 
 ## License
 
 The port's own code is under the GNU General Public License, version 3
-(`LICENSE`). It covers the code alone: the game, its data and its art
-stay Electronic Arts'. The vendored `makerom` and `bannertool` keep their
-own licenses.
+(`LICENSE`). It covers the code alone: the game, its data and its art stay
+their owners'. The vendored `makerom` and `bannertool` keep their own
+licenses.
 
 ## AI Disclosure
 
-Claude Opus 5.5 was used to help make this project possible. Specifically, it decompiled the game in full and ported it to the 3DS, and helped me debug in Azahar, then I tested by myself on real hardware (on a New Nintendo 3DS XL).
-
-## Yu-Gi-Oh! Capsule Monster Coliseum (yugioh branch, early work)
-
-A second port has started on the `yugioh` branch: the PS2 game
-Yu-Gi-Oh! Capsule Monster Coliseum (SLUS-20940). Nothing of the game
-runs yet. What exists:
-
-- `ygo3ds/` -- the 3DS app (New 3DS only). At boot it writes
-  `sdmc:/ygocmc_log.txt` and checks that the disc's 19 main files are in
-  `sdmc:/YGOCMC/`, logging each with its size; if any is missing it lists
-  them and waits for START. With them all there it shows the game's own
-  title screen (the logo and a blinking "Push the START button") and main
-  menu (New Game, Continue, Load, Campaign/Free Battle/Versus/Sound Mode,
-  Options), decoded at run time from `D_SYS.BIN`, with D_AUDIO.BIN track 24 (the title music)
-  looping as the music (silent if `ndsp` cannot start, e.g. without
-  `sdmc:/3ds/dspfirm.cdc`). START/A leaves the title, Up/Down and A/B work
-  the menu, whose items are not ported yet; START+SELECT or HOME exits.
-  The C readers in `ygo3ds/source/` (`ygo_disc.c`, `ygo_tex.c`,
-  `ygo_adpcm.c`) mirror the Python tools; `python3 -I tools/ygo_c_check.py`
-  builds them on the PC and compares their output with the tools' byte for
-  byte (`--frames DIR` also renders the two screens to PNG). Its CIA, `YGO-CMC-3DS.cia`, has the title ID
-  `0004000009AE9A00`, so it installs beside the NFSHP2 port's
-  (`000400000EC54E00`). Its HOME Menu banner is the game's title logo,
-  its icon the Millennium Puzzle's eye from the game's memory-card icon,
-  and its banner sound the first three seconds of the title music:
-  `tools/ygo_make_banner.py` makes them from the disc's files into
-  `ygo3ds/meta/ygo`, which is not committed. Without the disc the CIA
-  gets plain placeholders.
-- `ps2recomp/` -- a static recompiler from the game's EE executable
-  (`SLUS_209.40`, R5900) to C: `python3 -I ps2recomp/ps2recomp.py` writes
-  the C for all 12 005 functions it finds (99.8% of the code) to
-  `build-ygo/recomp/`, which is never committed (it is derived from the
-  game), and `ps2recomp/compile_check.py` builds it with gcc and devkitARM.
-  The runtime that will host it is not written yet. Design, coverage and
-  tests: [docs/ygo/recomp.md](docs/ygo/recomp.md).
-- `gs/` -- a portable C99 model of the PS2 Graphics Synthesizer: the
-  swizzled 4 MB local memory, GIF PACKED/REGLIST/IMAGE, the rasterizer
-  (textures with CLUT, blending, alpha/depth/destination-alpha tests) and
-  the display read-out. It is the PC reference renderer and the reference
-  for the 3DS back end; `make -C gs test` runs its tests,
-  `gs/tools/gsdump_render` replays a GS stream dump to PNGs. Design, the
-  dump format and the PICA200 mapping: [docs/ygo/gs.md](docs/ygo/gs.md).
-- `tools/ygo_make_card.py` -- copies the disc's files to `<card>/YGOCMC/`.
-- `tools/build_ygo_cia.sh` -- builds the .3dsx and the CIA.
-- `tools/ygo_elf_scan.py` -- surveys the ELF for the HLE runtime a static
-  recompilation needs (syscalls, SIF RPC servers, DMA/GS registers, the VU
-  microcode library, threads); the findings are in `docs/ygo/ee-runtime.md`.
-
-To build (WSL or Linux with devkitPro; `makerom` and `bannertool` are the
-Windows binaries in `tools/3ds-bin`, run through WSL interop):
-
-```
-tools/build_ygo_cia.sh
-```
-
-The output is `ygo3ds/YGO-CMC-3DS.3dsx` and `ygo3ds/YGO-CMC-3DS.cia`.
-`make -C ygo3ds` alone builds the .3dsx.
-
-To make the card, copy the whole disc's root (its files plus `MOVIE/` and
-`IRX/`) into `PS2 Files/YGO-CMC`, or give the .iso (needs `bsdtar`):
-
-```
-python3 tools/ygo_make_card.py --card <SD card root>
-python3 tools/ygo_make_card.py --disc <disc>.iso --card <SD card root>
-```
-
-Files already on the card with the same size and time are skipped;
-`--dry-run` lists what would be copied. The disc's files take about
-2.1 GB.
+Claude Opus 5.5 was used to help make this project possible. Specifically,
+it wrote the recompiler and the runtime and ported the game to the 3DS, and
+helped me debug in Azahar; then I tested it myself on real hardware (a New
+Nintendo 3DS XL).

@@ -13,9 +13,9 @@ serial mode. Code: `ps2rt/gsvu.c` (the queues and the waits),
 
 ## Switching it on
 
-| host | serial (default) | threaded |
+| host | serial | threaded |
 |---|---|---|
-| 3DS | `threads=1` or nothing in `sdmc:/ygocmc_config.txt` | `threads=2` (GPU GS only; `gs=sw` stays serial); with it `gsthread=0` (GS stage on the main thread) or `gsthread=1` (default, its own thread), `gscore=1` (default) or `gscore=2` |
+| 3DS | `threads=1` in `sdmc:/ygocmc_config.txt` | `threads=2` or nothing (the default since run 37 played smoothly with it; GPU GS only; `gs=sw` stays serial); with it `gsthread=0` (GS stage on the main thread) or `gsthread=1` (default, its own thread), `gscore=1` (default) or `gscore=2` |
 | PC runner | `--threads 1` or nothing | `--threads 2`, with `--gs-thread 0` or `1` (default) |
 
 `Ps2rtConfig.gs_thread` carries the platform's thread start/join and

@@ -221,8 +221,8 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   thread the speed line reads "main thread: EE+runtime, sound, wait
   (asleep); VU thread (core N): VU, VIF+other, idle; GS thread (core N):
   GS, present, other, idle". The game sees exactly the serial results (the
-  screenshots are byte-identical). GPU GS only. Default: `threads=1`,
-  serial, until it has been tried on hardware. The speed line then shows
+  screenshots are byte-identical). GPU GS only. Default: `threads=2`
+  (run 37 on the console: smooth); `threads=1` is serial, and the speed line then shows
   both: main thread (EE+runtime, sound, GS, present, other wait, idle) and
   VU thread (VU, VIF+other, idle). The serial line's VU and GS columns
   and the VU thread's VU column need `prof=1` in the config file (two

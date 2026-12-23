@@ -29,7 +29,7 @@
  * raster / display readback / scale+present) go to the bottom screen and
  * to the log (stdout, sdmc:/ygocmc_log.txt).
  *
- * Threads: with "threads=2" in sdmc:/ygocmc_config.txt (and the GS on the
+ * Threads: by default, or with "threads=2" in sdmc:/ygocmc_config.txt (and the GS on the
  * GPU), VIF1 and VU1 run on a second thread on core 2 (core 1 if core 2 is
  * not available), fed by ps2rt's queue (ps2rt/gsvu.c, docs/ygo/threads.md);
  * what they send the GS -- the GIF, the GS front end, every citro3d call
@@ -1902,7 +1902,7 @@ int ygo_game_run(const char *disc_dir, PrintConsole *bottom)
      * vsyncs ahead of the GS stage (default 4, 0 no limit);
      * "texlazy=0": prepared transfers are copied into VRAM at once; */
     int want_bottom = 1;
-    int want_hw = 1, want_threads = 1, want_pica_prof = 0, want_gss = 1;
+    int want_hw = 1, want_threads = 2, want_pica_prof = 0, want_gss = 1;
     int want_texpack = 1, texlearn_kb = 6144, want_texlazy = 1;
     int res_full = 0, texmax = -1, want_mip = 1, want_hle = 1, hle_test = 0, hle_band = 1, want_coretest = 0;
     FILE *cf = fopen(CONFIG_FILE, "r");
