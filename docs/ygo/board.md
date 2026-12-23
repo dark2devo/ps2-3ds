@@ -38,7 +38,9 @@ squares, 16 bytes each, row by row:
   what they mean elsewhere is not checked), `+2` u8 bits: 0x01 a piece may
   go (or be placed) there, 0x10 attack there, 0x20 blocked, 0x40 an SPA's
   range; 0x01 and 0x10 count only while the board's +0 has 0x04 (a move) or
-  0x40 (placing), 0x40 while it has 0x80 (an SPA's target). `+3` u8 0x02:
+  0x40 (placing), 0x40 while it has 0x80 (an SPA's target); while it has
+  0x08 (an attack's target) 0x10 alone counts (the bottom screen's map
+  shows only those, the move's 0x01 left from before). `+3` u8 0x02:
   the player's start area, lit blue while placing (it stays after).
   `+14` u8: whose start area, 0x10 the player's, 0x20 the opponent's
 * `+12` s8 height, 1.25 units each

@@ -27,6 +27,7 @@
 #define BF_MOVE   0x04u                 /* the board's +0: a move is chosen */
 #define BF_PLACE  0x40u                 /* pieces are placed */
 #define BF_SPA    0x80u                 /* an SPA's target is chosen */
+#define BF_ATTACK 0x08u                 /* an attack's target is chosen */
 #define PIECES    0x004fea10u
 #define PIECE_SZ  0x240u
 #define NPIECES   32
@@ -1124,6 +1125,9 @@ static void paint(const Board *b)
      * chosen, bit 0x40: its range */
     const int moving = (b->flags & (BF_MOVE | BF_PLACE)) != 0;
     const int spa = (b->flags & BF_SPA) != 0;
+    /* an attack's target chosen: its squares only (bit 0x10; the move's
+     * bits are left from before) */
+    const int attack = !spa && (b->flags & BF_ATTACK) != 0;
     /* layered as the 3D board shows them: the square (its terrain, or the
      * start area's blue while pieces are placed: +3 bit 0x02), a move's
      * square a little smaller on it, an attack's smaller still, so the
@@ -1158,9 +1162,13 @@ static void paint(const Board *b)
         const int k1 = s_cell >= 10 ? 2 : 1, k2 = s_cell >= 10 ? s_cell / 4 + 1 : 2;
         static const int mv[3] = { 70, 170, 236 }, ak[3] = { 236, 150, 56 }, sp[3] = { 196, 96, 236 };
         const int *mark[2] = { NULL, NULL };
+        int k_at = k2;
         if (spa && (q[2] & 0x40))
             mark[1] = sp;                           /* SPA: violet */
-        else {
+        else if (attack) {
+            if (q[2] & 0x10)
+                mark[1] = ak, k_at = k1;            /* attack: orange, alone */
+        } else {
             if (moving && (q[2] & 1))
                 mark[0] = mv;                       /* move: blue */
             if (moving && (q[2] & 0x10))
@@ -1168,7 +1176,7 @@ static void paint(const Board *b)
         }
         for (int m = 0; m < 2; m++) {
             const int *mc = mark[m];
-            const int k = m ? k2 : k1;
+            const int k = m ? k_at : k1;
             if (!mc)
                 continue;
             const u16 mi = rgb(mc[0] * f / 256, mc[1] * f / 256, mc[2] * f / 256);
@@ -1193,7 +1201,7 @@ static uint32_t board_hash(const Board *b)
         const uint8_t *q = rt.ram + b->sq + 16 * i;
         h = (h ^ (uint32_t)(q[1] | q[2] << 8 | q[12] << 16 | (q[3] & 2u) << 24)) * 16777619u;
     }
-    h = (h ^ (b->flags & (BF_MOVE | BF_PLACE | BF_SPA))) * 16777619u;
+    h = (h ^ (b->flags & (BF_MOVE | BF_PLACE | BF_SPA | BF_ATTACK))) * 16777619u;
     return h;
 }
 
