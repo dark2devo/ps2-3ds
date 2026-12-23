@@ -73,16 +73,19 @@ static void logPrintf(const char* fmt, ...)
     fflush(s_log);
 }
 
-// "log=0" in the config file: no log file at all.
+// The log file only with "log=1" in the config file: making it 4 MB long
+// at boot (log3ds.c) took 12-18 s on the user's console, every boot.
 static bool logWanted(void)
 {
     char  line[128];
-    bool  yes = true;
+    bool  yes = false;
     FILE* f = fopen("sdmc:/ygocmc_config.txt", "r");
 
-    if (!f) return true;
-    while (fgets(line, sizeof line, f))
+    if (!f) return false;
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "log=1", 5)) yes = true;
         if (!strncmp(line, "log=0", 5)) yes = false;
+    }
     fclose(f);
     return yes;
 }

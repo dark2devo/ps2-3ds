@@ -63,8 +63,10 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   memory report, a speed line per second) through a 256 KB ring in memory
   that a thread of its own writes to the SD card every 100 ms
   (`log3ds.c`): printf never waits for the card. stderr stays the
-  bottom-screen console. `log=0` in the config file: no log at all (the
-  text is dropped, the SD card is not written).
+  bottom-screen console. Only with `log=1` in the config file; without
+  it there is no log at all (the text is dropped, the SD card is not
+  written), because making the file 4 MB long at boot took 12-18 s on the
+  console every time (runs 35-37).
 * **Clock**: `svcGetSystemTick` (268 111 856 Hz), handed to ps2rt as
   `Ps2rtConfig.clock` for the time split.
 * **GS on the GPU** (default; `gs.md`, "The PICA200 back end"): the

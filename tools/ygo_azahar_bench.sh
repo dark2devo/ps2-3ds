@@ -7,7 +7,7 @@
 #              the duel arena, the dialogue and the battle)
 #     extra    e.g. vunative=0 or frameskip=1, added to the bench config
 # - installs ygo3ds/YGO-CMC-3DS.cia (INSTALL=0 skips)
-# - for the run, writes sdmc:/ygocmc_config.txt (threads=2, prof=1,
+# - for the run, writes sdmc:/ygocmc_config.txt (threads=2, log=1, prof=1,
 #   vsyncs) and sdmc:/ygocmc_input.txt; the card's own config, input
 #   script, log and save (ygocmc_save) are moved aside and put back
 #   afterwards, also when the run fails or is interrupted
@@ -80,7 +80,7 @@ done
 mv "$SD/ygocmc_save" "$ASIDE/ygocmc_save"
 cp -r "${SAVE:-$ASIDE/ygocmc_save}" "$SD/ygocmc_save"
 
-{ echo threads=2; echo "prof=${PROF:-1}"; echo "vsyncs=$vsyncs"; echo pace=0; for l in "$@"; do echo "$l"; done; } \
+{ echo threads=2; echo log=1; echo "prof=${PROF:-1}"; echo "vsyncs=$vsyncs"; echo pace=0; for l in "$@"; do echo "$l"; done; } \
     > "$SD/ygocmc_config.txt"
 if [ -n "${INPUT:-}" ]; then
     cp "$INPUT" "$SD/ygocmc_input.txt"

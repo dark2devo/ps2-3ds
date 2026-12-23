@@ -110,7 +110,7 @@ doesn't know does nothing. The ones a player might want:
 
 | Line | What it does |
 | --- | --- |
-| `log=0` | no `sdmc:/ygocmc_log.txt` (by default it is written each time, for a bug report) |
+| `log=1` | writes `sdmc:/ygocmc_log.txt`, for a bug report (it adds about 15 s to the start) |
 | `wide=0` | the 4:3 picture in the middle of the top screen, not widescreen |
 | `bottom=0` | a text console on the bottom screen instead of the map |
 | `buttons=0` | the PS2's button symbols in the game's pictures, not the 3DS's letters |
