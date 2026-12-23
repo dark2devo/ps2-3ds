@@ -172,6 +172,7 @@ typedef struct Rt {
     int      buttons3ds;            /* Ps2rtConfig.buttons3ds */
     uint32_t jump, jump_vsync;      /* ps2rt_cursor_jump: 0 none */
     uint32_t cursor_vsync;          /* the game last read the cursor's stick, | 1 */
+    uint32_t battle_vsync;          /* the battle's loop last ran (002c81e0 called), | 1 */
     uint32_t scene_dlg_node;        /* a scene's dialog window (ps2rt_dialog_up) */
     uint32_t dialog_node[4];        /* message boxes' window nodes seen */
     uint32_t msg_node;              /* a battle's blue message's window */

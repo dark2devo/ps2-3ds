@@ -273,9 +273,17 @@ void hle_002b3060(EECtx *ctx)
 #define S_WINDOW  52u
 #define S_CORNERS 76u
 
-/* a battle is on: the board is one, and a piece is on it */
+/* a battle is on: the board is one, a piece is on it, and the battle's
+ * loop has run since the front end last saw the game leave battles
+ * (rt.battle_vsync: 002c81e0 called, the cursor's; the 3DS clears it at
+ * Select Area's sky). The board and the pieces stay in memory after the
+ * battle, through Select Area, the Entrance Hall and the next battle's
+ * loading and talk; 002c81e0 is not called for up to half a minute in a
+ * battle (the opponent's turns, a turn's banner) */
 static int in_battle(void)
 {
+    if (!rt.battle_vsync)
+        return 0;
     const uint32_t b = rd(0x005033a0u);
     if (!ram_ok(b, 64u) || rd(b + 36u) > 7u)
         return 0;
@@ -406,7 +414,7 @@ int ps2rt_dialog_up(void)
  * (0x47a8c8) is 5 while it is up (2 when the player moves) */
 int ps2rt_banner_up(void)
 {
-    return rd(0x005033a0u) && rd(0x0047a8c8u) == 5u;
+    return rd(0x005033a0u) && rd(0x0047a8c8u) == 5u && rt.battle_vsync;  /* (in_battle) */
 }
 
 /* ---- A battle's choice ----
@@ -695,6 +703,11 @@ int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, ui
 #define DIR_X     0x00493638u
 #define MARK_BITS 0x7fc0d1e5u           /* no direction the game makes */
 
+int ps2rt_in_battle(void)
+{
+    return in_battle();
+}
+
 int ps2rt_cursor_live(void)
 {
     return rt.cursor_vsync && rt.vsync_count - rt.cursor_vsync < 8u;
@@ -727,6 +740,7 @@ void hle_002c81e0(EECtx *ctx)
 {
     uint32_t j = rt.jump, was = rd(DIR_X), b;
     const uint32_t mark = MARK_BITS;
+    rt.battle_vsync = rt.vsync_count | 1u;
     memcpy(rt.ram + DIR_X, &mark, 4);
     orig_002c81e0(ctx);
     if (rd(DIR_X) != mark)

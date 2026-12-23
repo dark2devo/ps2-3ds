@@ -871,6 +871,12 @@ static int is_copy(const void *tex);
  * to the whole width, and there are no bars. */
 #define BACKDROP_3D 200
 static int s_sky;
+static volatile unsigned s_skies;       /* skies come up (gs_pica_skies) */
+
+unsigned gs_pica_skies(void)
+{
+    return s_skies;
+}
 
 static void backdrop(PTarget *t, int n, float lo, float hi, float ylo, float yhi)
 {
@@ -885,6 +891,15 @@ static void backdrop(PTarget *t, int n, float lo, float hi, float ylo, float yhi
             return;
     }
     const float full = 640.0f * 448.0f * s_kx * s_ky;
+    /* (the part on the screen: a scrolling backdrop's tiles go past its
+     * edges, the Entrance Hall's) */
+    const float L = s_bx, R = s_bx + 640.0f * s_kx, T = s_by, B = s_by + 448.0f * s_ky;
+    lo = lo < L ? L : lo;
+    hi = hi > R ? R : hi;
+    ylo = ylo < T ? T : ylo;
+    yhi = yhi > B ? B : yhi;
+    if (hi <= lo || yhi <= ylo)
+        return;
     area += (hi - lo) * (yhi - ylo);
     x0 = lo < x0 ? lo : x0;
     x1 = hi > x1 ? hi : x1;
@@ -2154,6 +2169,7 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
             printf("gspica: picture %llu: %s (%d batches over it)\n", (unsigned long long)s_frames,
                    sky ? "a sky, widened" : t->bars ? "a 4:3 backdrop" : "no backdrop", t->over);
         }
+        s_skies += sky && !s_sky;
         s_sky = sky;
     }
     for (int i = 0; i < n; i++) {

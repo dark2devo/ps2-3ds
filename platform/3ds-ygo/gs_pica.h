@@ -60,6 +60,9 @@ void gs_pica_set_wide(int on);      /* the whole top screen, before any target *
 enum { GSPICA_DISC, GSPICA_DIAMOND, GSPICA_FRAME, GSPICA_RECT };
 typedef struct GSPicaShape { int kind; float x, y, rx, ry; uint32_t rgba; } GSPicaShape;
 typedef struct GSPicaBottom { int image, n; GSPicaShape s[GSPICA_SHAPES]; } GSPicaBottom;
+
+/* how many times a sky (Select Area's) has come up: no battle is on then */
+unsigned gs_pica_skies(void);
 void gs_pica_set_bottom(int on);
 int  gs_pica_has_bottom(void);      /* after gs_pica_init: there was room */
 void gs_pica_bottom_image(int k, const uint16_t *px);

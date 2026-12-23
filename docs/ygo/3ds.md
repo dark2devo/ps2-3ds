@@ -291,7 +291,17 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   80 to the left and to the right, as the panels. **Select Area into Select Stage:** the new
   backdrop fades in over the island's scene, its tiles at the 4:3 edges
   with black beside them as transparent as they (gs_pica.c side_black), so
-  the scene fades out at the sides too.
+  the scene fades out at the sides too. **The Entrance Hall and its pages**
+  (Manage Monsters, Build Unit, Monster Collection) have a scrolling
+  backdrop whose tiles go past the screen's edges: the backdrop check
+  counts the part of each tile on the screen, so these are 4:3 backdrops
+  too, black beside them, and the menus' lines and cards sliding in or
+  out stop at the 4:3 edge. **A battle is on** (ps2rt_in_battle: the
+  map, the battle's choices, the turn's banner; not the "Next" of a
+  scene's talk) only once 002c81e0, the cursor's, has run since Select
+  Area's sky last came up (gs_pica_skies): the board and the pieces stay
+  in memory after a battle, and 002c81e0 is not called for up to half a
+  minute within one (the opponent's turns, a turn's banner).
 
 ## Importing a PS2 save (.PSV)
 

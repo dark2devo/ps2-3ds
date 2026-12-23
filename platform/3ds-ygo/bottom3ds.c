@@ -1237,6 +1237,13 @@ void bottom_frame(void)
         send_image(0);
         was.n = -1;
     }
+    /* Select Area's sky: the game is out of battles, whatever the board
+     * and the pieces in memory say (ps2rt_in_battle) */
+    static unsigned skies;
+    if (gs_pica_skies() != skies) {
+        skies = gs_pica_skies();
+        rt.battle_vsync = 0;
+    }
     /* Select Monster: the highlighted monster's card, drawn again when it
      * changes */
     static uint32_t card_w;
@@ -1350,12 +1357,8 @@ void bottom_frame(void)
     memset(&now, 0, sizeof now);
     Board b;
     if (!s_next && !s_chart && !s_card && board_get(&b)) {
-        int any = 0;
-        for (int i = 0; i < NPIECES; i++) {
-            uint32_t p = PIECES + PIECE_SZ * (uint32_t)i;
-            any |= rt.ram[p + 0x157u] && (int8_t)rt.ram[p + 0x95u] >= 0;
-        }
-        if (any) {
+        /* (a battle on: the board and pieces stay after one) */
+        if (ps2rt_in_battle()) {
             uint32_t h = board_hash(&b) ^ mk;
             if (h != hash || was.image != 1) {
                 paint(&b);
