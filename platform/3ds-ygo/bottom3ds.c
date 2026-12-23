@@ -344,6 +344,7 @@ void bottom_console(void)
 #define R_MOVE   0x004215d0u            /* s8: the number shown, Move's */
 #define R_ATK    0x004215f0u            /* Attack's */
 #define FLAGS    0x0048fde4u            /* the game's flags, a bit each */
+#define SORTIE   0x0048ff7eu            /* the battle's monsters, 10 bytes each: bits 6-14 of +0 the monster */
 #define POOL     0x00511c28u            /* the choices' controllers */
 #define POOL_END 0x00511fa8u
 
@@ -1301,18 +1302,18 @@ void bottom_frame(void)
     }
     /* the battle's Select Monster (Manual place: which monster goes
      * first): its lines here, the monsters' names (a line's slot,
-     * ORDER, of the battle's own, SLOTS; slot 0 the Symbol), dim once on
-     * the board (the slot's piece, the same number) */
+     * ORDER, of the battle's monsters, SORTIE, as 002bd450 reads it;
+     * slot 0 the Symbol), dim once on the board (the slot's piece, the
+     * same number) */
     const uint32_t pl = s_nlab || s_card ? 0 : ps2rt_place_list();
     if (pl) {
         const int n = u16at(pl + 0xau), rows = rt.ram[pl + 0xcu], top = u16at(pl + 0x16u);
         for (int i = 0; i < rows && top + i < n && s_nlab < 12; i++) {
             const int slot = rt.ram[ORDER + (uint32_t)(top + i)];
-            const uint32_t w = slot < 64 ? rd(SLOTS + 4u * (uint32_t)slot) : 0;
             if (slot == 0)
                 snprintf(s_lab[s_nlab], PS2RT_LABEL, "Symbol");
             else
-                mon_name((int)(w >> 5 & 0x1ffu), s_lab[s_nlab], PS2RT_LABEL);
+                mon_name(u16at(SORTIE + 10u * (uint32_t)(slot & 31)) >> 6 & 0x1ff, s_lab[s_nlab], PS2RT_LABEL);
             const uint32_t pc = PIECES + PIECE_SZ * (uint32_t)(slot & 15);
             s_dim[s_nlab] = slot < 16 && rt.ram[pc + 0x157u] && (int8_t)rt.ram[pc + 0x95u] >= 0;
             s_pic[s_nlab] = 0;

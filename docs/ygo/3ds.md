@@ -273,9 +273,11 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   (other choices only when opened by a tap there). After Manual place the
   battle's Select Monster list (a choice's controller with lines 56 high,
   ps2rt_place_list) is drawn there too, a line a monster: the line's slot
-  (0x4933b0) of the battle's own (0x492790; slot 0 the Symbol, the name
-  from the monster in bits 5-13), dim once the slot's piece (the same
-  number) is on the board. A tap on a line puts the cursor there and is A. The question of a Yes/No ("OK?", "Do you want
+  (0x4933b0) of the battle's monsters (0x48ff7e, 10 bytes each, the
+  monster in bits 6-14 of +0, as 002bd450 reads them; slot 0 the Symbol),
+  dim once the slot's piece (the same number) is on the board. (Not the
+  collection at 0x492790 / 0x4900b8: that one only matched while the
+  sortie was the first monsters owned.) A tap on a line puts the cursor there and is A. The question of a Yes/No ("OK?", "Do you want
   to end your turn?") is shown above its lines; a word sprite left in a
   reused window from the last menu gives way to the newer one. **The
   chart's button** is art/chart_button.jpg (tools/ygo_button_art.py ->
