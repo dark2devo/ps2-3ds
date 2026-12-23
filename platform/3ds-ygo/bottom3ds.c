@@ -938,8 +938,9 @@ static void menu_layout(void)
     bw = bw < 120 ? 120 : bw > W - 16 ? W - 16 : bw;
     s_mx0 = (W - bw) / 2;
     s_mx1 = s_mx0 + bw;
-    const int bottom = H - 6;
-    s_my0 = bottom - s_nlab * (MB_H + MB_GAP) - (nq ? nq * 12 + 8 : 0) - 14;
+    /* in the middle of the screen, as the game's on the top one */
+    const int h = 8 + (nq ? nq * 12 + 8 : 0) + s_nlab * (MB_H + MB_GAP) + 6;
+    s_my0 = (H - h) / 2;
     if (s_my0 < 4)
         s_my0 = 4;
 }

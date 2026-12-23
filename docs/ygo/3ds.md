@@ -160,9 +160,10 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   SPA's range violet while its target is chosen; the player's start area
   tinted blue-violet while the pieces are placed (`board.md`). The wall is
   at half brightness. **Menus opened by touch:** when a battle's choice
-  (a piece's commands, the turn's, a Yes/No) opens within 240 vsyncs of a
+  (a piece's commands, the turn's menu with End Turn: an empty square
+  tapped twice; a Yes/No) opens within 240 vsyncs of a
   tap's A (the cursor's square, or a line of such a menu) or B, it is drawn
-  on the bottom screen too, over the darkened map, as the game draws it
+  on the bottom screen too, in its middle over the darkened map, as the game draws it
   (`ps2rt_menu_labels`: the lines named from the word sprites of the
   windows made since it opened; text from the messages' buffer). A tap on
   a line writes the game's cursor there (`ps2rt_choice_goto`) and presses

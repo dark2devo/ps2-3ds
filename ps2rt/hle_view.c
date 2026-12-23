@@ -323,7 +323,8 @@ void hle_0031c6e0(EECtx *ctx)
     float w[2];
     memcpy(w, rt.ram + n - 64u, sizeof w);
     if (!adv && id != 3u && id != 4u) {
-        if (id > 4u && w[0] >= 120.0f && in_battle())
+        /* (2: the turn's menu, End Turn ...; the panels are 1, 3, 4) */
+        if ((id == 2u || (id > 4u && w[0] >= 120.0f)) && in_battle())
             seen(o, n);
         return;
     }
