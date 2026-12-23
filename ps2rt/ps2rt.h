@@ -135,6 +135,7 @@ void ps2rt_cursor_jump(int col, int row);
 #define PS2RT_LABEL 40
 uint32_t ps2rt_choice(void);
 void ps2rt_choice_goto(uint32_t c, int line);
+uint32_t ps2rt_place_list(void);
 int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, uint16_t *pic, int max,
                       char *q, int qcap);
 /* a message box (a battle's talk, a turn's) or a scene's dialog is up */

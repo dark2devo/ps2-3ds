@@ -435,6 +435,21 @@ uint32_t ps2rt_choice(void)
     return 0;
 }
 
+/* the battle's Select Monster list (Manual place: which monster goes
+ * first): a controller open with lines 56 high, as the Select Monster
+ * before the battle has them (that one is not in the battle) */
+uint32_t ps2rt_place_list(void)
+{
+    if (!in_battle())
+        return 0;
+    for (uint32_t a = POOL_END; a >= POOL; a -= 0x80u) {
+        const int n = rt.ram[a + 0xau] | rt.ram[a + 0xbu] << 8;
+        if (open8(a) && line_h(a) == 56u && n >= 1 && n <= 12 && rt.ram[a + 0xcu] >= 1u)
+            return a;
+    }
+    return 0;
+}
+
 /* the cursor put on a line by hand (a tap): the line, its row and the top
  * line, the top moved only as far as the line needs */
 void ps2rt_choice_goto(uint32_t c, int line)

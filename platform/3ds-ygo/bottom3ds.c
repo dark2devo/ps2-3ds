@@ -720,6 +720,7 @@ static int s_ok;                        /* the lines are the OK? box's (no contr
 static uint8_t s_dim[12];
 static uint16_t s_pic[12];             /* a line's word picture (D_SYS.BIN 12), 0 text */
 static int s_nlab, s_mcur, s_my0, s_mx0, s_mx1;
+static uint32_t s_mctl;                 /* the lines' controller (0 the OK? box) */
 static int s_mb_h = 17;                 /* a line: the game's, at the top screen's size */
 #define MB_H s_mb_h
 #define MB_GAP 0
@@ -934,7 +935,7 @@ static void menu_layout(void)
         wmax = mtext_w(ql[i]) > wmax ? mtext_w(ql[i]) : wmax;
     /* the line as high as on the top screen: the choice's (+0x22, of the
      * game's 448 lines) at 240 / 448 */
-    const uint32_t c = ps2rt_choice();
+    const uint32_t c = s_mctl;
     const int gh = c ? u16at(c + 0x22u) : 0;
     s_mb_h = gh ? gh * 240 / 448 : 17;
     s_mb_h = s_mb_h < 15 ? 15 : s_mb_h > 22 ? 22 : s_mb_h;
@@ -1071,7 +1072,7 @@ int bottom_touch(int x, int y)
     if (s_nlab) {
         /* the choice drawn here: a line, the cursor there and A; beside
          * it, B */
-        const uint32_t c = ps2rt_choice();
+        const uint32_t c = s_mctl;
         for (int i = 0; c && i < s_nlab; i++) {
             const int y0 = menu_button_y(i);
             if (x >= s_mx0 && x < s_mx1 && y >= y0 && y < y0 + MB_H) {
@@ -1278,7 +1279,8 @@ void bottom_frame(void)
         was.n = -1;
     }
     /* a battle's choice: drawn here when it opened just after a tap here
-     * (its A, or B), until it closes */
+     * (its A, or B), until it closes; Manual / Random place whenever it
+     * is open */
     static uint32_t ch_c, ch_v;
     static int mirror;
     const uint32_t ch = s_card ? 0 : ps2rt_choice();
@@ -1288,9 +1290,37 @@ void bottom_frame(void)
         mirror = ch && s_tap_v && rt.vsync_count - s_tap_v < 240u;
     }
     s_nlab = 0;
+    s_mctl = 0;
+    if (ch && !mirror && ps2rt_menu_labels(ch_v, s_lab, s_dim, s_pic, 12, s_q, sizeof s_q) == 2 &&
+        !strcmp(s_lab[0], "Manual place"))
+        mirror = 1;
     if (mirror) {
         s_nlab = ps2rt_menu_labels(ch_v, s_lab, s_dim, s_pic, 12, s_q, sizeof s_q);
         s_mcur = s_nlab ? (rt.ram[ch + 0x14u]) : 0;
+        s_mctl = s_nlab ? ch : 0;
+    }
+    /* the battle's Select Monster (Manual place: which monster goes
+     * first): its lines here, the monsters' names (a line's slot,
+     * ORDER, of the battle's own, SLOTS; slot 0 the Symbol), dim once on
+     * the board (the slot's piece, the same number) */
+    const uint32_t pl = s_nlab || s_card ? 0 : ps2rt_place_list();
+    if (pl) {
+        const int n = u16at(pl + 0xau), rows = rt.ram[pl + 0xcu], top = u16at(pl + 0x16u);
+        for (int i = 0; i < rows && top + i < n && s_nlab < 12; i++) {
+            const int slot = rt.ram[ORDER + (uint32_t)(top + i)];
+            const uint32_t w = slot < 64 ? rd(SLOTS + 4u * (uint32_t)slot) : 0;
+            if (slot == 0)
+                snprintf(s_lab[s_nlab], PS2RT_LABEL, "Symbol");
+            else
+                mon_name((int)(w >> 5 & 0x1ffu), s_lab[s_nlab], PS2RT_LABEL);
+            const uint32_t pc = PIECES + PIECE_SZ * (uint32_t)(slot & 15);
+            s_dim[s_nlab] = slot < 16 && rt.ram[pc + 0x157u] && (int8_t)rt.ram[pc + 0x95u] >= 0;
+            s_pic[s_nlab] = 0;
+            s_nlab++;
+        }
+        snprintf(s_q, sizeof s_q, "Select Monster");
+        s_mcur = rt.ram[pl + 0x14u];
+        s_mctl = s_nlab ? pl : 0;
     }
     /* the OK? box (an attack's, with no choice's controller: its cursor
      * the ▼ sprite's row, ps2rt_okbox): drawn here as a choice too when it
