@@ -326,8 +326,6 @@ void hle_0031c6e0(EECtx *ctx)
         rt.msg_node = n;                /* a battle's blue message (ps2rt_dialog_up) */
     else if (w[0] == 96.0f && w[1] == 168.0f && id > 4u)
         rt.sortie_node = n;             /* Select Monster's ("Select monsters for the sortie.") */
-    else if (id == 0xb6u)
-        rt.b6_node = n;                 /* Manual / Random place: a choice */
     if (id >= 0x100u && id < 0x200u) {
         /* a message box (kinds 0x100 on): up while its window is on the
          * screen, slid below it (y 448) when closed (ps2rt_dialog_up) */
@@ -390,16 +388,16 @@ int ps2rt_dialog_up(void)
             return 1;                   /* reused by others, at the top) */
     }
     /* a battle's blue message ("Select monsters for the sortie." 0x142,
-     * "Select a spot to place your Symbol." 0x143, ...): its window at 80,
-     * 100 and shown; waiting for A: the cursor not read, no choice open
-     * (nor Manual / Random place, its own window 0xb6) */
-    const uint32_t m = rt.msg_node, b6 = rt.b6_node, so = rt.sortie_node;
+     * "Select a spot to place your Symbol." 0x143, "Select a method of
+     * monster placement." 0x5c with Manual / Random place, its A the line
+     * the cursor is on ...): its window at 80, 100 and shown; waiting for
+     * A: the cursor not read, no choice open */
+    const uint32_t m = rt.msg_node, so = rt.sortie_node;
     if (so && ram_ok(so - 64u, 64u) && (rd(so - 4u) & 0xffffffu) > 4u && (rd(so - 8u) & 0xffu) == 1u &&
         rd(so - 64u) == 0x42c00000u && rd(so - 60u) == 0x43280000u)
         return 1;                       /* (Select Monster's, at 96, 168: 0x19 the sortie's, ...) */
     if (m && ram_ok(m - 64u, 64u) && (rd(m - 4u) & 0xffffffu) > 4u && (rd(m - 8u) & 0xffu) == 1u &&
-        rd(m - 64u) == 0x42a00000u && rd(m - 60u) == 0x42c80000u && !ps2rt_cursor_live() && !ps2rt_choice() &&
-        !(b6 && ram_ok(b6 - 64u, 64u) && (rd(b6 - 4u) & 0xffffffu) == 0xb6u && (rd(b6 - 8u) & 0xffu) == 1u))
+        rd(m - 64u) == 0x42a00000u && rd(m - 60u) == 0x42c80000u && !ps2rt_cursor_live() && !ps2rt_choice())
         return 1;
     return 0;
 }
