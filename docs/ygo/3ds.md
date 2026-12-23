@@ -263,7 +263,11 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   a scene's dialog or the turn's banner ("Player Turn", "Enemy Turn": the
   battle's phase, 0x47a8c8, is 5) is up, the bottom screen is shown half
   dark with "Next" in its middle, and a tap anywhere is A (on with the
-  talk; the banner skipped). The question of a Yes/No ("OK?", "Do you want
+  talk; the banner skipped). So are a battle's blue messages that wait
+  for A: Select Monster's (window at 96, 168: "Select monsters for the
+  sortie.", "Select more than 1 monster.") and the battle's (at 80, 100:
+  "Select a spot to place your Symbol."), while the cursor is not read and
+  no choice is open (nor Manual / Random place, its window 0xb6). The question of a Yes/No ("OK?", "Do you want
   to end your turn?") is shown above its lines; a word sprite left in a
   reused window from the last menu gives way to the newer one. **The
   chart's button** is art/chart_button.jpg (tools/ygo_button_art.py ->

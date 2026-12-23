@@ -174,6 +174,8 @@ typedef struct Rt {
     uint32_t cursor_vsync;          /* the game last read the cursor's stick, | 1 */
     uint32_t scene_dlg_node;        /* a scene's dialog window (ps2rt_dialog_up) */
     uint32_t dialog_node[4];        /* message boxes' window nodes seen */
+    uint32_t msg_node, b6_node;     /* a battle's blue message's window; Manual / Random's */
+    uint32_t sortie_node;           /* Select Monster's blue message's window */
     uint32_t scene_vsync;           /* pad.c: "attack" reached the scene */
     uint32_t step_vsync;            /* the vsync of the last frame step */
     uint32_t steps_held;            /* frame steps that waited for it */
