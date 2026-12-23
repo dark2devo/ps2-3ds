@@ -843,11 +843,18 @@ static void read_input(void)
         if (tap == 0)
             tap = -1;                   /* (no marker for these) */
     }
-    /* the tap's press: 2 CROSS (A), 6 CIRCLE (B) */
-    static uint16_t press_b;
-    if ((tap == 2 || tap == 6) && press_t >= 8) {
+    /* the tap's press: 2 CROSS (A), 6 CIRCLE (B); BOTTOM_UP_A and
+     * BOTTOM_DOWN_A UP or DOWN, then CROSS (each 4 reads held, 4 not) */
+    static uint16_t press_b, press_then;
+    if ((tap == 2 || tap == 6 || tap == BOTTOM_UP_A || tap == BOTTOM_DOWN_A) && press_t >= 8) {
         press_t = 0;
-        press_b = tap == 6 ? 0x2000 : 0x4000;
+        press_b = tap == 6 ? 0x2000 : tap == BOTTOM_UP_A ? 0x0010 : tap == BOTTOM_DOWN_A ? 0x0040 : 0x4000;
+        press_then = tap == BOTTOM_UP_A || tap == BOTTOM_DOWN_A ? 0x4000 : 0;
+    }
+    if (press_t >= 8 && press_then) {
+        press_t = 0;
+        press_b = press_then;
+        press_then = 0;
     }
     if (press_t < 8 && press_t++ < 4)
         s_buttons |= press_b;

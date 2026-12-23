@@ -14,7 +14,10 @@ void bottom_frame(void);
 /* a tap there: the chart's button shows it (any tap puts it away); on a
  * square of the map the cursor jumps to it; 1 done, 2 the cursor's own
  * square or a line of a choice drawn here (press CROSS), 6 beside that
- * choice (press CIRCLE), 0 none of them */
+ * choice (press CIRCLE), BOTTOM_UP_A / BOTTOM_DOWN_A the other line of
+ * the OK? box (press UP or DOWN, then CROSS), 0 none of them */
+#define BOTTOM_UP_A   8
+#define BOTTOM_DOWN_A 9
 int  bottom_touch(int x, int y);
 
 #endif

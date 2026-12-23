@@ -134,7 +134,7 @@ static void pal_rgb(const uint8_t *pal, int i, int c[3])
  * Attribute is strong against which, as Grandpa tells it in the game
  * (D_MESS): Light > Dark > Earth > Thunder > Light and Water > Fire >
  * Wood > Wind > Water. The icons are D_SYS's, the letters this file's. */
-#define BTN 28                          /* the button's side, at 3, 3 */
+#define BTN 18                          /* the button's side, at 3, 3 (as on the card) */
 static int s_chart;                     /* the chart is up */
 
 /* 5 x 7 capitals, a row a byte (bit 4 the left) */
@@ -235,7 +235,7 @@ static void chart(u16 *wall)
 {
     size_t len = 0;
     uint8_t *e = entry(E_ICONS, &len);
-    btn_pic(wall, 3, 3, BTN, chart_btn28_rgb, chart_btn28_a);
+    btn_pic(wall, 3, 3, BTN, chart_btn18_rgb, chart_btn18_a);
     u16 *d = s_img + 3 * W * H;
     for (int i = 0; i < W * H; i++)
         d[i] = (u16)((wall[i] >> 1) & 0x7bef);          /* the wall, darker */
@@ -715,6 +715,7 @@ static void card(uint32_t w)
  * text in the game's letters. A tap on a line puts the game's cursor
  * there (ps2rt_choice_goto) and presses A; beside it, B */
 static char s_lab[12][PS2RT_LABEL], s_q[160];
+static int s_ok;                        /* the lines are the OK? box's (no controller) */
 static uint8_t s_dim[12];
 static uint16_t s_pic[12];             /* a line's word picture (D_SYS.BIN 12), 0 text */
 static int s_nlab, s_mcur, s_my0, s_mx0, s_mx1;
@@ -1045,12 +1046,27 @@ int bottom_touch(int x, int y)
         return 1;
     }
     if (s_card ? x < 3 + CARD_BTN + 16 && y < 1 + CARD_BTN + 3
-               : x < 3 + BTN + 4 && y < 3 + BTN + 4) {
+               : x < 3 + BTN + 10 && y < 3 + BTN + 10) {   /* (a finger's room) */
         s_chart = 1;
         return 1;
     }
     if (!s_map)
         return 0;
+    if (s_nlab && s_ok) {
+        /* the OK? box: the line under its cursor A; the other, the cursor
+         * up or down to it and A (BOTTOM_UP_A, BOTTOM_DOWN_A); beside, B */
+        for (int i = 0; i < 2; i++) {
+            const int y0 = menu_button_y(i);
+            if (x >= s_mx0 && x < s_mx1 && y >= y0 && y < y0 + MB_H) {
+                s_tap_v = rt.vsync_count | 1u;
+                return i == s_mcur ? 2 : i < s_mcur ? BOTTOM_UP_A : BOTTOM_DOWN_A;
+            }
+        }
+        if (x >= s_mx0 && x < s_mx1 && y >= s_my0 && y < menu_button_y(2) + 6)
+            return 1;
+        s_tap_v = rt.vsync_count | 1u;
+        return 6;
+    }
     if (s_nlab) {
         /* the choice drawn here: a line, the cursor there and A; beside
          * it, B */
@@ -1267,6 +1283,26 @@ void bottom_frame(void)
     if (mirror) {
         s_nlab = ps2rt_menu_labels(ch_v, s_lab, s_dim, s_pic, 12, s_q, sizeof s_q);
         s_mcur = s_nlab ? (rt.ram[ch + 0x14u]) : 0;
+    }
+    /* the OK? box (an attack's, with no choice's controller: its cursor
+     * the ▼ sprite's row, ps2rt_okbox): drawn here as a choice too when it
+     * opened just after a tap's A here */
+    static int ok_was, ok_m;
+    int okcur = 0;
+    char okq[64];
+    const int okup = !ch && !s_card && ps2rt_okbox(&okcur, okq, sizeof okq);
+    if (okup && !ok_was)
+        ok_m = s_tap_v && rt.vsync_count - s_tap_v < 240u;
+    ok_was = okup;
+    s_ok = okup && ok_m;
+    if (s_ok) {
+        s_nlab = 2;
+        snprintf(s_lab[0], PS2RT_LABEL, "Yes");
+        snprintf(s_lab[1], PS2RT_LABEL, "No");
+        s_dim[0] = s_dim[1] = 0;
+        s_pic[0] = 0x67, s_pic[1] = 0x68;
+        snprintf(s_q, sizeof s_q, "%s", okq);
+        s_mcur = okcur;
     }
     uint32_t mk = (uint32_t)(s_nlab << 8 | s_mcur) * 2654435761u;
     for (int i = 0; i < s_nlab; i++)

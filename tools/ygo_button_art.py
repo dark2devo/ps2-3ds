@@ -2,7 +2,7 @@
 """The Attributes' chart button's picture (platform/3ds-ygo/art/chart_button.jpg)
 -> platform/3ds-ygo/chart_btn.h: the white round it taken away (near-white
 reached from the edges), its gold frame in the dialog edge's colours,
-cropped to the button and scaled to 28 and 18
+cropped to the button and scaled to 18
 pixels, RGB565 with an 8-bit alpha each.
 
 usage: tools/ygo_button_art.py [in.jpg] [out.h]"""
@@ -52,9 +52,9 @@ from PIL import ImageChops
 rgb = Image.merge('RGB', (ImageChops.multiply(r, a), ImageChops.multiply(g, a), ImageChops.multiply(b, a)))
 lines = ['/* chart_btn.h -- made by tools/ygo_button_art.py from art/chart_button.jpg */',
          '#ifndef CHART_BTN_H', '#define CHART_BTN_H', '#include <stdint.h>']
-for n in (28, 18):
-    c = rgb.resize((n, n), Image.LANCZOS).load()
-    al = a.resize((n, n), Image.LANCZOS).load()
+for n in (18,):
+    c = rgb.resize((n, n), Image.BOX).load()
+    al = a.resize((n, n), Image.BOX).load()
     v565, va = [], []
     for y in range(n):
         for x in range(n):

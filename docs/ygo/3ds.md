@@ -268,7 +268,13 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   reused window from the last menu gives way to the newer one. **The
   chart's button** is art/chart_button.jpg (tools/ygo_button_art.py ->
   chart_btn.h: the white taken away, the frame in the dialog edge's
-  colours, 28 and 18 pixels). **Select Area into Select Stage:** the new
+  colours, 18 pixels, on the wall as on the card). **The OK? box** (an
+  attack's "Attack OK?", YES, NO: window kind 0x13, no choice controller)
+  is mirrored too when a tap's A opened it: ps2rt_okbox reads its rows and
+  its cursor (the ▼ sprite's row); a tap on the line under the cursor is
+  A, on the other UP or DOWN then A. **The names' bars** at the top (kinds
+  0x28 the player's, 0x29 the opponent's) go to the wide screen's edges,
+  80 to the left and to the right, as the panels. **Select Area into Select Stage:** the new
   backdrop fades in over the island's scene, its tiles at the 4:3 edges
   with black beside them as transparent as they (gs_pica.c side_black), so
   the scene fades out at the sides too.

@@ -139,7 +139,10 @@ int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, ui
                       char *q, int qcap);
 /* a message box (a battle's talk, a turn's) or a scene's dialog is up */
 int ps2rt_dialog_up(void);
-int ps2rt_banner_up(void);           /* the turn's banner ("Player Turn") */
+int ps2rt_banner_up(void);
+/* the OK? box (an attack's) is up: its cursor's line (0 YES, 1 NO) and its
+ * question ("Attack OK?") */
+int ps2rt_okbox(int *cur, char *q, int qcap);           /* the turn's banner ("Player Turn") */
 /* the game listens to the battle's cursor now (no menu, the player's turn) */
 int ps2rt_cursor_live(void);
 /* cdvd.c, after a read of len bytes at off of a disc file (buttons.c) */

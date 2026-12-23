@@ -336,15 +336,19 @@ void hle_0031c6e0(EECtx *ctx)
     }
     if (!rd(0x005033a0u))
         return;                         /* (no board: not in a battle) */
-    if (!adv && id != 3u && id != 4u) {
-        /* (2: the turn's menu, End Turn ...; the panels are 1, 3, 4) */
-        if ((id == 2u || (id > 4u && w[0] >= 120.0f)) && in_battle())
+    const int bar = id == 0x28u || id == 0x29u;     /* the names' bars at the top */
+    if (!adv && !bar && id != 3u && id != 4u) {
+        /* (2: the turn's menu, End Turn ...; 0x13: a Yes/No's, OK?; the
+         * panels are 1, 3, 4) */
+        if ((id == 2u || id == 0x13u || (id > 4u && w[0] >= 120.0f)) && in_battle())
             seen(o, n);
         return;
     }
     if (!(rt.wide > 1.01f))
         return;
-    const float dx = id == 3u || (adv && w[0] > 200.0f) ? -80.0f : 80.0f;
+    /* to the screen's edges: the player's panel and name's bar left, the
+     * opponent's right (the Advantage window with its panel) */
+    const float dx = id == 3u || id == 0x28u || (adv && w[0] > 200.0f) ? -80.0f : 80.0f;
     static struct { uint32_t o; float x; } was[64];
     static unsigned next;
     float c[4][4];
@@ -454,6 +458,50 @@ static const struct { uint16_t pic, w, h; const char *s; } s_words[] = {
     { 0xae, 112, 16, "Attribute Chart" },
 };
 
+/* The OK? box (an attack's: "Attack OK?", YES, NO; window kind 0x13, its
+ * cursor no choice's controller): up, its cursor's line (0 YES, 1 NO) by
+ * the ▼ sprite's row (picture 0x4b), the question its first row's words */
+int ps2rt_okbox(int *cur, char *q, int qcap)
+{
+    if (!in_battle())
+        return 0;
+    float yok = -1e9f, yyes = -1e9f, yno = -1e9f, ycur = -1e9f;
+    char pre[PS2RT_LABEL] = "";
+    uint32_t pre_o = 0;
+    float pre_y = 0.0f;
+    for (unsigned k = 0; k < NSEEN; k++) {
+        const uint32_t o = s_seen[k].o, w = s_seen[k].n;
+        if (!o || !ram_ok(o, 200u) || !ram_ok(w - 64u, 64u) || rd(o + S_WINDOW) != w ||
+            (rd(w - 4u) & 0xffffffu) != 0x13u || (rd(w - 8u) & 0xffu) != 1u)
+            continue;
+        float cn[4][4];
+        memcpy(cn, rt.ram + o + S_CORNERS, sizeof cn);
+        const int p = (int)(rd(o + 188u) >> 16), sw = (int)(cn[3][0] - cn[0][0] + 0.5f);
+        if (p == 0x66 && sw == 40)
+            yok = cn[0][1];
+        else if (p == 0x67 && sw == 40)
+            yyes = cn[0][1];
+        else if (p == 0x68 && sw == 40)
+            yno = cn[0][1];
+        else if (p == 0x4b && sw == 20)
+            ycur = cn[0][1];
+        else
+            for (unsigned i = 0; i < sizeof s_words / sizeof *s_words; i++)
+                if (s_words[i].pic == p && s_words[i].w == sw) {
+                    snprintf(pre, sizeof pre, "%s", s_words[i].s);
+                    pre_o = o;
+                    pre_y = cn[0][1];
+                    break;
+                }
+    }
+    if (yok < -1e8f || yyes < -1e8f || yno < -1e8f)
+        return 0;
+    *cur = ycur > -1e8f && fabsf(ycur - yno) < fabsf(ycur - yyes);
+    snprintf(q, (size_t)qcap, "%s%sOK?", pre_o && fabsf(pre_y - yok) < 2.0f ? pre : "",
+             pre_o && fabsf(pre_y - yok) < 2.0f ? " " : "");
+    return 1;
+}
+
 /* the text's pieces: their y and text */
 static int text_pieces(int *py, char (*t)[PS2RT_LABEL], int max)
 {
@@ -496,6 +544,7 @@ int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, ui
     /* the word sprites of the windows on the screen, made lately */
     struct { float y; int i; uint32_t v; uint8_t dim; } got[12];
     int ng = 0, b6 = 0, extra = 0;
+    float ok_y = -1e9f;                 /* the "OK?" sprite's row */
     for (unsigned k = 0; k < NSEEN; k++) {
         const uint32_t o = s_seen[k].o, w = s_seen[k].n;
         /* (made as it opened or later: an earlier menu's sprites may
@@ -514,6 +563,7 @@ int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, ui
             if (s_words[i].pic == p && s_words[i].w == sw && s_words[i].h == sh) {
                 if (s_words[i].pic == 0x66) {   /* "OK?": the question */
                     snprintf(q, (size_t)qcap, "%s", s_words[i].s);
+                    ok_y = cn[0][1];
                     break;
                 }
                 /* once a line: the newer sprite (an earlier menu's may
@@ -542,6 +592,16 @@ int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, ui
                 got[ng].dim = ((col & 0xffu) + (col >> 8 & 0xffu)) < 0x140u;
                 ng++;
                 break;
+            }
+    }
+    if (ok_y > -1e8f) {
+        /* a word on the OK?'s row is its question too ("Attack OK?") */
+        for (int j = 0; j < ng; j++)
+            if (fabsf(got[j].y - ok_y) < 2.0f) {
+                char was_q[64];
+                snprintf(was_q, sizeof was_q, "%s", q);
+                snprintf(q, (size_t)qcap, "%s %s", s_words[got[j].i].s, was_q);
+                got[j--] = got[--ng];
             }
     }
     if (ng == n && !extra) {
