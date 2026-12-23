@@ -15,6 +15,7 @@
 #include <string.h>
 #include <math.h>
 #include "bottom3ds.h"
+#include "chart_btn.h"
 #include "gs_pica.h"
 #include "rt.h"
 #include "ps2rt.h"
@@ -34,8 +35,8 @@
 #define E_WALL    59u                   /* the memory card screens' wall, 640x448 */
 #define E_ICONS   13u                   /* the Attributes' icons, images 1-8 */
 
-/* shown, map, wall, chart, card, the wall without the chart's button: W x H
- * RGB565 each */
+/* shown, map, wall, chart, card, the wall without the chart's button, the
+ * "Next" overlay: W x H RGB565 each */
 static u16 *s_img;
 static char s_path[128];
 #define D_MOJI 12u                      /* the game's letters */
@@ -212,18 +213,29 @@ static void icon(u16 *d, const uint8_t *e, size_t len, int i, int x, int y, int 
         }
 }
 
+/* the button's picture (chart_btn.h: n x n, RGB565 and alpha) over d at x, y */
+static void btn_pic(u16 *d, int x, int y, int n, const uint16_t *px, const uint8_t *al)
+{
+    for (int v = 0; v < n; v++)
+        for (int u = 0; u < n; u++) {
+            const int a = al[v * n + u];
+            if (!a || x + u >= W || y + v >= H)
+                continue;
+            const u16 p = px[v * n + u], o = d[(y + v) * W + x + u];
+            const int c[3] = { p >> 11 << 3, (p >> 5 & 63) << 2, (p & 31) << 3 };
+            const int b[3] = { o >> 11 << 3, (o >> 5 & 63) << 2, (o & 31) << 3 };
+            d[(y + v) * W + x + u] = rgb((c[0] * a + b[0] * (255 - a)) / 255, (c[1] * a + b[1] * (255 - a)) / 255,
+                                         (c[2] * a + b[2] * (255 - a)) / 255);
+        }
+}
+
 /* the button into the wall (so on every screen); the chart into s_img's
  * fourth picture */
 static void chart(u16 *wall)
 {
     size_t len = 0;
     uint8_t *e = entry(E_ICONS, &len);
-    const u16 rim = rgb(220, 200, 140), face = rgb(40, 36, 70);
-    for (int y = 3; y < 3 + BTN; y++)
-        for (int x = 3; x < 3 + BTN; x++)
-            wall[y * W + x] = x == 3 || y == 3 || x == 2 + BTN || y == 2 + BTN ? rim : face;
-    icon(wall, e, len, 7, 3 + BTN / 2 - 5, 3 + BTN / 2 - 4, 1);    /* Light */
-    icon(wall, e, len, 8, 3 + BTN / 2 + 5, 3 + BTN / 2 + 4, 1);    /* Dark */
+    btn_pic(wall, 3, 3, BTN, chart_btn28_rgb, chart_btn28_a);
     u16 *d = s_img + 3 * W * H;
     for (int i = 0; i < W * H; i++)
         d[i] = (u16)((wall[i] >> 1) & 0x7bef);          /* the wall, darker */
@@ -286,7 +298,7 @@ static void art(void)
 
 int bottom_init(const char *disc_dir, PrintConsole *con)
 {
-    s_img = malloc(6 * W * H * 2);
+    s_img = malloc(7 * W * H * 2);
     s_con_off = malloc(W * H * 2);
     if (!s_img || !s_con_off) {
         free(s_img);
@@ -589,17 +601,7 @@ static void card(uint32_t w)
     memcpy(d, s_img + 5 * W * H, W * H * 2);    /* the bottom screen's wall */
     /* the chart's button, smaller, at the top left (CARD_BTN); the title
      * right of it */
-    {
-        size_t il = 0;
-        uint8_t *ie = entry(E_ICONS, &il);
-        const u16 rim = rgb(220, 200, 140), face = rgb(40, 36, 70);
-        for (int y = 1; y < 1 + CARD_BTN; y++)
-            for (int x = 3; x < 3 + CARD_BTN; x++)
-                d[y * W + x] = x == 3 || y == 1 || x == 2 + CARD_BTN || y == CARD_BTN ? rim : face;
-        icon(d, ie, il, 7, 3 + CARD_BTN / 2 - 3, 1 + CARD_BTN / 2 - 3, 1);   /* Light */
-        icon(d, ie, il, 8, 3 + CARD_BTN / 2 + 3, 1 + CARD_BTN / 2 + 3, 1);   /* Dark */
-        free(ie);
-    }
+    btn_pic(d, 3, 1, CARD_BTN, chart_btn18_rgb, chart_btn18_a);
     gtext(d, 30, 2, 2, "Capability", otop, obot);
     fill(d, 0, 19, W, 21, rgb(28, 46, 37));
     /* the name in its black bar, the Attribute, the type */
@@ -1028,11 +1030,16 @@ static int s_cell, s_x0, s_y0;
 static int s_map, s_mw, s_mh;           /* the map is up, its squares */
 static int s_card;                      /* the Capability card is up */
 static uint32_t s_tap_v;                /* a tap's press of A, its vsync | 1 */
+static int s_next;                      /* a dialog is up: "Next", a tap anywhere is A */
 
 int bottom_touch(int x, int y)
 {
     if (!s_img)
         return 0;
+    if (s_next) {                       /* a dialog: on with it */
+        s_tap_v = rt.vsync_count | 1u;
+        return 2;
+    }
     if (s_chart) {                      /* anywhere: the chart away */
         s_chart = 0;
         return 1;
@@ -1221,9 +1228,25 @@ void bottom_frame(void)
             }
         }
     }
-    /* the picture: the chart, the card or the wall */
+    /* a dialog: what is shown, half dark, "Next" in the middle */
+    const int next = ps2rt_dialog_up() || ps2rt_banner_up();
+    if (next && !s_next) {
+        const u16 *from = s_img + (s_map ? 1 : s_chart ? 3 : s_card ? 4 : 2) * W * H;
+        u16 *d = s_img + 6 * W * H;
+        for (int i = 0; i < W * H; i++)
+            d[i] = (u16)((from[i] >> 1) & 0x7bef);
+        static const int sil_a[3] = { 255, 250, 236 }, sil_b[3] = { 196, 180, 140 };
+        const int bw = 96, bh = 30, x0 = (W - bw) / 2, y0 = (H - bh) / 2;
+        fill(d, x0, y0, x0 + bw, y0 + bh, rgb(16, 10, 2));             /* as the menus */
+        fill(d, x0 + 1, y0 + 1, x0 + bw - 1, y0 + bh - 1, rgb(88, 66, 24));
+        fill(d, x0 + 4, y0 + 4, x0 + bw - 4, y0 + bh - 4, rgb(140, 134, 112));
+        fill(d, x0 + 5, y0 + 5, x0 + bw - 5, y0 + bh - 5, rgb(58, 32, 0));
+        mtext(d, x0 + (bw - mtext_w("Next")) / 2, y0 + bh / 2 - 3, "Next", sil_a, sil_b);
+    }
+    s_next = next;
+    /* the picture: the "Next" overlay, the chart, the card or the wall */
     static int shown = 2;
-    const int want = s_chart ? 3 : s_card ? 4 : 2;
+    const int want = s_next ? 6 : s_chart ? 3 : s_card ? 4 : 2;
     if (want != shown || (fresh && want == 4)) {
         shown = want;
         memcpy(s_img, s_img + want * W * H, W * H * 2);
@@ -1251,7 +1274,7 @@ void bottom_frame(void)
     mk ^= (uint32_t)(uint8_t)s_q[0] << 24;
     memset(&now, 0, sizeof now);
     Board b;
-    if (!s_chart && !s_card && board_get(&b)) {
+    if (!s_next && !s_chart && !s_card && board_get(&b)) {
         int any = 0;
         for (int i = 0; i < NPIECES; i++) {
             uint32_t p = PIECES + PIECE_SZ * (uint32_t)i;

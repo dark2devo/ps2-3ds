@@ -259,7 +259,19 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   for unattended runs.
 * **Sound**: the SPU2 mixer's 800/801 frames a field (`sound_out.h`) go to
   a ring of four ndsp wave buffers, one field each; a field is dropped
-  when the ring is full. No `sdmc:/3ds/dspfirm.cdc`: silent, logged.
+  when the ring is full. No `sdmc:/3ds/dspfirm.cdc`: silent, logged. **Dialogs and the turn's banner:** while a message box,
+  a scene's dialog or the turn's banner ("Player Turn", "Enemy Turn": the
+  battle's phase, 0x47a8c8, is 5) is up, the bottom screen is shown half
+  dark with "Next" in its middle, and a tap anywhere is A (on with the
+  talk; the banner skipped). The question of a Yes/No ("OK?", "Do you want
+  to end your turn?") is shown above its lines; a word sprite left in a
+  reused window from the last menu gives way to the newer one. **The
+  chart's button** is art/chart_button.jpg (tools/ygo_button_art.py ->
+  chart_btn.h: the white taken away, the frame in the dialog edge's
+  colours, 28 and 18 pixels). **Select Area into Select Stage:** the new
+  backdrop fades in over the island's scene, its tiles at the 4:3 edges
+  with black beside them as transparent as they (gs_pica.c side_black), so
+  the scene fades out at the sides too.
 
 ## Importing a PS2 save (.PSV)
 

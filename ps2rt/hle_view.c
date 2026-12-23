@@ -318,10 +318,24 @@ void hle_0031c6e0(EECtx *ctx)
     /* the top byte counts the windows as they open */
     uint32_t id = rd(n - 4u) & 0xffffffu;
     const int adv = id == 1u;
-    if (!rd(0x005033a0u))
-        return;                         /* (no board: not in a battle) */
     float w[2];
     memcpy(w, rt.ram + n - 64u, sizeof w);
+    if (id == 0u && !in_battle() && w[0] == 8.0f && w[1] == 320.0f)
+        rt.scene_dlg_node = n;          /* a scene's dialog (ps2rt_dialog_up) */
+    if (id >= 0x100u && id < 0x200u) {
+        /* a message box (kinds 0x100 on): up while its window is on the
+         * screen, slid below it (y 448) when closed (ps2rt_dialog_up) */
+        unsigned k = 0;
+        while (k < 4u && rt.dialog_node[k] != n)
+            k++;
+        if (k == 4u) {
+            static unsigned next;
+            rt.dialog_node[next++ & 3u] = n;
+        }
+        return;
+    }
+    if (!rd(0x005033a0u))
+        return;                         /* (no board: not in a battle) */
     if (!adv && id != 3u && id != 4u) {
         /* (2: the turn's menu, End Turn ...; the panels are 1, 3, 4) */
         if ((id == 2u || (id > 4u && w[0] >= 120.0f)) && in_battle())
@@ -347,6 +361,32 @@ void hle_0031c6e0(EECtx *ctx)
         k = next++ & 63u;
     was[k].o = o;
     was[k].x = c[0][0];
+}
+
+/* a message box or a scene's dialog is up: a tap moves it on */
+int ps2rt_dialog_up(void)
+{
+    const uint32_t d = rt.scene_dlg_node;
+    if (d && ram_ok(d - 64u, 64u) && !in_battle() && (rd(d - 4u) & 0xffffffu) == 0u &&
+        rd(d - 8u) == 1u && rd(d - 64u) == 0x41000000u && rd(d - 60u) == 0x43a00000u)
+        return 1;                       /* (a scene's dialog: 8, 320, shown) */
+    for (int k = 0; k < 4; k++) {
+        const uint32_t n = rt.dialog_node[k];
+        float y;
+        if (!n || !ram_ok(n - 64u, 64u) || (rd(n - 4u) & 0xffff00u) != 0x100u)
+            continue;
+        memcpy(&y, rt.ram + n - 60u, 4);
+        if (y > 200.0f && y < 440.0f)   /* (at 320; 448 closed; the node */
+            return 1;                   /* reused by others, at the top) */
+    }
+    return 0;
+}
+
+/* the turn's banner ("Player Turn", "Enemy Turn"): the battle's phase
+ * (0x47a8c8) is 5 while it is up (2 when the player moves) */
+int ps2rt_banner_up(void)
+{
+    return rd(0x005033a0u) && rd(0x0047a8c8u) == 5u;
 }
 
 /* ---- A battle's choice ----
@@ -454,7 +494,7 @@ int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, ui
     if (n < 1 || n > max || rows != n || n > 12)
         return 0;
     /* the word sprites of the windows on the screen, made lately */
-    struct { float y; int i; uint8_t dim; } got[12];
+    struct { float y; int i; uint32_t v; uint8_t dim; } got[12];
     int ng = 0, b6 = 0, extra = 0;
     for (unsigned k = 0; k < NSEEN; k++) {
         const uint32_t o = s_seen[k].o, w = s_seen[k].n;
@@ -472,11 +512,25 @@ int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, ui
                   sh = (int)(cn[3][1] - cn[0][1] + 0.5f);
         for (unsigned i = 0; i < sizeof s_words / sizeof *s_words; i++)
             if (s_words[i].pic == p && s_words[i].w == sw && s_words[i].h == sh) {
-                int again = 0;          /* (once a line) */
-                for (int j = 0; j < ng; j++)
-                    again |= fabsf(got[j].y - cn[0][1]) < 2.0f;
-                if (again)
+                if (s_words[i].pic == 0x66) {   /* "OK?": the question */
+                    snprintf(q, (size_t)qcap, "%s", s_words[i].s);
                     break;
+                }
+                /* once a line: the newer sprite (an earlier menu's may
+                 * still be in the reused window, at the same place) */
+                int again = -1;
+                for (int j = 0; j < ng; j++)
+                    if (fabsf(got[j].y - cn[0][1]) < 2.0f)
+                        again = j;
+                if (again >= 0) {
+                    if ((int32_t)(s_seen[k].vsync - got[again].v) > 0) {
+                        const uint32_t col = rd(o + 140u);
+                        got[again].i = (int)i;
+                        got[again].v = s_seen[k].vsync;
+                        got[again].dim = ((col & 0xffu) + (col >> 8 & 0xffu)) < 0x140u;
+                    }
+                    break;
+                }
                 if (ng == 12) {
                     extra = 1;
                     break;
@@ -484,6 +538,7 @@ int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, ui
                 const uint32_t col = rd(o + 140u);
                 got[ng].y = cn[0][1];
                 got[ng].i = (int)i;
+                got[ng].v = s_seen[k].vsync;
                 got[ng].dim = ((col & 0xffu) + (col >> 8 & 0xffu)) < 0x140u;
                 ng++;
                 break;
@@ -494,8 +549,9 @@ int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, ui
             for (int j = i + 1; j < ng; j++)
                 if (got[j].y < got[i].y) {
                     const float y = got[i].y; const int t = got[i].i; const uint8_t d = got[i].dim;
+                    const uint32_t gv = got[i].v;
                     got[i] = got[j];
-                    got[j].y = y; got[j].i = t; got[j].dim = d;
+                    got[j].y = y; got[j].i = t; got[j].dim = d; got[j].v = gv;
                 }
         for (int i = 0; i < n; i++) {
             snprintf(lab[i], PS2RT_LABEL, "%s", s_words[got[i].i].s);

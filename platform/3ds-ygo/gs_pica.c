@@ -896,6 +896,9 @@ static void backdrop(PTarget *t, int n, float lo, float hi, float ylo, float yhi
         t->bars = 1, t->over = 0, t->sky = s_sky;
 }
 
+static int s_side;                      /* wide_2d: black beside the tile (1 left, 2 right) */
+static float s_side_x0, s_side_x1, s_side_y0, s_side_y1;
+static PV s_side_v;
 static void wide_2d(PV *v, int n)
 {
     PTarget *t = s_cur.target;
@@ -931,6 +934,42 @@ static void wide_2d(PV *v, int n)
     const float c = (1.0f - WIDE_2D) * (s_bx + 320.0f * s_kx);
     for (int i = 0; i < n; i++)
         v[i].x = v[i].x * WIDE_2D + c;
+    /* a backdrop's tile (textured, 48 pixels and more each way: 128 square,
+     * the last row 64) at the 4:3 edge while the last picture was a sky:
+     * the next screen's backdrop fading in over the sky's scene (Select Area
+     * into Select Stage), which the PS2 draws over all of it. Black beside
+     * it, as transparent as it (side_black), else the scene shows there */
+    s_side = 0;
+    if (s_sky && s_cur.tme && n <= 6 && yhi - ylo >= 48.0f * s_ky && hi - lo >= 48.0f * s_kx) {
+        s_side = (lo <= s_bx + 2.0f * s_kx) | (hi >= s_bx + 638.0f * s_kx) << 1;
+        s_side_y0 = ylo, s_side_y1 = yhi;
+        s_side_x0 = lo * WIDE_2D + c, s_side_x1 = hi * WIDE_2D + c;
+        s_side_v = v[0];
+    }
+}
+
+/* the black wide_2d asked for (s_side), as a list of triangles after what
+ * was drawn: the tile's own state with no colour (the texture times 0) */
+static void side_black(void)
+{
+    const float L = s_bx, R = s_bx + 640.0f * s_kx;
+    static const int corner[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+    for (int side = 0; side < 2; side++) {
+        if (!(s_side >> side & 1) || s_used + 6 > MAX_V || s_iused + 6 + 8 > MAX_I)
+            continue;
+        const float x0 = side ? s_side_x1 : L, x1 = side ? R : s_side_x0;
+        PV *o = s_vbase + s_used;
+        for (int k = 0; k < 6; k++, o++) {
+            *o = s_side_v;
+            o->x = corner[k][0] ? x1 : x0;
+            o->y = corner[k][1] ? s_side_y1 : s_side_y0;
+            o->r = o->g = o->b = 0;
+            s_idx[s_iused + k] = (u16)(s_used + k);
+        }
+        s_used += 6;
+        clip_commit(6);
+    }
+    s_side = 0;
 }
 
 static void be_batch_done(int nv, int ni)
@@ -939,6 +978,8 @@ static void be_batch_done(int nv, int ni)
         wide_2d(s_vbase + s_used, nv);
     s_used += nv;
     clip_commit(ni);
+    if (s_side)
+        side_black();
 }
 
 static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
@@ -979,6 +1020,8 @@ static void be_draw(const GSHwState *s, const GSHwVertex *v, int n)
     for (int i = 0; i < n; i++)
         s_idx[s_iused + i] = (u16)(s_used - n + i);
     clip_commit(n);
+    if (s_side)
+        side_black();
 }
 
 /* ---- the VU1 chains taken over ---- */
@@ -2100,7 +2143,10 @@ static void be_present(const GSHwCircuit *c, int n, uint32_t bg)
         const PTarget *t = c[0].target;
         const int sky = t->bars && t->over >= BACKDROP_3D;
         static int said = -1, logged;
-        if (t->bars && !t->sky)         /* (the screen is turned) */
+        /* black beside a 4:3 backdrop; also the first picture after a sky
+         * (Select Area into Select Stage), still marked a sky but with no
+         * scene over it: else the sky's last picture shows at the sides */
+        if (t->bars && (!t->sky || t->over < BACKDROP_3D))      /* (the screen is turned) */
             C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 40, 240, 360);
         if (said != t->bars + sky && logged < 200) {
             logged++;
