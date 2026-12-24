@@ -275,17 +275,34 @@ void hle_002b3060(EECtx *ctx)
 
 /* a battle is on: the board is one, a piece is on it, and the battle's
  * loop has run since the front end last saw the game leave battles
- * (rt.battle_vsync: 002c81e0 called, the cursor's; the 3DS clears it at
- * Select Area's sky). The board and the pieces stay in memory after the
+ * (rt.battle_vsync: 002c81e0 called, the cursor's, or a piece placed or
+ * moved; the 3DS clears it at Select Area's sky). The board and the pieces stay in memory after the
  * battle, through Select Area, the Entrance Hall and the next battle's
  * loading and talk; 002c81e0 is not called for up to half a minute in a
  * battle (the opponent's turns, a turn's banner) */
 static int in_battle(void)
 {
-    if (!rt.battle_vsync)
-        return 0;
     const uint32_t b = rd(0x005033a0u);
     if (!ram_ok(b, 64u) || rd(b + 36u) > 7u)
+        return 0;
+    /* the pieces placed and their squares (+0x94): a change, with a piece
+     * on the board, is a battle's start too -- the Symbols are placed
+     * before 002c81e0 first runs (it waits for the cursor to move); the
+     * pieces a battle left behind do not change */
+    static uint32_t sig_was;
+    uint32_t sig = 2166136261u, any = 0;
+    for (uint32_t i = 0; i < 32u; i++) {
+        const uint32_t p = 0x004fea10u + 0x240u * i;
+        const uint32_t on = rt.ram[p + 0x157u] && (int8_t)rt.ram[p + 0x95u] >= 0;
+        any |= on;
+        sig = (sig ^ (on ? 0x10000u | (uint32_t)rt.ram[p + 0x94u] << 8 | rt.ram[p + 0x95u] : 0u)) * 16777619u;
+    }
+    if (sig != sig_was) {
+        if (sig_was && any && !rt.battle_vsync)
+            rt.battle_vsync = rt.vsync_count | 1u;
+        sig_was = sig;
+    }
+    if (!rt.battle_vsync)
         return 0;
     for (uint32_t i = 0; i < 32u; i++) {
         const uint32_t p = 0x004fea10u + 0x240u * i;

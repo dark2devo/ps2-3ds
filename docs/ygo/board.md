@@ -55,3 +55,25 @@ squares, 16 bytes each, row by row:
   as they open, the rest is the kind: 3 the player's piece's panel (at 8,
   248), 4 the opponent's (at 320, 248), 1 Advantage/Disadvantage (at 328,
   336 or 128, 336), 0xa the command menu, 2 the turn's menu.
+
+## The stages' boards (columns x rows)
+
+Read in each battle's loading (`ygo_pc --explore`, a save with every
+stage open; the stage lists in the order Select Stage shows them):
+
+| Area | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| Area 1 | 16x16 | 10x12 | 13x17 | 9x10 | 14x14 |
+| Area 2 | 15x13 | 13x17 | 16x10 | 12x15 | 13x16 |
+| Area 3 | 15x14 | 12x18 | 13x12 | 15x15 | 17x16 |
+| Area 4 | 13x15 | 17x17 | 9x15 | 16x14 | 13x13 |
+| King Coliseum | 11x18 | 13x17 | 20x18 | 13x15 | 16x23 |
+
+The bottom screen's map fits each whole: squares of 10 px (16x23) to
+23 px (9x10). Only Area 2's third (16x10, Valley of Howling Winds) comes
+near the chart's button: its top row starts at y 25, inside the button's
+finger room, so a tap on the map's squares goes to the map there.
+
+A battle starts for the bottom screen (`in_battle`) when 002c81e0 runs or
+when the placed pieces change: the opening Symbols are placed before the
+cursor's function first runs.

@@ -1048,8 +1048,13 @@ int bottom_touch(int x, int y)
         s_chart = 0;
         return 1;
     }
+    /* the map's squares win over the button's finger room: a 16x10 board
+     * (Area 2's third stage) starts at y 25, under the room's edge */
+    const int on_map = s_map && !s_card && !s_nlab && x >= s_x0 && y >= s_y0 &&
+                       x < s_x0 + s_cell * s_mw && y < s_y0 + s_cell * s_mh &&
+                       (x >= 3 + BTN + 2 || y >= 3 + BTN + 2);
     if (s_card ? x < 3 + CARD_BTN + 16 && y < 1 + CARD_BTN + 3
-               : x < 3 + BTN + 10 && y < 3 + BTN + 10) {   /* (a finger's room) */
+               : !on_map && x < 3 + BTN + 10 && y < 3 + BTN + 10) {   /* (a finger's room) */
         s_chart = 1;
         return 1;
     }
