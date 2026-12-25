@@ -162,8 +162,9 @@ static void on_frame(uint32_t vsync, void *user)
 
 /* ---- --explore VSYNC:DIR: the game steered by hand, with states ----
  * At the vsync the process stops and reads commands from the FIFO
- * DIR/start: "NAME N [calls] [BUTTONS:VSYNCS ...]" forks a copy that plays the
- * buttons (hex, as in an input script) for that long each, runs to N
+ * DIR/start: "NAME N [calls] [poke ADDR SIZE VALUE ...] [BUTTONS:VSYNCS ...]"
+ * forks a copy that sets the memory (hex address and value, 1, 2 or 4
+ * bytes), plays the buttons (hex, as in an input script) for that long each, runs to N
  * vsyncs, writes DIR/NAME.png and DIR/NAME.ram (the EE's 32 MB), and waits
  * in turn at the FIFO DIR/NAME; with "calls" every function entry on the
  * way goes to DIR/NAME.calls, and it ends there. The one forked from stays as it was. "quit"
@@ -242,7 +243,10 @@ static void explore(uint32_t vsync)
     alarm(EX_IDLE_S);
     char fifo[700], line[4096];
     snprintf(fifo, sizeof fifo, "%s/%s", ex_dir, ex_name);
-    if (mkfifo(fifo, 0600) && errno != EEXIST)
+    /* (only a FIFO waits for its reader: from a plain file the same command
+     * would come for ever, each time a new copy) */
+    struct stat st;
+    if ((mkfifo(fifo, 0600) && errno != EEXIST) || stat(fifo, &st) || !S_ISFIFO(st.st_mode))
         _exit(1);
     signal(SIGCHLD, SIG_IGN);
     for (;;) {
@@ -278,6 +282,10 @@ static void explore(uint32_t vsync)
                 _exit(1);
             ps2rt_probe_all();
         }
+        int step;
+        for (unsigned a, z, w; sscanf(line + at, " poke %x %u %x%n", &a, &z, &w, &step) == 3; at += step)
+            if ((z == 1 || z == 2 || z == 4) && a < EE_RAM_SIZE - 4u)
+                memcpy(rt.ram + a, &w, z);
         for (const char *s = line + at; ex_n < 256 && sscanf(s, " %x:%u%n", &b, &k, &at) == 2; s += at) {
             ex_play[ex_n].buttons = b;
             ex_play[ex_n++].until = v += k;
@@ -714,6 +722,10 @@ int main(int argc, char **argv)
         return 1;
     }
     if (ex_vsync) {
+        if (mkdir(ex_dir, 0777) && errno != EEXIST) {
+            perror(ex_dir);
+            return 1;
+        }
         cpu_set_t two;
         CPU_ZERO(&two);
         CPU_SET(0, &two);

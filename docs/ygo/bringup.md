@@ -187,6 +187,7 @@ directory and writes the six files.
 
 **Steering the game by hand.** `ygo_pc --explore VSYNC:DIR` stops at the vsync
 and forks a copy for each command of `tools/ygo_explore.py`, which plays some
-buttons and leaves a picture and the EE's memory; comparing those finds what
+buttons (after setting bytes of the memory, with `poke:`: a monster with 1 PP,
+say) and leaves a picture and the EE's memory; comparing those finds what
 the game keeps where (`board.md` was made so). The copies share two processors
 at the lowest priority and end by themselves.

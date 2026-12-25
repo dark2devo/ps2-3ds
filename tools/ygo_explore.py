@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Steers a game stopped by ygo_pc --explore VSYNC:DIR (platform/pc-ygo).
 
-    tools/ygo_explore.py DIR FROM NAME N [calls] [BUTTONS[:VSYNCS] ...]
+    tools/ygo_explore.py DIR FROM NAME N [calls] [poke:ADDR:SIZE:VAL ...] [BUTTONS[:VSYNCS] ...]
     tools/ygo_explore.py DIR quit [NAME ...]        (default: all)
 
 From the state FROM ("start" is the first) a copy plays the buttons, N
 vsyncs in all, and becomes the state NAME: DIR/NAME.png, DIR/NAME.ram.
 BUTTONS are names joined by + (up down left right x o tri sq l1 r1 l2 r2
 start select, - for none); 4 vsyncs each, then 10 of none, unless VSYNCS
-says otherwise; @COL,ROW puts the battle's cursor on a square. With "calls" the functions entered are logged to
+says otherwise; @COL,ROW puts the battle's cursor on a square. "poke" sets
+1, 2 or 4 bytes (hex address and value) first. With "calls" the functions entered are logged to
 DIR/NAME.calls and the state does not stay.
 """
 import os
+import stat
 import sys
 import time
 
@@ -21,8 +23,16 @@ BITS = dict(select=1, start=8, up=0x10, right=0x20, down=0x40, left=0x80,
 
 
 def send(path, line):
-    with open(path, "w") as f:
-        f.write(line + "\n")
+    """To a state that waits, never into a new file: the game would read
+    that again and again, with a new copy each time."""
+    try:
+        if not stat.S_ISFIFO(os.stat(path).st_mode):
+            sys.exit("%s: not a state's FIFO" % path)
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        sys.exit("%s: no state waits there" % path)
+    os.write(fd, (line + "\n").encode())
+    os.close(fd)
 
 
 def main():
@@ -42,6 +52,9 @@ def main():
     args = sys.argv[5:]
     if args[:1] == ["calls"]:
         play.append(args.pop(0))
+    while args and args[0].startswith("poke:"):
+        at, size, val = args.pop(0)[5:].split(":")
+        play.append("poke %s %s %s" % (at, size, val))
     for a in args:
         b, _, k = a.partition(":")
         if b[0] == "@":
