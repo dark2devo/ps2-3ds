@@ -161,7 +161,14 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   it, an attack's (orange) smaller still, so the move's shows round it; an
   SPA's range violet while its target is chosen; the player's start area
   tinted blue-violet while the pieces are placed (`board.md`). The wall is
-  at half brightness. **Menus opened by touch:** when a battle's choice
+  at half brightness. **It turns with the 3D view** (L2, R2: `bm_quarter`), so
+  the D-pad's up is the map's up; taps follow. **The opponent's reach:** with
+  the cursor on a summoned monster of the opponent's, the squares it can go
+  to (blue) and attack (orange), worked out as the game does for the player's
+  (`board_map.h`). Killed pieces and those of a finished battle are not drawn
+  (piece +0x98 bit 0), and with none left, or a Symbol killed, there is
+  no map: in the closing talk, at Select Stage and in the Entrance Hall the
+  wall. **Menus opened by touch:** when a battle's choice
   (a piece's commands, the turn's menu with End Turn: an empty square
   tapped twice; a Yes/No) opens within 240 vsyncs of a
   tap's A (the cursor's square, or a line of such a menu) or B, it is drawn
@@ -271,8 +278,10 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   "Select a spot to place your Symbol.", "Select a method of monster
   placement." with Manual / Random place: the tap's A the line under the
   cursor), while the cursor is not read and no choice is open.
-* Manual / Random place is drawn on the bottom screen whenever it is open
-  (other choices only when opened by a tap there). After Manual place the
+* Manual / Random place is drawn on the bottom screen whenever it is open,
+  and so is the question that opens by itself when none of the player's
+  pieces can do more ("No more of your pieces can accept commands! Do you
+  want to end your turn?"); other choices only when opened by a tap there. After Manual place the
   battle's Select Monster list (a choice's controller with lines 56 high,
   ps2rt_place_list) is drawn there too, a line a monster: the line's slot
   (0x4933b0) of the battle's monsters (0x48ff7e, 10 bytes each, the

@@ -20,6 +20,7 @@
  * +360 and +364 its polygon's offset, +380 the polygon's
  * points (x, y in 640 x 448), +384 how many.
  */
+#include "board_map.h"
 #include "rt.h"
 #include "rt_hook.h"
 #include "hle.h"
@@ -276,9 +277,10 @@ void hle_002b3060(EECtx *ctx)
 /* a battle is on: the board is one, a piece is on it, and the battle's
  * loop has run since the front end last saw the game leave battles
  * (rt.battle_vsync: 002c81e0 called, the cursor's, or a piece placed or
- * moved; the 3DS clears it at Select Area's sky). The board and the pieces stay in memory after the
- * battle, through Select Area, the Entrance Hall and the next battle's
- * loading and talk; 002c81e0 is not called for up to half a minute in a
+ * moved; the 3DS clears it at Select Area's sky). The board stays in memory
+ * after the battle, through Select Stage, Select Area, the Entrance Hall and
+ * the next battle's loading and talk, and so do the pieces but for the flag
+ * bm_on asks, which the game clears; 002c81e0 is not called for up to half a minute in a
  * battle (the opponent's turns, a turn's banner) */
 static int in_battle(void)
 {
@@ -293,7 +295,7 @@ static int in_battle(void)
     uint32_t sig = 2166136261u, any = 0;
     for (uint32_t i = 0; i < 32u; i++) {
         const uint32_t p = 0x004fea10u + 0x240u * i;
-        const uint32_t on = rt.ram[p + 0x157u] && (int8_t)rt.ram[p + 0x95u] >= 0;
+        const uint32_t on = (uint32_t)bm_on(rt.ram, (int)i);
         any |= on;
         sig = (sig ^ (on ? 0x10000u | (uint32_t)rt.ram[p + 0x94u] << 8 | rt.ram[p + 0x95u] : 0u)) * 16777619u;
     }
@@ -302,14 +304,16 @@ static int in_battle(void)
             rt.battle_vsync = rt.vsync_count | 1u;
         sig_was = sig;
     }
-    if (!rt.battle_vsync)
+    /* a Symbol killed after both stood: decided, though the pieces keep
+     * their flags through the closing talk */
+    static int both;
+    if (!any)
+        both = 0;
+    else if (bm_on(rt.ram, 0) && bm_on(rt.ram, 16))
+        both = 1;
+    else if (both)
         return 0;
-    for (uint32_t i = 0; i < 32u; i++) {
-        const uint32_t p = 0x004fea10u + 0x240u * i;
-        if (rt.ram[p + 0x157u] && (int8_t)rt.ram[p + 0x95u] >= 0)
-            return 1;
-    }
-    return 0;
+    return rt.battle_vsync && any;
 }
 
 /* sprites of the windows a battle's choice may have (any but the panels,

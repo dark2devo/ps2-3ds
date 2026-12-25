@@ -20,7 +20,13 @@ All little-endian, static addresses (SLUS-20940).
   16-31 the opponent (16 = Symbol).
   * `+0x20`: f32 x, y (height), z
   * `+0x94`: s16, -1 = not on the board
-  * `+0x150`: pointer to its 0x28-byte source record
+  * `+0x98`: u32, bit 0: on the board and alive. This is what the game's
+    rules ask; +0x94 and +0x157 stay as they were when a piece is killed
+    and when the battle is over
+  * `+0x150`: pointer to its 0x28-byte source record: `+2` u16 the monster
+    (0x115 the Symbol), `+4` u8 0 the player's, 1 the opponent's, `+16` bit
+    3 a capsule still, `+17` bit 0 done for this turn
+  * `+0x172`, `+0x173`: u8 the patterns it moves and attacks by (below)
   * `+0x154`: u8 attribute, `+0x157`: u8 0 = slot empty
   * `+0x158`: s16 PP, `+0x15c`: s16 PP at full as a capsule
   * `+0x160`: s16 AP, `+0x164`: s16 DF
@@ -44,6 +50,30 @@ squares, 16 bytes each, row by row:
   the player's start area, lit blue while placing (it stays after).
   `+14` u8: whose start area, 0x10 the player's, 0x20 the opponent's
 * `+12` s8 height, 1.25 units each
+
+## Where a piece can go and attack
+
+A pattern is a list of 4 bytes a square, `*(0x417050 + 4 * pattern)`, as many
+as `0x4170b0[pattern]`: s8 columns and s8 rows from the piece (the row away
+from its owner: up the board for the player, down for the opponent), u8 flags
+(0x40 a square of its own, 0x80 passed where the terrain's bit 2 is set), u8
+the square of the list that must be open before it (0xff none). 00362380 marks
+the squares of the player's move, 00362bf0 those of the attack, from the
+terrain's bits (0036be80, 0036bec0, 0036bf10), with the other side's
+pieces in the way (an attack marks their squares, and stops there). The opponent's are never marked by the game; `ps2rt/board_map.h`
+works out either side's the same way (`bm_range`), and
+`tools/ygo_board_check.c` compares it with the game's marks in states of
+`ygo_pc --explore`.
+
+## The view
+
+`*(0x4877f0)` is the views' manager, its first word the 3D board's view: the
+direction it looks at `+0x54` (f32 x, y, z), yaw at `+0x14`. (`0x4877f8`, the
+view in use, is at times a 2D one.) L2 and R2 turn it by a quarter, always
+onto a diagonal of the board; while a move is chosen it looks along the rows,
+from the player's side or the opponent's. The D-pad's up is row - 1 at first
+and after each L2 column + 1, row + 1, column - 1; right is the next one of
+these (`bm_quarter`).
 
 ## 2D sprites and windows
 

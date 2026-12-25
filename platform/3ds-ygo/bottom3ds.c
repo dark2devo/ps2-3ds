@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "board_map.h"
 #include "bottom3ds.h"
 #include "chart_btn.h"
 #include "gs_pica.h"
@@ -28,6 +29,8 @@
 #define BF_PLACE  0x40u                 /* pieces are placed */
 #define BF_SPA    0x80u                 /* an SPA's target is chosen */
 #define BF_ATTACK 0x08u                 /* an attack's target is chosen */
+#define HIGHLIT   0x004fe968u           /* s16: the piece the cursor is on */
+#define PHASE     0x0047a8c8u           /* 5 a turn's banner */
 #define PIECES    0x004fea10u
 #define PIECE_SZ  0x240u
 #define NPIECES   32
@@ -1031,7 +1034,10 @@ static int board_get(Board *b)
 }
 
 static int s_cell, s_x0, s_y0;
-static int s_map, s_mw, s_mh;           /* the map is up, its squares */
+static int s_map, s_mw, s_mh;           /* the map is up, its squares (as shown) */
+static int s_quarter;                   /* it is turned as the view is (bm_quarter) */
+static int s_foe;                       /* the opponent's piece whose reach it shows, 0 none */
+static uint8_t s_reach[40 * 40];        /* that: BM_MOVE, BM_ATTACK */
 static int s_card;                      /* the Capability card is up */
 static uint32_t s_tap_v;                /* a tap's press of A, its vsync | 1 */
 static int s_next;                      /* a dialog is up: "Next", a tap anywhere is A */
@@ -1096,17 +1102,58 @@ int bottom_touch(int x, int y)
     y -= s_y0;
     if (x < 0 || y < 0 || x >= s_cell * s_mw || y >= s_cell * s_mh)
         return 0;
+    /* the board's square there */
+    const int odd = s_quarter & 1;
+    float fc = (float)(x / s_cell) + 0.5f, fr = (float)(y / s_cell) + 0.5f;
+    bm_turn_back(s_quarter, (float)(odd ? s_mh : s_mw), (float)(odd ? s_mw : s_mh), &fc, &fr);
+    const int col = (int)fc, row = (int)fr;
     /* the cursor's own square: CROSS, while the game listens to the cursor
      * (no menu over the board) */
     const uint32_t c = rd(CURSOR);
-    if ((int16_t)(c & 0xffffu) == x / s_cell && (int16_t)(c >> 16) == y / s_cell) {
+    if ((int16_t)(c & 0xffffu) == col && (int16_t)(c >> 16) == row) {
         if (!ps2rt_cursor_live())
             return 1;
         s_tap_v = rt.vsync_count | 1u;
         return 2;
     }
-    ps2rt_cursor_jump(x / s_cell, y / s_cell);
+    ps2rt_cursor_jump(col, row);
     return 1;
+}
+
+/* the quarter the 3D view is turned by, for the map to follow: while the
+ * game listens to the cursor, and for a second after, in which the view may
+ * be turning (it does not listen then); an attack's scene, the opponent's
+ * turn have views of their own */
+static void quarter_update(void)
+{
+    static uint32_t live, phase;
+    if (ps2rt_cursor_live()) {
+        live = rt.vsync_count;
+        phase = rd(PHASE);
+    } else if (rt.vsync_count - live > 60u || rd(PHASE) != phase || rt.ram[rd(BOARD) + 69u] == 5) {
+        return;
+    }
+    const int q = bm_quarter(rt.ram);
+    if (q >= 0)
+        s_quarter = q;
+}
+
+/* the cursor on a summoned monster of the opponent's, and nothing of the
+ * game's own marked: where it can go and attack (s_foe, s_reach) */
+static void foe_update(const Board *b)
+{
+    const int i = (int16_t)(rd(HIGHLIT) & 0xffffu);
+    const int cx = (int16_t)(rd(CURSOR) & 0xffffu), cy = (int16_t)(rd(CURSOR) >> 16);
+    int c, r;
+    s_foe = 0;
+    if (i <= 16 || i >= NPIECES || (b->flags & (BF_MOVE | BF_PLACE | BF_SPA | BF_ATTACK)) ||
+        !bm_on(rt.ram, i) || !bm_summoned(rt.ram, i) ||
+        !bm_at(rt.ram, i, b->w, b->h, &c, &r) || c != cx || r != cy)
+        return;                         /* (kept highlighted on an empty square) */
+    s_foe = i;
+    memset(s_reach, 0, (size_t)(b->w * b->h));
+    bm_range(rt.ram, rt.ram + b->sq, b->w, b->h, i, BM_MOVE, s_reach);
+    bm_range(rt.ram, rt.ram + b->sq, b->w, b->h, i, BM_ATTACK, s_reach);
 }
 
 static void paint(const Board *b)
@@ -1121,10 +1168,14 @@ static void paint(const Board *b)
         lo = z < lo ? z : lo;
         hi = z > hi ? z : hi;
     }
-    int cw = (W - 8) / b->w, ch = (H - 8) / b->h;
+    const int mw = s_quarter & 1 ? b->h : b->w, mh = s_quarter & 1 ? b->w : b->h;
+    int cw = (W - 8) / mw, ch = (H - 8) / mh;
     s_cell = cw < ch ? cw : ch;
-    s_x0 = (W - s_cell * b->w) / 2;
-    s_y0 = (H - s_cell * b->h) / 2;
+    s_x0 = (W - s_cell * mw) / 2;
+    s_y0 = (H - s_cell * mh) / 2;
+    /* a wide one (13x17 turned by a quarter): beside the chart's button */
+    if (s_x0 < 3 + BTN + 2 && s_y0 < 3 + BTN + 2)
+        s_x0 = 3 + BTN + 2 < W - 4 - s_cell * mw ? 3 + BTN + 2 : W - 4 - s_cell * mw;
     memcpy(map, s_img + 2 * W * H, W * H * 2);
     /* squares shown (board.md): while a move is chosen or pieces are
      * placed, bit 0x01 of +2 where the piece may go, 0x10 where it may
@@ -1159,7 +1210,9 @@ static void paint(const Board *b)
         int f = 170 + (hi > lo ? ((int8_t)q[12] - lo) * 110 / (hi - lo) : 60);
         if (q[2] & 0x20)
             f = f * 2 / 5;
-        u16 *d = map + (s_y0 + i / b->w * s_cell) * W + s_x0 + i % b->w * s_cell;
+        float mx = (float)(i % b->w) + 0.5f, my = (float)(i / b->w) + 0.5f;
+        bm_turn(s_quarter, (float)b->w, (float)b->h, &mx, &my);
+        u16 *d = map + (s_y0 + (int)my * s_cell) * W + s_x0 + (int)mx * s_cell;
         const u16 in = rgb(c[0] * f / 256, c[1] * f / 256, c[2] * f / 256);
         const u16 ln = rgb(c[0] * f / 420, c[1] * f / 420, c[2] * f / 420);
         for (int y = 0; y < s_cell; y++)
@@ -1180,6 +1233,10 @@ static void paint(const Board *b)
                 mark[0] = mv;                       /* move: blue */
             if (moving && (q[2] & 0x10))
                 mark[1] = ak;                       /* attack: orange */
+            if (s_foe && (s_reach[i] & BM_MOVE))
+                mark[0] = mv;                       /* the opponent's, the same */
+            if (s_foe && (s_reach[i] & BM_ATTACK))
+                mark[1] = ak;
         }
         for (int m = 0; m < 2; m++) {
             const int *mc = mark[m];
@@ -1209,6 +1266,9 @@ static uint32_t board_hash(const Board *b)
         h = (h ^ (uint32_t)(q[1] | q[2] << 8 | q[12] << 16 | (q[3] & 2u) << 24)) * 16777619u;
     }
     h = (h ^ (b->flags & (BF_MOVE | BF_PLACE | BF_SPA | BF_ATTACK))) * 16777619u;
+    h = (h ^ (uint32_t)(s_quarter << 8 | s_foe)) * 16777619u;
+    for (int i = 0; s_foe && i < b->w * b->h; i++)
+        h = (h ^ s_reach[i]) * 16777619u;
     return h;
 }
 
@@ -1292,8 +1352,9 @@ void bottom_frame(void)
         was.n = -1;
     }
     /* a battle's choice: drawn here when it opened just after a tap here
-     * (its A, or B), until it closes; Manual / Random place whenever it
-     * is open */
+     * (its A, or B), until it closes; Manual / Random place, and the
+     * question that comes by itself when none of the player's pieces can do
+     * more ("No more of your pieces ..."), whenever they are open */
     static uint32_t ch_c, ch_v;
     static int mirror;
     const uint32_t ch = s_card ? 0 : ps2rt_choice();
@@ -1305,7 +1366,7 @@ void bottom_frame(void)
     s_nlab = 0;
     s_mctl = 0;
     if (ch && !mirror && ps2rt_menu_labels(ch_v, s_lab, s_dim, s_pic, 12, s_q, sizeof s_q) == 2 &&
-        !strcmp(s_lab[0], "Manual place"))
+        (!strcmp(s_lab[0], "Manual place") || strstr(s_q, "No more of your pieces")))
         mirror = 1;
     if (mirror) {
         s_nlab = ps2rt_menu_labels(ch_v, s_lab, s_dim, s_pic, 12, s_q, sizeof s_q);
@@ -1364,6 +1425,8 @@ void bottom_frame(void)
     if (!s_next && !s_chart && !s_card && board_get(&b)) {
         /* (a battle on: the board and pieces stay after one) */
         if (ps2rt_in_battle()) {
+            quarter_update();
+            foe_update(&b);
             uint32_t h = board_hash(&b) ^ mk;
             if (h != hash || was.image != 1) {
                 paint(&b);
@@ -1376,12 +1439,14 @@ void bottom_frame(void)
                 hash = h;
             }
             now.image = 1;
+        } else {
+            s_quarter = 0;              /* (the next battle's view) */
         }
     }
     s_map = now.image;
     if (now.image) {
-        s_mw = b.w;
-        s_mh = b.h;
+        s_mw = s_quarter & 1 ? b.h : b.w;
+        s_mh = s_quarter & 1 ? b.w : b.h;
     }
     if (now.image && !s_nlab) {         /* (under a choice: the map alone) */
         const float c = (float)s_cell;
@@ -1391,7 +1456,7 @@ void bottom_frame(void)
         uint8_t taken[40 * 40 / 8] = { 0 };
         for (int i = 0; i < NPIECES; i++) {
             uint32_t p = PIECES + PIECE_SZ * (uint32_t)i;
-            if (!rt.ram[p + 0x157u] || (int8_t)rt.ram[p + 0x95u] < 0)
+            if (!bm_on(rt.ram, i))      /* (nor one that was killed) */
                 continue;
             float x = rdf(p + 0x20u) * 0.1f, z = rdf(p + 0x28u) * 0.1f;
             if (!(x > 0.0f && x < (float)b.w && z > 0.0f && z < (float)b.h))
@@ -1400,6 +1465,7 @@ void bottom_frame(void)
             if (taken[at >> 3] & (1 << (at & 7)))
                 continue;
             taken[at >> 3] |= (uint8_t)(1 << (at & 7));
+            bm_turn(s_quarter, (float)b.w, (float)b.h, &x, &z);
             x = (float)s_x0 + x * c;
             z = (float)s_y0 + z * c;
             /* the Symbol a diamond, the monsters discs */
@@ -1409,9 +1475,11 @@ void bottom_frame(void)
             add(&now, k, x, z, r - 1.6f, i < 16 ? 0x80ff8c30u : 0x803038f0u);
         }
         int cx = (int16_t)(rd(CURSOR) & 0xffffu), cy = (int16_t)(rd(CURSOR) >> 16);
-        if (cx >= 0 && cx < b.w && cy >= 0 && cy < b.h)
-            add(&now, GSPICA_FRAME, (float)s_x0 + ((float)cx + 0.5f) * c,
-                (float)s_y0 + ((float)cy + 0.5f) * c, c * 0.5f + 1.0f, 0x8000f0ffu);
+        if (cx >= 0 && cx < b.w && cy >= 0 && cy < b.h) {
+            float x = (float)cx + 0.5f, y = (float)cy + 0.5f;
+            bm_turn(s_quarter, (float)b.w, (float)b.h, &x, &y);
+            add(&now, GSPICA_FRAME, (float)s_x0 + x * c, (float)s_y0 + y * c, c * 0.5f + 1.0f, 0x8000f0ffu);
+        }
     }
     if (memcmp(&now, &was, sizeof now)) {
         was = now;

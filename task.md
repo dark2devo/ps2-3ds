@@ -28,6 +28,10 @@ after the dash).
 
 ## Bottom screen
 
+- [ ] On the console: the map turned with the view (L2, R2) and taps on it;
+  killed pieces gone; an opponent's monster's reach under the cursor; "No
+  more of your pieces can accept commands!" on the bottom screen by itself;
+  the wall after a battle (closing talk, save, Select Stage, Entrance Hall).
 - [ ] Check in a real battle: an SPA's range (violet) while its target is
   chosen, and tapping squares then.
 
