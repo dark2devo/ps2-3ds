@@ -34,45 +34,42 @@ the voices. On top of the PS2 game:
 - About **2.1 GB** free on the SD card.
 - For sound, `sdmc:/3ds/dspfirm.cdc` (made by the DSP1 homebrew; most
   custom-firmware guides already had you make it).
-- A PC with **WSL or Linux**, **devkitPro**'s 3DS tools, **Python 3.8** or
-  newer and `bsdtar` (for an `.iso`), to build the app from your disc.
+- A PC with **Windows 10 or 11** (64-bit) and about 5 GB free, to make the
+  app from your disc. (On WSL or Linux: "Building by hand" below.)
 
 ## Installing
 
-On Windows there is a builder with a window that does steps 1 to 3 from your
-`.iso`, with nothing else to install: [docs/ygo/builder.md](docs/ygo/builder.md)
-tells how its package is made. By hand:
+1. Download `YGO-CMC-3DS-Builder-<version>.zip` from this repository's
+   **Releases** page and unpack the whole zip into a folder of its own.
+2. Start `ygo-builder.exe`. It isn't signed, so Windows may warn about an
+   unknown program: choose *More info*, then *Run anyway*.
+3. In its window, choose your disc (**Choose .iso...**, or **Choose
+   folder...** for a folder with the disc's files) and where to save the
+   result, then press **Build**. It takes about 5 minutes, longer on a
+   slower PC. **Cancel** stops it at any time.
+4. The output folder then holds
+   - `YGOCMC/`: copy this folder to the top of the SD card;
+   - `YGO-CMC-3DS.cia`: install it with FBI, and start the game from the
+     HOME Menu. Its title ID is `0004000009AE9A00`.
 
-1. Copy the root of your disc (its files, with `MOVIE/` and `IRX/`) into
-   `PS2 Files/YGO-CMC/` in this repository's top folder. From an `.iso`:
+For an update of the port, untick **Also make the YGOCMC folder**: the files
+on the card stay as they are, and only the CIA is new.
 
-   ```
-   mkdir -p "PS2 Files/YGO-CMC"
-   bsdtar -xf <disc>.iso -C "PS2 Files/YGO-CMC"
-   ```
+The same without the window, or with an installed Python 3.8 or newer
+instead of the `.exe`:
 
-2. Build the app. It recompiles the game from the disc's `SLUS_209.40`
-   (a few minutes) and makes the CIA, with the HOME Menu icon, banner and
-   sound taken from the disc:
+```
+ygo-builder-cli.exe build --disc game.iso --out folder [--no-card]
+python ygo_builder.py build --disc game.iso --out folder [--no-card]
+```
 
-   ```
-   tools/build_ygo_cia.sh
-   ```
+If something goes wrong:
 
-   The result is `ygo3ds/YGO-CMC-3DS.cia` (and `.3dsx`).
-
-3. Copy the disc's files to the SD card, here mounted at `/mnt/e`:
-
-   ```
-   python3 tools/ygo_make_card.py --card /mnt/e
-   ```
-
-   That makes `YGOCMC/` on the card. `--disc <disc>.iso` copies straight
-   from the image instead; files already there are skipped, and
-   `--dry-run` lists what would be copied.
-
-4. Install `YGO-CMC-3DS.cia` with FBI and start it from the HOME Menu. Its
-   title ID is `0004000009AE9A00`.
+| Message | What to do |
+| --- | --- |
+| "not the version this builder was made for" | it needs the US release, SLUS-20940, unmodified |
+| "the image is cut short" | the `.iso` is incomplete: copy it or make it again |
+| "An antivirus may have blocked it" | unpack the zip again and allow its folder in the antivirus |
 
 The CIA holds code made from the disc: keep it for yourself, don't share it.
 
@@ -128,6 +125,23 @@ doesn't know does nothing. The ones a player might want:
   Select Monster opens.
 - The game sometimes draws a picture every third frame instead of every
   second to keep the game at full speed, in the heaviest scenes.
+
+## Building by hand
+
+For working on the port, on **WSL or Linux** with **devkitPro**'s 3DS tools,
+**Python 3.8** or newer and `bsdtar` (for an `.iso`):
+
+```
+mkdir -p "PS2 Files/YGO-CMC"
+bsdtar -xf <disc>.iso -C "PS2 Files/YGO-CMC"     # the disc's files
+tools/build_ygo_cia.sh                           # ygo3ds/YGO-CMC-3DS.cia
+python3 tools/ygo_make_card.py --card /mnt/e     # YGOCMC/ on the SD card
+```
+
+`ygo_make_card.py --disc <disc>.iso` copies straight from the image; files
+already there are skipped, and `--dry-run` lists what would be copied.
+[docs/ygo/builder.md](docs/ygo/builder.md) tells how the Windows builder's
+package is made.
 
 ## Building from source and the project's layout
 

@@ -1,10 +1,10 @@
-Yu-Gi-Oh! Capsule Monster Coliseum for the New 3DS: the builder (@REV@)
+Yu-Gi-Oh! Capsule Monster Coliseum for the New 3DS: the builder, @VERSION@
 
 This makes the 3DS app from YOUR OWN PS2 disc (SLUS-20940, the US release).
 No game data is in this package.
 
 You need
-  - Windows 10 or 11, 64-bit, and about 3 GB free
+  - Windows 10 or 11, 64-bit, and about 5 GB free
   - your disc as an .iso, or a folder with its files
   - a New 3DS / New 2DS XL with custom firmware (Luma3DS) and FBI
 

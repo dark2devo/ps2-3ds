@@ -161,6 +161,8 @@ $(OUT)/platform/3ds-ygo/gs_pica.shbin.o: $(ROOT)/platform/3ds-ygo/gs_pica.v.pica
 	@$(CC) $(ARCH) -c $(OUT)/platform/3ds-ygo/gs_pica.shbin.s -o $@
 
 # for tools/ygo_builder_pack.py: what the builder's package takes from here
+rt: $(RT_OBJ) $(ORDER)
+
 print-builder:
 	@echo "gen_flags $(GENFLAGS)"
 	@echo "vu_flags $(VUFLAGS)"
@@ -170,4 +172,5 @@ print-builder:
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all gen-objs print-builder clean FORCE
+# (rt: our own objects, without the game's: no disc needed)
+.PHONY: all rt gen-objs print-builder clean FORCE

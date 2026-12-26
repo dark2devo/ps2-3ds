@@ -445,6 +445,50 @@ def cmd_build(a):
     return 0
 
 
+def cmd_selftest(_):
+    """Every tool of the package starts, and the compiler makes an object
+    (GitHub runs it on the release's package: it has no disc)."""
+    if WIN:
+        import ctypes
+        ctypes.windll.kernel32.SetErrorMode(0x8003)
+    import tkinter
+    print("tk", tkinter.TkVersion)
+    b = Build("", ".", say=print)
+    b.work = tempfile.mkdtemp(prefix="ygo_test_")
+    try:
+        with open(b.tool("sdk.json"), encoding="utf-8") as f:
+            sdk = json.load(f)
+        b.env = dict(os.environ, TMP=b.work, TEMP=b.work)
+        shutil.copytree(b.tool("inc"), os.path.join(b.work, "inc"))
+        for name, inc in (("gen", "ee_ops.h"), ("vu", "vu_float.h")):
+            with open(os.path.join(b.work, name + ".c"), "w") as f:
+                f.write("#include \"%s\"\nfloat t(float a)"
+                        "{ return a * 2; }\n" % inc)
+            b.run([b.tool("gcc", "bin", "arm-none-eabi-gcc.exe")] +
+                  sdk[name + "_flags"] + ["-c", name + ".c", "-o",
+                                          name + ".o"], "Compiling " + name)
+        b.run([b.tool("gcc", "arm-none-eabi", "bin", "ld.exe"), "-r",
+               "gen.o", "-o", "x.o"], "Linking")
+        for n in ("makerom.exe", "bannertool.exe"):
+            p = subprocess.run([b.tool("bin", n)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT)
+            if not p.stdout:            # both print how they are used
+                raise BuildError("%s doesn't start (code %d)"
+                                 % (n, p.returncode))
+        for s in ("ps2recomp/ps2recomp.py", "ps2recomp/vu/vurecomp.py",
+                  "tools/ygo_make_banner.py"):
+            b.env["YGO_DISC"] = b.work
+            b.script(s, "--help")
+    except BuildError as e:
+        print("error: %s" % e)
+        return 1
+    finally:
+        shutil.rmtree(b.work, ignore_errors=True)
+    print("The package works.")
+    return 0
+
+
 def cmd_script(a):
     sys.argv = [a.path] + a.args
     sys.path.insert(0, os.path.dirname(a.path))
@@ -665,6 +709,8 @@ def main():
     p.add_argument("--watch-stdin", action="store_true",
                    help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_build)
+    p = sub.add_parser("selftest", help="check that the package's tools run")
+    p.set_defaults(func=cmd_selftest)
     p = sub.add_parser("script")        # its own steps
     p.add_argument("path")
     p.add_argument("args", nargs=argparse.REMAINDER)

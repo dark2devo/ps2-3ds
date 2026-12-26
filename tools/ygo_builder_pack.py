@@ -2,16 +2,21 @@
 """Makes the package of tools/ygo_builder.py: a folder (and a .zip) for
 Windows with which anyone can build the app from their own disc.
 
-    tools/build_ygo_cia.sh                      first: the runtime's objects
     python3 -I tools/ygo_builder_pack.py --gcc xpack-...-win32-x64.zip \\
-        [--python DIR/python.exe] [--zip]
+        [--python DIR/python.exe --work DIR] [--version v0.1] [--zip]
+    python -I tools/ygo_builder_pack.py --exe-into PACKAGE --work DIR [--zip]
+
+The first form runs where devkitPro is (Linux, WSL): it compiles our runtime
+and puts the package together. No disc is needed for it. The second runs on
+Windows and adds the .exe to a package made without one: GitHub's release
+workflow does it in these two steps (.github/workflows/release.yml).
 
 --gcc is the xPack GNU Arm Embedded GCC for win32-x64 (github.com/
 xpack-dev-tools/arm-none-eabi-gcc-xpack): a compiler that may be passed on.
 devkitPro asks not to pass its own on, so only libraries go in from there.
---python is a Windows Python with PyInstaller; without it the package has no
-.exe and runs with an installed Python (ygo_builder.py). It must be on a
-Windows drive, and so must --work, where PyInstaller runs (WSL interop).
+--python is a Windows Python with PyInstaller, run through WSL interop;
+without it the package has no .exe yet and runs with an installed Python
+(ygo_builder.py). It must be on a Windows drive, and so must --work.
 
 The result is build-ygo/builder/YGO-CMC-3DS-Builder (docs/ygo/builder.md).
 Before it is done the script checks that nothing made from the disc is in.
@@ -69,11 +74,14 @@ def copy(src, dst):
     shutil.copyfile(src, dst)
 
 
+def make(where, *args):
+    return sh(["make", "-s", "--no-print-directory", "-C",
+               os.path.join(ROOT, *where)] + list(args),
+              env=dict(os.environ, DEVKITPRO=DKP, DEVKITARM=DKA))
+
+
 def make_vars():
-    env = dict(os.environ, DEVKITPRO=DKP, DEVKITARM=DKA)
-    out = sh(["make", "-s", "--no-print-directory", "-C",
-              os.path.join(ROOT, "platform", "3ds-ygo"), "print-builder"],
-             env=env)
+    out = make(("platform", "3ds-ygo"), "print-builder")
     return dict(l.split(" ", 1) for l in out.splitlines() if " " in l)
 
 
@@ -110,10 +118,15 @@ def build_sdk(sdk, gcc_zip):
     ar = os.path.join(DKA, "bin", "arm-none-eabi-ar")
 
     # our own compiled code: the runtime, and the app around it
+    jobs = "-j%d" % min(6, os.cpu_count() or 1)
+    make(("platform", "3ds-ygo"), jobs, "rt")
     objs = mv["rt_obj"].split()
     if len(set(map(os.path.basename, objs))) != len(objs):
         sys.exit("two runtime objects have one name")
     sh([ar, "rcs", os.path.join(lib, "libygort.a")] + objs)
+    # (its Makefile compiles it for the game when the library is there)
+    make(("ygo3ds",), jobs, "objs",
+         "YGO_LIB=" + os.path.join(lib, "libygort.a"))
     appdir = os.path.join(ROOT, "ygo3ds", "build")
     srcs = sorted(n[:-2] for n in os.listdir(
         os.path.join(ROOT, "ygo3ds", "source")) if n.endswith(".c"))
@@ -204,9 +217,11 @@ COLLECT(gui, cli, a.binaries, a.datas, name="out", upx=False)
 def check_clean(dst):
     """Nothing of the disc may be in the package: no file of its, no
     generated code, and no 64 bytes of the game's program."""
-    with open(os.path.join(ROOT, "PS2 Files", "YGO-CMC", "SLUS_209.40"),
-              "rb") as f:
-        elf = f.read()
+    elf = b""
+    p = os.path.join(ROOT, "PS2 Files", "YGO-CMC", "SLUS_209.40")
+    if os.path.isfile(p):
+        with open(p, "rb") as f:
+            elf = f.read()
     grams = set()
     for i in range(0x1000, len(elf) - 64, 64):
         b = elf[i:i + 64]
@@ -240,19 +255,41 @@ def check_clean(dst):
                     break
     if bad:
         sys.exit("the package holds game data:\n  " + "\n  ".join(bad))
-    print("checked: nothing of the disc in the package")
+    print("checked: nothing of the disc in the package%s"
+          % ("" if elf else " (by names; there is no disc here)"))
+
+
+def finish(dst, a):
+    check_clean(dst)
+    n = sum(os.path.getsize(os.path.join(d, f))
+            for d, _, fs in os.walk(dst) for f in fs)
+    print("%s: %.0f MB" % (dst, n / 1e6))
+    if a.zip:
+        name = dst + ("-" + a.version if a.version else "")
+        z = shutil.make_archive(name, "zip", os.path.dirname(dst),
+                                os.path.basename(dst))
+        print("%s: %.0f MB" % (z, os.path.getsize(z) / 1e6))
 
 
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    ap.add_argument("--gcc", required=True)
+    ap.add_argument("--gcc")
+    ap.add_argument("--exe-into", metavar="PACKAGE")
+    ap.add_argument("--version", default="", help="the release's tag")
     ap.add_argument("--python")
     ap.add_argument("--work", help="a folder on a Windows drive")
     ap.add_argument("--zip", action="store_true")
     a = ap.parse_args()
-    if a.python and not a.work:
-        ap.error("--python needs --work")
+    if (a.python or a.exe_into) and not a.work:
+        ap.error("--python and --exe-into need --work")
+    if a.exe_into:
+        dst = os.path.abspath(a.exe_into)
+        build_exe(sys.executable, a.work, dst)
+        finish(dst, a)
+        return
+    if not a.gcc:
+        ap.error("--gcc is needed")
     top = os.path.join(ROOT, "build-ygo", "builder")
     dst = os.path.join(top, NAME)
     if os.path.isdir(dst):
@@ -275,16 +312,11 @@ def main():
         rev = sh(["git", "-C", ROOT, "describe", "--always", "--dirty",
                   "--exclude=*"]).strip()
         with open(os.path.join(dst, n), "w", newline="\r\n") as f:
-            f.write(text.replace("@REV@", rev))
+            f.write(text.replace("@REV@", rev).replace(
+                "@VERSION@", a.version or "development version"))
     if a.python:
         build_exe(a.python, a.work, dst)
-    check_clean(dst)
-    n = sum(os.path.getsize(os.path.join(d, f))
-            for d, _, fs in os.walk(dst) for f in fs)
-    print("%s: %.0f MB" % (dst, n / 1e6))
-    if a.zip:
-        z = shutil.make_archive(dst, "zip", top, NAME)
-        print("%s: %.0f MB" % (z, os.path.getsize(z) / 1e6))
+    finish(dst, a)
 
 
 if __name__ == "__main__":

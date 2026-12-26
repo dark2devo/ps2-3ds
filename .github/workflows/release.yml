@@ -1,0 +1,84 @@
+# A tag v* on this branch: makes the Windows builder's package and publishes
+# it as that tag's release (docs/ygo/builder.md). There is no disc here and
+# none is needed: the package holds our compiled runtime and the compiler,
+# and each user's PC makes the game's part from their own disc.
+name: Release the builder
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:        # a trial: the package as an artifact, no release
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE: YGO-CMC-3DS-Builder
+  GCC_ZIP: xpack-arm-none-eabi-gcc-15.2.1-1.1-win32-x64.zip
+  GCC_URL: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v15.2.1-1.1
+  GCC_SHA256: bae6a3d1667697ce750c3b13d6d26d80973ecedc2cc87bf04869e83447fd93ea
+
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:20260610
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the compiler for the package
+        run: |
+          curl -sSfL --retry 3 -o "/tmp/$GCC_ZIP" "$GCC_URL/$GCC_ZIP"
+          echo "$GCC_SHA256  /tmp/$GCC_ZIP" | sha256sum -c
+      - name: Compile the runtime and put the package together
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 -I tools/ygo_builder_pack.py --gcc "/tmp/$GCC_ZIP" --version "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-without-exe
+          path: build-ygo/builder/${{ env.PACKAGE }}
+          retention-days: 1
+          if-no-files-found: error
+
+  package:
+    needs: runtime
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write       # the release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-without-exe
+          path: out/${{ env.PACKAGE }}
+      - name: Add the program and zip it
+        shell: bash
+        run: |
+          python -m pip install pyinstaller==6.22.3
+          python -I tools/ygo_builder_pack.py --exe-into "out/$PACKAGE" --work "$RUNNER_TEMP/exe" --version "$GITHUB_REF_NAME" --zip
+      - name: Try the package
+        shell: bash
+        run: |
+          mkdir try && cd try
+          7z x -bso0 "../out/$PACKAGE-$GITHUB_REF_NAME.zip"
+          "$PACKAGE/ygo-builder-cli.exe" selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: out/*.zip
+          retention-days: 7
+          if-no-files-found: error
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="docs/releases/$GITHUB_REF_NAME.md"
+          if [ -f "$notes" ]; then args=(--notes-file "$notes"); else args=(--generate-notes); fi
+          gh release create "$GITHUB_REF_NAME" "out/$PACKAGE-$GITHUB_REF_NAME.zip" \
+            --verify-tag --title "Yu-Gi-Oh! CMC for the New 3DS $GITHUB_REF_NAME" "${args[@]}"

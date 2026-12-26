@@ -5,10 +5,24 @@ an `.iso` or a folder with the disc's files, in a window or on the command
 line, on a Windows PC with nothing installed. It is given out as a package
 without any game data; the CIA it makes is never given out.
 
-## Making the package
+## A release
+
+Push a tag `v*` that is on this branch, with its notes in
+`docs/releases/<tag>.md`:
 
 ```
-tools/build_ygo_cia.sh                                    # the runtime
+git tag -a v0.2 -m "Version 0.2" && git push origin yugioh v0.2
+```
+
+`.github/workflows/release.yml` compiles the runtime in devkitPro's own
+container, adds the `.exe` on Windows, tries the package
+(`ygo-builder-cli.exe selftest`: every tool starts, the compiler compiles)
+and publishes the zip. It has no disc, so before tagging make a package here
+and build with it once.
+
+## Making the package here
+
+```
 python3 -I tools/ygo_builder_pack.py --gcc <xpack win32-x64 zip> \
     --python <Windows python.exe> --work <folder on a Windows drive> --zip
 ```
@@ -20,7 +34,8 @@ python3 -I tools/ygo_builder_pack.py --gcc <xpack win32-x64 zip> \
   Without it there is no `.exe`, only `ygo_builder.py`.
 - Commit first: the README and the app's log name the commit.
 
-The result is `build-ygo/builder/YGO-CMC-3DS-Builder` and its `.zip`.
+It compiles the runtime by itself. The result is
+`build-ygo/builder/YGO-CMC-3DS-Builder` and its `.zip`.
 
 ## What is in it
 

@@ -152,11 +152,15 @@ ifneq ($(ROMFS),)
 	export _3DSXFLAGS += --romfs=$(CURDIR)/$(ROMFS)
 endif
 
-.PHONY: all clean cia
+.PHONY: all objs clean cia
 
 #---------------------------------------------------------------------------------
 all: $(BUILD) $(DEPSDIR)
 	@$(MAKE) --no-print-directory -C "$(BUILD)" -f "$(CURDIR)/Makefile"
+
+# only the app's objects, not linked (tools/ygo_builder_pack.py)
+objs: $(BUILD) $(DEPSDIR)
+	@$(MAKE) --no-print-directory -C "$(BUILD)" -f "$(CURDIR)/Makefile" objs
 
 $(BUILD):
 	@mkdir -p "$@"
@@ -201,6 +205,9 @@ ELFFILE	:=	$(CURDIR)/$(TARGET).elf
 $(OUTPUT).3dsx	:	$(ELFFILE) $(_3DSXDEPS)
 	$(SILENTCMD)3dsxtool $< $@ $(_3DSXFLAGS)
 	$(SILENTMSG) built ... $(notdir $@)
+
+.PHONY: objs
+objs: $(OFILES)
 
 $(OFILES_SOURCES) : $(HFILES)
 
