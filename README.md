@@ -39,6 +39,10 @@ the voices. On top of the PS2 game:
 
 ## Installing
 
+On Windows there is a builder with a window that does steps 1 to 3 from your
+`.iso`, with nothing else to install: [docs/ygo/builder.md](docs/ygo/builder.md)
+tells how its package is made. By hand:
+
 1. Copy the root of your disc (its files, with `MOVIE/` and `IRX/`) into
    `PS2 Files/YGO-CMC/` in this repository's top folder. From an `.iso`:
 

@@ -35,6 +35,12 @@ after the dash).
 - [ ] Check in a real battle: an SPA's range (violet) while its target is
   chosen, and tapping squares then.
 
+## The Windows builder (docs/ygo/builder.md)
+
+- [ ] Try the package on another PC, and its CIA on the console.
+- [ ] Generating the C takes 1-2 minutes on one core; half of it could be
+  split over cores.
+
 ## Not in v2 (in v1; say if one should come back)
 
 - A tap anywhere on the bottom screen moves a dialog on.

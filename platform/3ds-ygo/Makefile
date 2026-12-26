@@ -160,7 +160,14 @@ $(OUT)/platform/3ds-ygo/gs_pica.shbin.o: $(ROOT)/platform/3ds-ygo/gs_pica.v.pica
 	@cd $(OUT)/platform/3ds-ygo && $(DEVKITPRO)/tools/bin/bin2s gs_pica.shbin > gs_pica.shbin.s
 	@$(CC) $(ARCH) -c $(OUT)/platform/3ds-ygo/gs_pica.shbin.s -o $@
 
+# for tools/ygo_builder_pack.py: what the builder's package takes from here
+print-builder:
+	@echo "gen_flags $(GENFLAGS)"
+	@echo "vu_flags $(VUFLAGS)"
+	@echo "rt_obj $(RT_OBJ)"
+	@echo "recomp_args $(shell grep -v '^#' $(ARGS))"
+
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all gen-objs clean FORCE
+.PHONY: all gen-objs print-builder clean FORCE

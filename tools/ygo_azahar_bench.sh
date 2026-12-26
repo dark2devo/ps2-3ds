@@ -6,7 +6,7 @@
 #     vsyncs   stop there (default 5100: Select Area and Area 1; 10200 also
 #              the duel arena, the dialogue and the battle)
 #     extra    e.g. vunative=0 or frameskip=1, added to the bench config
-# - installs ygo3ds/YGO-CMC-3DS.cia (INSTALL=0 skips)
+# - installs ygo3ds/YGO-CMC-3DS.cia (INSTALL=0 skips; CIA=file: that one)
 # - for the run, writes sdmc:/ygocmc_config.txt (threads=2, log=1, prof=1,
 #   vsyncs) and sdmc:/ygocmc_input.txt; the card's own config, input
 #   script, log and save (ygocmc_save) are moved aside and put back
@@ -51,7 +51,7 @@ fi
 [ -d "$SD/ygocmc_save" ] || { echo "no $SD/ygocmc_save (the imported save)" >&2; exit 2; }
 
 if [ "${INSTALL:-1}" = 1 ]; then
-    cp ygo3ds/YGO-CMC-3DS.cia "$AZ/YGO-CMC-3DS.cia"
+    cp "${CIA:-ygo3ds/YGO-CMC-3DS.cia}" "$AZ/YGO-CMC-3DS.cia"
     (cd "$EXE" && ./azahar.exe -i "$(wslpath -w "$AZ/YGO-CMC-3DS.cia")" >/dev/null 2>&1) || true
     close_azahar
 fi
