@@ -335,6 +335,77 @@ static void seen(uint32_t o, uint32_t n)
     s_seen[k].vsync = rt.vsync_count;
 }
 
+/* ---- The lists of monsters (docs/ygo/board.md) ----
+ * The windows that show one, by kind, and the windows seen: the record is
+ * cleared, or another kind's, when the list is closed. */
+enum { CARD_STOCK, CARD_DECK, CARD_COLL, CARD_SHOP, CARD_ENEMY, NCARD };
+static const uint32_t s_card_win[NCARD] = { 0xe9u, 0xefu, 0xf4u, 0xd5u, 0x9au };
+static uint32_t s_card_node[NCARD];
+static int s_selling;                   /* the shop's list is Sell's, not Buy's */
+
+/* the shop's panel right of the list, Buy's and Sell's (as a line is
+ * chosen): the two lists share their windows */
+void hle_00352c20(EECtx *ctx)
+{
+    s_selling = 0;
+    orig_00352c20(ctx);
+}
+
+void hle_00353810(EECtx *ctx)
+{
+    s_selling = 1;
+    orig_00353810(ctx);
+}
+
+static int card_up(int k)
+{
+    const uint32_t n = s_card_node[k];
+    return n && ram_ok(n - 64u, 64u) && (rd(n - 4u) & 0xffffffu) == s_card_win[k] &&
+           (rd(n - 8u) & 0xffu) == 1u;
+}
+
+static uint32_t rd16(uint32_t a)
+{
+    return a < EE_RAM_SIZE - 2u ? rt.ram[a] | (uint32_t)rt.ram[a + 1u] << 8 : 0xffffu;
+}
+
+static uint32_t card_word(uint32_t id, uint32_t lvl, uint32_t exp)
+{
+    return id < 277u && lvl >= 1u && lvl <= 10u ? 1u | id << 5 | lvl << 16 | exp << 20 : 0u;
+}
+
+/* the monster under the cursor in Build Unit (deck and stock), Monster
+ * Collection, the Shop and Select Enemy (a battle won), as a slot's word
+ * (bit 0 set, 5-13 the monster, 16-19 its level, 20 on its EXP); 0 none.
+ * Read as the game's Capability page does (00345820). */
+uint32_t ps2rt_card_word(void)
+{
+    const uint32_t line = rd16(0x004934d2u), list = rd(0x004934b8u);
+    if (card_up(CARD_ENEMY)) {
+        const uint32_t i = line < 64u ? rt.ram[0x004933b0u + line] : 255u;
+        const uint32_t r = i < 32u ? rd(0x004feb60u + 0x240u * i) : 0u;
+        return r && ram_ok(r, 40u) ? card_word(rd16(r + 2u), rt.ram[r + 5u], rt.ram[r + 6u]) : 0u;
+    }
+    const int shop = card_up(CARD_SHOP);
+    if (shop && !s_selling) {
+        const uint32_t i = line < 256u ? rt.ram[0x004933b0u + line] : 0u;
+        return card_word(rd16(rd(0x004934b0u) + 6u * i), 1u, 0u);
+    }
+    if (shop || card_up(CARD_STOCK)) {
+        /* (5 of a kind at most, 2 bytes each: bit 0 owned, 1-7 EXP; level) */
+        const uint32_t e = rd16(list + 2u * line), b = 0x00490ce8u + 2u * e;
+        return e < 5u * 277u ? card_word(e / 5u, rt.ram[b + 1u] & 15u, rt.ram[b] >> 1) : 0u;
+    }
+    if (card_up(CARD_DECK)) {
+        const uint32_t i = rt.ram[0x004934e7u] + 10u * rt.ram[0x004934e6u];
+        const uint32_t w = i < 50u ? rd(0x004900b8u + 4u * i) : 0u;
+        return w & 1u ? card_word(w >> 5 & 0x1ffu, w >> 16 & 15u, w >> 20 & 0x7fu) : 0u;
+    }
+    if (card_up(CARD_COLL))
+        return card_word(rd16(list + 2u * line), 1u, 0u);
+    return 0;
+}
+
 void hle_0031c6e0(EECtx *ctx)
 {
     uint32_t o = ctx->r[4].w[0];
@@ -349,6 +420,9 @@ void hle_0031c6e0(EECtx *ctx)
     const int adv = id == 1u;
     float w[2];
     memcpy(w, rt.ram + n - 64u, sizeof w);
+    for (unsigned k = 0; k < NCARD; k++)
+        if (id == s_card_win[k])
+            s_card_node[k] = n;         /* a list of monsters (ps2rt_card_word) */
     if (id == 0u && !in_battle() && w[0] == 8.0f && w[1] == 320.0f)
         rt.scene_dlg_node = n;          /* a scene's dialog (ps2rt_dialog_up) */
     if (w[0] == 80.0f && w[1] == 100.0f && id > 4u)
@@ -370,7 +444,12 @@ void hle_0031c6e0(EECtx *ctx)
     if (!rd(0x005033a0u))
         return;                         /* (no board: not in a battle) */
     const int bar = id == 0x28u || id == 0x29u;     /* the names' bars at the top */
-    if (!adv && !bar && id != 3u && id != 4u) {
+    /* the first battle's tutorial: what Yugi speaks of glows (0x274 "AP"
+     * and "+125" ...), copies in a window of their own at the panel's place */
+    const int glow = id >= 0x200u && id < 0x280u && in_battle() &&
+                     ((w[0] == 0.0f && w[1] == 16.0f) ||
+                      (w[1] == 248.0f && (w[0] == 8.0f || w[0] == 320.0f)));
+    if (!adv && !bar && !glow && id != 3u && id != 4u) {
         /* (2: the turn's menu, End Turn ...; 0x13: a Yes/No's, OK?; the
          * panels are 1, 3, 4) */
         if ((id == 2u || id == 0x13u || (id > 4u && w[0] >= 120.0f)) && in_battle())
@@ -381,7 +460,8 @@ void hle_0031c6e0(EECtx *ctx)
         return;
     /* to the screen's edges: the player's panel and name's bar left, the
      * opponent's right (the Advantage window with its panel) */
-    const float dx = id == 3u || id == 0x28u || (adv && w[0] > 200.0f) ? -80.0f : 80.0f;
+    const float dx = id == 3u || id == 0x28u || (adv && w[0] > 200.0f) || (glow && w[0] < 200.0f)
+                         ? -80.0f : 80.0f;
     static struct { uint32_t o; float x; } was[64];
     static unsigned next;
     float c[4][4];

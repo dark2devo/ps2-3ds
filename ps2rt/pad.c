@@ -20,7 +20,9 @@
  * the battle is played by itself (autoplay, below); "VSYNC manual": autoplay
  * ends there, only the lines after it press (tests whose presses come from
  * the front end too, such as the 3DS's taps=). "VSYNC jump C R" puts
- * the battle's cursor on square C,R (ps2rt_cursor_jump). Lines "symbol C R",
+ * the battle's cursor on square C,R (ps2rt_cursor_jump; below 0: from the
+ * far edge). "VSYNC poke ADDR
+ * SIZE VALUE" sets 1, 2 or 4 bytes (hex but SIZE; tests). Lines "symbol C R",
  * "place C R", "summon C R", "move C R C2 R2" are autoplay's tasks, in
  * that order (tasks_step).
  */
@@ -37,6 +39,8 @@ static int nscript;
 static uint32_t frame_no, attack_from, manual_from;
 static struct { uint32_t vsync; int col, row; } jumps[64];
 static int njumps;
+static struct { uint32_t vsync, at, size, val; } pokes[64];
+static int npokes;
 enum { T_SYMBOL, T_PLACE, T_SUMMON, T_MOVE };
 static struct { int type, c, r, c2, r2; } tasks[8];
 static int ntasks;
@@ -52,6 +56,7 @@ int rt_pad_load_script(const char *path)
         if (h)
             *h = 0;
         unsigned long v, b;
+        unsigned pa, ps, pv;
         int c, r, c2, r2;
         char w[16];
         if (strstr(line, "manual"))
@@ -63,6 +68,13 @@ int rt_pad_load_script(const char *path)
                 jumps[njumps].vsync = (uint32_t)v;
                 jumps[njumps].col = c;
                 jumps[njumps++].row = r;
+            }
+        } else if (sscanf(line, "%lu poke %x %u %x", &v, &pa, &ps, &pv) == 4) {
+            if (npokes < 64 && (ps == 1 || ps == 2 || ps == 4) && pa < EE_RAM_SIZE - 4u) {
+                pokes[npokes].vsync = (uint32_t)v;
+                pokes[npokes].at = pa;
+                pokes[npokes].size = ps;
+                pokes[npokes++].val = pv;
             }
         } else if (sscanf(line, " %15s %d %d", w, &c, &r) == 3 && ntasks < 8 &&
                    (!strcmp(w, "symbol") || !strcmp(w, "place") || !strcmp(w, "summon") ||
@@ -121,6 +133,15 @@ static uint32_t player_at(int c, int r)
             return i;
     }
     return 0;
+}
+
+/* a script's jump: below 0 from the board's far edge (-1 its last column) */
+static void jump_to(int c, int r)
+{
+    const uint32_t b = rw(0x5033a0u), i = b && b < EE_RAM_SIZE - 64u ? rw(b + 36u) : 8u;
+    const uint32_t h = i < 8u ? rw(b + 4u + 4u * i) : 0u;
+    if (h && h < EE_RAM_SIZE - 2u)
+        ps2rt_cursor_jump(c < 0 ? c + rt.ram[h] : c, r < 0 ? r + rt.ram[h + 1u] : r);
 }
 
 /* a monster of the player's waits to be placed */
@@ -290,9 +311,12 @@ static uint16_t autoplay(void)
 
 static uint16_t buttons_now(void)
 {
+    for (int i = 0; i < npokes; i++)
+        if (pokes[i].vsync == rt.vsync_count)
+            memcpy(rt.ram + pokes[i].at, &pokes[i].val, pokes[i].size);
     for (int i = 0; i < njumps; i++)
         if (jumps[i].vsync == rt.vsync_count)
-            ps2rt_cursor_jump(jumps[i].col, jumps[i].row);
+            jump_to(jumps[i].col, jumps[i].row);
     uint16_t b = 0;
     uint32_t at = 0;
     for (int i = 0; i < nscript; i++)

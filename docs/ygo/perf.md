@@ -2889,3 +2889,36 @@ The cameras see 1.25 times as wide and the picture fills 400 x 240 instead of
 Not checked: labels the game places over a 3D point (it finds the place in the
 640 pixels; as 2D they are then drawn nearer the middle), attack scenes, the
 console.
+
+### The Condemned Warehouse, and every stage's corners (2026-12-28)
+
+The user saw it lag at the flower in the top left corner. The VU thread was
+busy all the time: `YGO_VU_CHAINS=1` gives half of VU1's cycles there to
+CLIP_TRIANGLE_CULLFACE (loose triangles) and 17 % to chains that start with
+EXECUTE_SET_CONVERT_COLOR, neither of which vu_hle.c took over. Now both go
+to the GPU, and CLIP_TRIANGLESTRIP_CULLFACE (`VU_HLE_TRI`, `VU_HLE_SETC`;
+vu-microcode.md). `--vu-hle check` on the PC in that stage: 1 431 151 chains
+compared, 0 differ (another 36 000 reach the clip stage, which the GPU does).
+
+| vsync/s, Azahar, `pace=0 prof=1` | before | after |
+|---|---|---|
+| the flower | 20-25 | 85-113 (56 the second it is reached) |
+| the start | 36 | 75-81 |
+
+With `prof=0` a second or two at 54-57 is left just after the stage opens. All 25
+stages, the cursor put to the four corners of the board (Stage Details,
+Verify; `pace=0 prof=0`), means over 240 vsyncs: 84 or more everywhere
+(the worst second 78, both in the Warehouse), the other stages 94 or more
+(83). Not measured on the console.
+
+The duel arena is as fast as before (111 vsync/s, both builds the same day).
+
+### A piece of another portrait in a dialogue (2026-12-28)
+
+The hash of texture data kept by its address (gsvu.c, `gif_run_hash`) looked
+at 16 bytes of every 256, always the same column. After a battle the
+portraits' memory is used again, and two 4 KB pieces looked the same to the
+sample (their left columns are empty): the old texture was drawn in the hair
+and the body. Now the column changes from sample to sample, a run not drawn
+for 16 vsyncs is hashed whole, and so is one in 16. The same route: 2 wrong
+pieces before, 0 now.

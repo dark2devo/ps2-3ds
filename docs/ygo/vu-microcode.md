@@ -451,6 +451,14 @@ empty tag (qword 73). CULL_BACKFACE leaves a strip's triangle i when (-1)^i
 times its area in x/w, y/w is not negative; the 3DS swaps the odd
 triangles' vertices and sets the PICA's culling.
 
+The same loop starts from CLIP_TRIANGLESTRIP_CULLFACE (0x0cee0: one strip,
+`VU_HLE_ONE` with `_CULL`) and CLIP_TRIANGLE_CULLFACE (0x0ce90: loose
+triangles, `VU_HLE_TRI` too; three vertices each, the sign always +). The
+Condemned Warehouse is drawn with them. EXECUTE_SET_CONVERT_COLOR (0x0c420)
+starts a chain as EXECUTE_CONVERT_COLOR does, with qword 27 as every
+vertex's colour (`VU_HLE_SETC`); it writes the colours before the rest is
+read, by fours, so a batch where they overlap is declined.
+
 LIGHT_LOCAL_N_INFINITE_4_NOSPEC_SHARED (`VU_HLE_LOCAL`, with `_LIGHT` and
 `_LMAT`) starts one like LIGHT_INFINITE_4: the attack scene's monsters, 95 %
 of VU1's time there. BLEND_* before it stays a native module. Qword 75.z = p:

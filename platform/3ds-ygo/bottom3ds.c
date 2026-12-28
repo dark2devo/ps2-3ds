@@ -1309,14 +1309,19 @@ void bottom_frame(void)
         skies = gs_pica_skies();
         rt.battle_vsync = 0;
     }
-    /* Select Monster: the highlighted monster's card, drawn again when it
+    /* a list of monsters: the highlighted one's card, drawn again when it
      * changes */
     static uint32_t card_w;
     int fresh = 0;
     s_card = 0;
-    if (!s_chart && select_monster()) {
-        const int line = u16at(SEL + 2u), slot = rt.ram[ORDER + (uint32_t)line];
-        const uint32_t w = slot < 64 ? rd(SLOTS + 4u * (uint32_t)slot) : 0;
+    if (!s_chart) {
+        uint32_t w;
+        if (select_monster()) {
+            const int line = u16at(SEL + 2u), slot = rt.ram[ORDER + (uint32_t)line];
+            w = slot < 64 ? rd(SLOTS + 4u * (uint32_t)slot) : 0;
+        } else {
+            w = ps2rt_card_word();      /* Build Unit, Collection, Shop, Select Enemy */
+        }
         if (w & 1u) {
             s_card = 1;
             if (w != card_w) {

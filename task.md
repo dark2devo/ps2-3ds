@@ -32,6 +32,9 @@ after the dash).
   killed pieces gone; an opponent's monster's reach under the cursor; "No
   more of your pieces can accept commands!" on the bottom screen by itself;
   the wall after a battle (closing talk, save, Select Stage, Entrance Hall).
+- [ ] On the console: the Condemned Warehouse's top left corner; the card in
+  Select Enemy, the Shop, Build Unit and the Collection; the portraits after
+  the first battle; the tutorial's glow on AP (all seen in Azahar).
 - [ ] Check in a real battle: an SPA's range (violet) while its target is
   chosen, and tapping squares then.
 

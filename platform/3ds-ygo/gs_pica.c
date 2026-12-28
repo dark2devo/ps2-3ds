@@ -1520,6 +1520,8 @@ static int be_hle(const VuHleBatch *b)
      * templates' other bits are whatever was in VU memory) */
     uint32_t w1 = tg[1] & 0xffffc000u, w2 = tg[2] & 0xfffu, prim = (w1 >> 15) & 0x7ffu;
     int nv = b->nv, ni = 0;
+    /* loose triangles (VU_HLE_TRI), or strips */
+    const int step = (b->kind & VU_HLE_TRI) ? 3 : 1;
     GSHwHleInfo h;
     if (!s_harena)
         goto no;
@@ -1528,7 +1530,7 @@ static int be_hle(const VuHleBatch *b)
         if ((tg[4 * t + 1] & 0xffffc000u) != w1 || (tg[4 * t + 2] & 0xfffu) != w2)
             goto no;
         if (nl >= 3)
-            ni += 3 * (nl - 2);
+            ni += step == 3 ? nl / 3 * 3 : 3 * (nl - 2);
     }
     /* PRE, PACKED, 3 registers ST RGBAQ XYZF2, triangle strips */
     if (!((w1 >> 14) & 1u) || ((w1 >> 26) & 3u) || (w1 >> 28) != 3u ||
@@ -1565,7 +1567,7 @@ static int be_hle(const VuHleBatch *b)
             int a = 0;
             for (uint32_t t = 0; t < b->ns; t++) {
                 int nl = (int)(tg[4 * t] & 0x7fffu);
-                for (int i = a; i + 2 < a + nl; i++) {
+                for (int i = a; i + 2 < a + nl; i += step) {
                     if (c[i] & c[i + 1] & c[i + 2]) {
                         dropped++;
                         continue;
@@ -1621,10 +1623,10 @@ static int be_hle(const VuHleBatch *b)
      * clip x/w, y/w is not negative: the odd ones' vertices are swapped
      * below (sw), and the GPU drops the clockwise ones -- as it sees them
      * after the viewport's scale, which may mirror */
-    const int sw = (b->kind & VU_HLE_CULL) != 0;
+    const int cull = (b->kind & VU_HLE_CULL) != 0, sw = cull && step == 1;
     /* (CULL_FRONTFACE, VU_HLE_CULLF: the other face) */
     const uint32_t mir = (b->par->vscale[0] ^ b->par->vscale[1]) >> 31 ^ ((b->kind & VU_HLE_CULLF) != 0);
-    set_cull(!sw ? GPU_CULL_NONE : mir ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW);
+    set_cull(!cull ? GPU_CULL_NONE : mir ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW);
     /* ~27 MB a second in Area 1: qcpy, not newlib's memcpy (0.38 ticks a
      * byte against ~0.85; both word aligned) */
     if (pl < 0)
@@ -1636,7 +1638,7 @@ static int be_hle(const VuHleBatch *b)
         int a = pl < 0 ? s_hused : pl;
         for (uint32_t t = 0; t < b->ns; t++) {
             int nl = (int)(tg[4 * t] & 0x7fffu);
-            for (int i = 0; i + 2 < nl; i++) {
+            for (int i = 0; i + 2 < nl; i += step) {
                 int o = i & sw;
                 ix[0] = (u16)(a + i);
                 ix[1] = (u16)(a + i + 1 + o);
@@ -1655,7 +1657,7 @@ static int be_hle(const VuHleBatch *b)
         int base = pl < 0 ? s_hused - lo : pl, nn = pl < 0 ? s_hused + nu : s_hused, a = 0, w = 0;
         for (uint32_t t = 0; t < b->ns; t++) {
             int nl = (int)(tg[4 * t] & 0x7fffu);
-            for (int i = a; i + 2 < a + nl; i++) {
+            for (int i = a; i + 2 < a + nl; i += step) {
                 int o = (i - a) & sw;
                 if (c[i] & c[i + 1] & c[i + 2])
                     continue;

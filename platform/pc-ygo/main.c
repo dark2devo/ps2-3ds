@@ -229,6 +229,9 @@ static void ex_save(void)
         fclose(f);
         rename(tmp, path);              /* there: all of it is */
     }
+    const uint32_t c = ps2rt_card_word();       /* the 3DS's bottom card */
+    fprintf(stderr, "state %s: vsync %u, card %08x (monster %u, level %u, EXP %u)\n", ex_name,
+            ex_vsync, c, c >> 5 & 511u, c >> 16 & 15u, c >> 20);
 }
 
 static void explore(uint32_t vsync)

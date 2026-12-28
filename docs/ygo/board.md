@@ -84,7 +84,14 @@ these (`bm_quarter`).
   records are reused, the id says what it is: its top byte counts the windows
   as they open, the rest is the kind: 3 the player's piece's panel (at 8,
   248), 4 the opponent's (at 320, 248), 1 Advantage/Disadvantage (at 328,
-  336 or 128, 336), 0xa the command menu, 2 the turn's menu.
+  336 or 128, 336), 0xa the command menu, 2 the turn's menu, 0x28 the
+  player's name (0, 16), 0x200-0x27f the tutorial's glows over them (they
+  move to the screen's edges with the panels).
+* The lists of monsters: 0x98-0x9a Select Enemy, 0xd4-0xd7 the Shop, 0xe9
+  Capsule Stock, 0xed/0xef/0xf0 the deck, 0xf4 the Collection. The cursor in
+  each: u16 `0x4934d2`; the deck's page and place `0x4934e6`, `0x4934e7`.
+  Which monster it is on: `card_word` in hle_view.c, as the Capability page
+  (00345820) finds it.
 
 ## The stages' boards (columns x rows)
 

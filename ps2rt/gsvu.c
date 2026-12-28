@@ -1072,14 +1072,19 @@ static uint32_t tkh_turn;           /* two runs of three: the rest the GS
 /*
  * Hashes of texture data sent by reference, by EE address (not exact, by
  * choice): a run at the same address and of the same length whose sample
- * (16 bytes of every 256) is unchanged takes the hash it had. Replacing a
- * texture changes the sample; a change of under 256 bytes between samples
- * would keep the old one in the pack's eyes (seen in no run so far).
+ * (16 bytes of every 256, another column each time: a portrait's left
+ * ones are all empty) is unchanged takes the hash it had. Hashed whole all
+ * the same when the address was not drawn from for TKC_GAP vsyncs (its
+ * texture was put away: the next one there may look the same to the
+ * sample; the dialogue after a battle showed a piece of another portrait
+ * so) and one time in TKC_CHECK, so that no mistake lasts.
  */
 #define GIF_REF_MIN 256u            /* qwords: 4 KB (texture data by reference,
                                      * below at rt_gif) */
 #define TKC_N 4096u
-static struct { uint32_t a, n, s[2], h[2]; } tkc[TKC_N];
+#define TKC_GAP 16u
+#define TKC_CHECK 16u               /* (a power of 2) */
+static struct { uint32_t a, n, s[2], h[2], v; } tkc[TKC_N];
 
 static void gif_run_hash(const uint8_t *p, uint32_t nqw, uint32_t src,
                          uint32_t h[2])
@@ -1088,15 +1093,19 @@ static void gif_run_hash(const uint8_t *p, uint32_t nqw, uint32_t src,
         gs_trx_hash(p, nqw * 16u, h);
         return;
     }
+    static uint32_t turn;
     uint32_t a = 0x811c9dc5u, b = 0x9e3779b9u, v[4];
-    for (uint32_t i = 0; i < nqw; i += 16) {
-        memcpy(v, p + i * 16u, 16);
-        a = (a ^ v[0]) * 0x9e3779b1u + v[1];
-        b = (b ^ v[2]) * 0x85ebca77u + v[3];
+    const uint32_t now = rt.vsync_count;
+    for (uint32_t i = 0, c = 0; i + 16u <= nqw; i += 16, c += 7u) {
+        memcpy(v, p + (i + (c & 15u)) * 16u, 16);
+        a = ((a ^ v[0]) * 0x9e3779b1u + v[1]) ^ a >> 15;
+        b = ((b ^ v[2]) * 0x85ebca77u + v[3]) ^ b >> 13;
     }
     uint32_t k = (src >> 4) & (TKC_N - 1u);
+    const uint32_t was = tkc[k].v;
+    tkc[k].v = now;
     if (tkc[k].a == src && tkc[k].n == nqw && tkc[k].s[0] == a &&
-        tkc[k].s[1] == b) {
+        tkc[k].s[1] == b && now - was <= TKC_GAP && (++turn & (TKC_CHECK - 1u))) {
         h[0] = tkc[k].h[0];
         h[1] = tkc[k].h[1];
         return;
@@ -4107,7 +4116,8 @@ static void vt_ref(const QHdr *h)
         }
 #endif
         if (learn && vu_hle_stats.runs == runs + 1u && kicks_queued == kicks &&
-            !(vu_hle_last.kind & (VU_HLE_NRM | VU_HLE_TEXMAT | VU_HLE_LOCAL | VU_HLE_SETC)) && tm_same(w)) {
+            !(vu_hle_last.kind & (VU_HLE_NRM | VU_HLE_TEXMAT | VU_HLE_LOCAL | VU_HLE_SETC |
+                                   VU_HLE_ONE)) && tm_same(w)) {
             uint32_t i = tm_n < TM_MAX ? tm_n++ : tm_next++ % TM_MAX;
             tm[i].h = vu_hle_last;
             tm[i].call = r->mdl->call;

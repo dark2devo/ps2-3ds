@@ -80,6 +80,10 @@ void hle_002b3060(EECtx *ctx);
 void orig_002b3060(EECtx *ctx);
 void hle_0031c6e0(EECtx *ctx);
 void orig_0031c6e0(EECtx *ctx);
+void hle_00352c20(EECtx *ctx);
+void orig_00352c20(EECtx *ctx);
+void hle_00353810(EECtx *ctx);
+void orig_00353810(EECtx *ctx);
 void hle_002c81e0(EECtx *ctx);
 void orig_002c81e0(EECtx *ctx);
 /* hle_anim.c */

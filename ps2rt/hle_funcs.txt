@@ -72,5 +72,7 @@
 0025c270  # a texture's place into TEX0: its 15th bit (hle_draw.c)
 00240a10  # and its palette's (hle_draw.c)
 0031c6e0  # a 2D sprite's corners: the info panel taken out (hle_view.c)
+00352c20  # the Shop's panel, Buy's: which list is up (hle_view.c)
+00353810  # the Shop's panel, Sell's
 002c81e0  # the battle's cursor: jumps (hle_view.c)
 002b3060  # a camera view's projection: wider (hle_view.c)

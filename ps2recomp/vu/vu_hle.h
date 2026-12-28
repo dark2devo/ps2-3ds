@@ -44,8 +44,11 @@ extern "C" {
  *   of the two _ARRAYs                             VU_HLE_ONE
  * LIGHT_LOCAL_N_INFINITE_4_NOSPEC_SHARED starts a chain as LIGHT_INFINITE_4
  * does (VU_HLE_LOCAL; the monsters of the attack scene, after BLEND_* or
- * with vertices the EE skinned), and TRANS_SETCONVERT_MVP_SCALE one as
- * TRANS_CONVERT_MVP_SCALE (VU_HLE_SETC) */
+ * with vertices the EE skinned), TRANS_SETCONVERT_MVP_SCALE one as
+ * TRANS_CONVERT_MVP_SCALE and EXECUTE_SET_CONVERT_COLOR one as
+ * EXECUTE_CONVERT_COLOR (both VU_HLE_SETC). CLIP_TRIANGLESTRIP_CULLFACE and
+ * CLIP_TRIANGLE_CULLFACE (VU_HLE_TRI) are the culling chain for one strip
+ * and for loose triangles (VU_HLE_ONE too, VIEWPORT_KICK_END in the list) */
 enum {
     VU_HLE_LIGHT  = 1,      /* 4 infinite lights on the colours */
     VU_HLE_MV     = 2,      /* eye = mat * p, clip = mp * eye (else clip = mat * p) */
@@ -63,8 +66,10 @@ enum {
     VU_HLE_SETC   = 1024,   /* the vertices' c are all qword 27 */
     VU_HLE_CULL   = 128,    /* back faces not drawn: a strip's triangle i is
                                where (-1)^i * (its area in x/w, y/w) < 0 */
-    VU_HLE_CULLF  = 2048    /* with CULL: CULL_FRONTFACE, the other way:
+    VU_HLE_CULLF  = 2048,   /* with CULL: CULL_FRONTFACE, the other way:
                                drawn where that is negative */
+    VU_HLE_TRI    = 4096    /* with CULL and ONE: every three vertices a
+                               triangle, all as a strip's even ones */
 };
 /* the first chain taken over */
 #define VU_HLE_LIGHT_FOG (VU_HLE_LIGHT | VU_HLE_FOG)

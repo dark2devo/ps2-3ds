@@ -49,6 +49,7 @@ int vu_hle_pending;
 
 /* library offsets of the modules (vu_blocks) */
 #define LIB_CONVERT   0x0c370u
+#define LIB_SETCONV   0x0c420u      /* EXECUTE_SET_CONVERT_COLOR */
 #define LIB_LIGHT     0x05de0u
 #define LIB_LIGHT4    0x05990u      /* LIGHT_INFINITE_4 */
 #define LIB_LIGHTL    0x08b00u      /* LIGHT_LOCAL_N_INFINITE_4_NOSPEC_SHARED */
@@ -66,6 +67,8 @@ int vu_hle_pending;
 #define LIB_VKE       0x0b350u      /* VIEWPORT_KICK_END */
 #define LIB_CLIPEXIT  0x0d280u      /* CLIP_SHARED + 0x270 */
 #define LIB_CLIPTSAC  0x0cfa0u      /* CLIP_TRIANGLESTRIP_ARRAY_CULLFACE */
+#define LIB_CLIPTC    0x0ce90u      /* CLIP_TRIANGLE_CULLFACE */
+#define LIB_CLIPTSC   0x0cee0u      /* CLIP_TRIANGLESTRIP_CULLFACE */
 #define LIB_CLIPSETUP 0x0d010u      /* CLIP_VERTEX_SETUP */
 #define LIB_CULLBACK  0x0f1d0u
 #define LIB_CULLFRONT 0x0f0d0u      /* CULL_FRONTFACE */
@@ -272,6 +275,7 @@ static void build_cull(const VuHleBatch *b,
     static HV h[VU_HLE_MAXV];
     uint32_t pk[4 * 10], t, i, j, l, a = 0;
     const uint32_t front = (b->kind & VU_HLE_CULLF) != 0;
+    const uint32_t step = (b->kind & VU_HLE_TRI) ? 3u : 1u;
     const uint32_t *tags = vu_hle_tags(b);
     const VuHleVtx *vt = vu_hle_vtx(b);
     for (i = 0; i < b->nv; i++)
@@ -280,7 +284,7 @@ static void build_cull(const VuHleBatch *b,
     pk[0] = 0xffff8003u;
     for (t = 0; t < b->ns; t++) {
         uint32_t nl = tags[4 * t] & 0xffffu, sg = ONE;
-        for (i = 0; i + 2 < nl; i++, sg ^= 0x80000000u) {
+        for (i = 0; i + 2 < nl; i += step, sg ^= step == 1u ? 0x80000000u : 0u) {
             const HV *v = &h[a + i];
             uint32_t x[3], y[3], z = 0u, c, *o = pk + 4;
             for (j = 0; j < 3; j++) {
@@ -545,7 +549,8 @@ void vu_hle_take(VuHleBatch *b)
     b->par = &got;
 }
 
-static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
+/* conv: the chain's first module converts and transforms in one */
+static VuHleBatch *capture(VUState *vu, unsigned kind, int clip, int conv)
 {
     const uint32_t *m = vu->mem.w;
     const uint16_t vi3 = vu->vi[3];
@@ -573,6 +578,16 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     }
     if ((kind & VU_HLE_SETC) && (m[QWI(27)] | m[QWI(27) + 1] | m[QWI(27) + 2] | m[QWI(27) + 3]) > 255u)
         return NULL;
+    if ((kind & VU_HLE_SETC) && !conv) {
+        /* the colours are written, by fours, before the rest is read */
+        uint32_t c0 = col0 & 0x3ffu, c1 = c0 + ((uint32_t)(sn + 3) & ~3u), k;
+        const uint32_t a[3] = { pos0 & 0x3ffu, nrm0 & 0x3ffu, stq0 & 0x3ffu };
+        if (c1 > 1024u)
+            return NULL;
+        for (k = 0; k < 3; k++)
+            if ((k != 1 || (kind & (VU_HLE_LIGHT | VU_HLE_NRM))) && c0 < a[k] + (uint32_t)sn && a[k] < c1)
+                return NULL;
+    }
     b = vu_hle_buf ? (VuHleBatch *)vu_hle_buf((uint32_t)(sizeof(VuHleBatch) + sizeof(VuHlePar)) + 16u * ns +
                                               (uint32_t)sizeof(VuHleVtx) * (uint32_t)sn + 16u)
                    : NULL;
@@ -585,6 +600,11 @@ static VuHleBatch *capture(VUState *vu, unsigned kind, int clip)
     if (kind & VU_HLE_ONE) {
         memcpy(tags, m + QWI(24), 16);
         tags[0] = (uint32_t)sn;
+        if (kind & VU_HLE_CULL) {
+            tags[1] = (m[QWI(25) + 1] & ~(7u << 15)) | 4u << 15;
+            tags[2] = m[QWI(25) + 2];
+            tags[3] = m[QWI(25) + 3];
+        }
         nv = (uint32_t)sn;
     } else
     for (t = 0; t < ns; t++) {
@@ -751,14 +771,14 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
     VuHleBatch *b;
     int clip = 0;
     if ((lib_off != LIB_CONVERT && lib_off != LIB_CONVTRANS && lib_off != LIB_LIGHT4 &&
-         lib_off != LIB_LIGHTL && lib_off != LIB_SETTRANS) || vu->data_mask != 0x3fffu || vu_hle_pending)
+         lib_off != LIB_SETCONV && lib_off != LIB_LIGHTL && lib_off != LIB_SETTRANS) || vu->data_mask != 0x3fffu || vu_hle_pending)
         return 0;
     vi1 = vu->vi[1];
     for (j = 0; j < 10; j++) {
         e[j] = (uint16_t)m[QWI(vi1 + j)];
         L[j] = lib_at(vu, e[j]);
     }
-    if (lib_off == LIB_CONVERT && L[k] == LIB_LIGHT) {
+    if ((lib_off == LIB_CONVERT || lib_off == LIB_SETCONV) && L[k] == LIB_LIGHT) {
         kind |= VU_HLE_LIGHT;
         k++;
     }
@@ -766,7 +786,7 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
         kind |= VU_HLE_LIGHT | VU_HLE_LMAT;
     if (lib_off == LIB_LIGHTL)
         kind |= VU_HLE_LIGHT | VU_HLE_LMAT | VU_HLE_LOCAL;
-    if (lib_off == LIB_SETTRANS)
+    if (lib_off == LIB_SETTRANS || lib_off == LIB_SETCONV)
         kind |= VU_HLE_SETC;
     if (lib_off == LIB_CONVTRANS || lib_off == LIB_SETTRANS) {
         /* converted and transformed already: the clip stage or on */
@@ -795,7 +815,7 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
             return 0;
         clip = L[k] == LIB_CLIPTS ? 2 : 1;
         k += 2;
-    } else if (L[k] == LIB_CLIPTSAC) {
+    } else if (L[k] == LIB_CLIPTSAC || (vu_hle_one && (L[k] == LIB_CLIPTC || L[k] == LIB_CLIPTSC))) {
         /* the stages a triangle goes through: qwords 33.x, 35.x on */
         uint32_t f = L[k + 2] == LIB_FOG, cull = lib_at(vu, (uint16_t)m[QWI(35)]);
         if (L[k + 1] != LIB_CLIPEXIT ||
@@ -807,6 +827,8 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
             return 0;
         clip = 1;
         kind |= VU_HLE_CULL | (cull == LIB_CULLFRONT ? VU_HLE_CULLF : 0u);
+        if (L[k] != LIB_CLIPTSAC)
+            kind |= VU_HLE_ONE | (L[k] == LIB_CLIPTC ? VU_HLE_TRI : 0u);
         k += 2;
     }
     if (L[k] == LIB_FOG) {
@@ -815,7 +837,11 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
     }
     if (k + 1 >= 10 || L[k + 1] != LIB_ENDSTAGE)
         return 0;
-    if (L[k] == LIB_VKE && clip != 1 && vu_hle_one)
+    if ((kind & VU_HLE_ONE) && L[k] == LIB_VKE)
+        ;                       /* culled, one strip or loose triangles */
+    else if (kind & VU_HLE_ONE)
+        return 0;
+    else if (L[k] == LIB_VKE && clip != 1 && vu_hle_one)
         kind |= VU_HLE_ONE;
     else if (L[k] != LIB_VKEA || clip == 2)
         return 0;
@@ -826,7 +852,7 @@ int vu_hle_try(VUState *vu, uint32_t lib_off)
         vu_hle_stats.flat++;
         return 0;
     }
-    b = capture(vu, kind, clip);
+    b = capture(vu, kind, clip, lib_off == LIB_SETTRANS);
     if (!b) {
         vu_hle_stats.declined++;
         return 0;

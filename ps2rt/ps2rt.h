@@ -136,6 +136,9 @@ void ps2rt_cursor_jump(int col, int row);
 uint32_t ps2rt_choice(void);
 void ps2rt_choice_goto(uint32_t c, int line);
 uint32_t ps2rt_place_list(void);
+/* the monster under the cursor in Build Unit, the Collection, the Shop and
+ * Select Enemy, as a word of the game's monsters owned; 0 none */
+uint32_t ps2rt_card_word(void);
 int ps2rt_in_battle(void);
 int ps2rt_menu_labels(uint32_t since, char (*lab)[PS2RT_LABEL], uint8_t *dim, uint16_t *pic, int max,
                       char *q, int qcap);

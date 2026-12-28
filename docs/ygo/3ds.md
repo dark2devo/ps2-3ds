@@ -178,7 +178,9 @@ and leaves ~100 MB for the heap. P3P3DS shipped 44 MB of code as a .3dsx
   a line writes the game's cursor there (`ps2rt_choice_goto`) and presses
   A; beside the menu, B. Opened by the buttons, it stays on the top screen
   only. **Capability card:** while
-  Select Monster's list is up (on the top screen) the highlighted monster's
+  a list of monsters is up on the top screen (Select Monster, Select Enemy
+  after a victory, the Shop's Buy and Sell, Build Unit's deck and Capsule
+  Stock, the Monster Collection; `ps2rt_card_word`) the highlighted monster's
   card, as the game's Capability page, over the wall, with a smaller chart
   button at its top left. `bottom=0`: the text console. Screenshots write it too, `..b.ppm`.
   **Touch:** a tap on a square moves the cursor there (`ps2rt_cursor_jump`,
