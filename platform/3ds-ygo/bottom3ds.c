@@ -1476,8 +1476,10 @@ void bottom_frame(void)
             /* the Symbol a diamond, the monsters discs */
             int k = i % 16 ? GSPICA_DISC : GSPICA_DIAMOND;
             float r = c * (i % 16 ? 0.40f : 0.60f);
-            add(&now, k, x, z, r, 0x80ffffffu);
-            add(&now, k, x, z, r - 1.6f, i < 16 ? 0x80ff8c30u : 0x803038f0u);
+            /* the player's that can do no more this turn: darker */
+            const int spent = !(b.flags & BF_PLACE) && bm_spent(rt.ram, i);
+            add(&now, k, x, z, r, spent ? 0x80989898u : 0x80ffffffu);
+            add(&now, k, x, z, r - 1.6f, i >= 16 ? 0x803038f0u : spent ? 0x808a4c1cu : 0x80ff8c30u);
         }
         int cx = (int16_t)(rd(CURSOR) & 0xffffu), cy = (int16_t)(rd(CURSOR) >> 16);
         if (cx >= 0 && cx < b.w && cy >= 0 && cy < b.h) {

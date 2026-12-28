@@ -38,6 +38,21 @@ static inline int bm_summoned(const uint8_t *ram, int i)
     return rec >= 0x100000u && rec < BM_RAM - 32u && !(ram[rec + 16u] & 8u);
 }
 
+/* piece i, the player's, can take no command more in the player's turn: it
+ * is done for this turn (its record's +17 bit 0), or it costs more AP
+ * (+0x160) than are left (the rule of 00396ac0, "No more of your pieces can
+ * accept commands!"). Before the first turn's AP are given, none */
+static inline int bm_spent(const uint8_t *ram, int i)
+{
+    if (i >= 16 || ram[0x48ff30u])                  /* whose turn: 0 the player's */
+        return 0;
+    const uint32_t p = BM_PIECES + BM_SIZE * (uint32_t)i, rec = bm_u32(ram, p + 0x150u);
+    if (rec < 0x100000u || rec >= BM_RAM - 32u)
+        return 0;
+    const int ap = ram[0x4906a8u] | ram[0x4906a9u] << 8;
+    return (ram[rec + 17u] & 1u) || (ap && (ram[p + 0x160u] | ram[p + 0x161u] << 8) > ap);
+}
+
 /* the quarter the 3D view is turned by (view 0 of the views' manager), which
  * is the way the D-pad's up goes: 0 row-1, 1 column+1, 2 row+1, 3 column-1.
  * The view looks along a diagonal of the board, each a quarter of its own (L2

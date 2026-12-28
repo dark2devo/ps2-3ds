@@ -35,6 +35,8 @@ after the dash).
 - [ ] On the console: the Condemned Warehouse's top left corner; the card in
   Select Enemy, the Shop, Build Unit and the Collection; the portraits after
   the first battle; the tutorial's glow on AP (all seen in Azahar).
+- [ ] On the console: the player's pieces that can do no more this turn darker
+  on the map; the victory scene's bands and flash over the whole width.
 - [ ] Check in a real battle: an SPA's range (violet) while its target is
   chosen, and tapping squares then.
 

@@ -82,6 +82,7 @@ typedef GSHwOutVertex PV;   /* x, y, z, w; r, g, b, a; f, pad; s, t */
 typedef struct PDepth { void *buf; } PDepth;
 typedef struct PTarget {
     int bars, shown;            /* a 4:3 backdrop in it (wide_2d); presented */
+    int lay;                    /* a band or flash over the whole width in it */
     int over, sky;              /* 3D batches drawn over that; it was widened */
     u32 fbp;                           /* the GS key (diagnostics) */
     C3D_Tex tex;
@@ -905,10 +906,26 @@ static void backdrop(PTarget *t, int n, float lo, float hi, float ylo, float yhi
     x1 = hi > x1 ? hi : x1;
     y0 = ylo < y0 ? ylo : y0;
     y1 = yhi > y1 ? yhi : y1;
-    if (area > 0.98f * full && area < 1.02f * full &&
+    if (!t->lay && area > 0.98f * full && area < 1.02f * full &&
         x0 <= s_bx + 2.0f * s_kx && x1 >= s_bx + 638.0f * s_kx &&
         y0 <= s_by + 2.0f * s_ky && y1 >= s_by + 446.0f * s_ky)
         t->bars = 1, t->over = 0, t->sky = s_sky;
+}
+
+/* v[0..n), 2D: blended quads from the picture's left edge exactly to its
+ * right one, with a scene under them (menus have none, or a backdrop): the
+ * black bands and the white flash of the victory's scene. Such a thing
+ * covers the whole width. (A portrait's tiles go past the edges.) */
+#define SCENE_3D 100                    /* 3D batches a scene has at least */
+static int full_width(const PTarget *t, const PV *v, int n)
+{
+    const float L = s_bx, R = s_bx + 640.0f * s_kx, e = 2.0f * s_kx;
+    if (t->bars || t->over < SCENE_3D || !s_cur.tme || !s_cur.blend || n > 12 || is_copy(s_cur.tex))
+        return 0;
+    for (int i = 0; i < n; i++)
+        if (fabsf(v[i].x - L) > e && fabsf(v[i].x - R) > e)
+            return 0;
+    return 1;
 }
 
 static int s_side;                      /* wide_2d: black beside the tile (1 left, 2 right) */
@@ -919,7 +936,7 @@ static void wide_2d(PV *v, int n)
     PTarget *t = s_cur.target;
     float lo = 1e9f, hi = -1e9f, ylo = 1e9f, yhi = -1e9f;
     if (t->shown)
-        t->shown = t->bars = t->over = t->sky = 0;      /* a new picture */
+        t->shown = t->bars = t->over = t->sky = t->lay = 0;     /* a new picture */
     for (int i = 0; i < n; i++) {
         if (v[i].w != 1.0f || v[i].z != v[0].z) {
             backdrop(t, 0, 0, 0, 0, 0);
@@ -929,6 +946,11 @@ static void wide_2d(PV *v, int n)
         hi = v[i].x > hi ? v[i].x : hi;
         ylo = v[i].y < ylo ? v[i].y : ylo;
         yhi = v[i].y > yhi ? v[i].y : yhi;
+    }
+    if (lo <= s_bx + 2.0f * s_kx && hi >= s_bx + 638.0f * s_kx && full_width(t, v, n)) {
+        backdrop(t, 0, 0, 0, 0, 0);
+        t->lay = 1;                     /* (tiles over it are no backdrop) */
+        return;
     }
     int tile = s_cur.tme && (n == 4 || n == 6) && !is_copy(s_cur.tex);
     if (tile && s_cur.blend) {          /* faded in all the way */

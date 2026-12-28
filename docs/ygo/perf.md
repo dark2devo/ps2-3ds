@@ -2876,7 +2876,9 @@ The cameras see 1.25 times as wide and the picture fills 400 x 240 instead of
   sides. A menu whose backdrop is opaque tiles filling the 4:3 picture
   (`backdrop`) clears no colour: black sides. A sky is drawn the same way; with
   200 3D batches or more over it (a menu's model: under 100) it is widened
-  instead. The log says which (`gspica: picture N: ...`).
+  instead. Blended quads from the picture's left edge exactly to its right one
+  over a scene (`full_width`: the victory's black bands and white flash) keep
+  the whole width, and tiles drawn over them are not taken for a backdrop. The log says which (`gspica: picture N: ...`).
 
 | vsync/s, Azahar, `step=0 pace=0 prof=0` | `wide=0` | wide |
 |---|---|---|

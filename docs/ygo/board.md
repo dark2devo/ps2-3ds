@@ -26,6 +26,10 @@ All little-endian, static addresses (SLUS-20940).
   * `+0x150`: pointer to its 0x28-byte source record: `+2` u16 the monster
     (0x115 the Symbol), `+4` u8 0 the player's, 1 the opponent's, `+16` bit
     3 a capsule still, `+17` bit 0 done for this turn
+  * A piece can take a command (00396ac0) when it is alive, not done and
+    costs no more AP (+0x160) than its side has left (u16 at `0x4906a8` +
+    84 a side); whose turn: u8 `0x48ff30`. The game draws the others dark on
+    the board (00396850); the bottom map too, the player's (`bm_spent`)
   * `+0x172`, `+0x173`: u8 the patterns it moves and attacks by (below)
   * `+0x154`: u8 attribute, `+0x157`: u8 0 = slot empty
   * `+0x158`: s16 PP, `+0x15c`: s16 PP at full as a capsule
