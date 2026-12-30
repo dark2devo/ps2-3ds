@@ -1,0 +1,4 @@
+# The first port's banner art and sound come from that game: they stay out of
+# the source archives that GitHub adds to each release (its Makefile falls
+# back to the placeholders beside them)
+"3DS Files/meta/hp2" export-ignore
